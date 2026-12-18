@@ -18,12 +18,14 @@ use crate::lore::Address;
 use crate::node::Node;
 use crate::node::NodeBlock;
 use crate::node::NodeExtFlags;
+use crate::node::NodeFileMode;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
 use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
 use crate::state::Mark;
+use crate::state::MovesPermit;
 use crate::state::State;
 use crate::state::StateError;
 #[cfg(feature = "state-hooks")]
@@ -46,14 +48,16 @@ pub enum Rewrite {
     /// A file's content where the file is not dirty, whose content a local change may have
     /// replaced.
     IfClean,
-    /// A file's content, and its dirty action and extension flags in the same write, so no
-    /// reader sees the one without the other. Its ancestors are not marked: a caller marks them
-    /// after, from the parent up, as the unserved marks climb ([`State::node_mark`]).
+    /// A file's content as the working tree holds it, and its dirty action and extension flags in
+    /// the same write, so no reader sees the one without the other. The node keeps its
+    /// unmergeability decision, which the working tree doesn't hold ([`write_content_keeping`]).
+    /// Its ancestors are not marked: a caller marks them after, from the parent up, as the
+    /// unserved marks climb ([`State::node_mark`]).
     Dirty(NodeFlags, NodeExtFlags),
     /// A node staged for deletion taken back, its staged flags and delete action dropped, with the
     /// content its kind carries: a file all of it, a link its mode and address, a directory its
     /// mode alone. Refused where its parent is `Discarded` or staged for deletion, tested under
-    /// the parent's lock (H18).
+    /// the parent's lock, so a restore and a delete of the parent land in some order.
     Restore,
 }
 
@@ -67,6 +71,17 @@ fn write_content(node: &mut Node, content: &Content) {
     if node.address.context.is_zero() {
         node.address.context = file_id;
     }
+}
+
+/// Writes `content` into `node` as [`write_content`] does, keeping the bits of `kept` the node's
+/// mode holds in place of those `content` carries: the unmergeability decision for content the
+/// working tree holds, which holds none, and every bit Lore reserves for a caller's edit or
+/// restore, which writes none of them.
+#[inline]
+fn write_content_keeping(node: &mut Node, content: &Content, kept: u16) {
+    let held = node.mode & kept;
+    write_content(node, content);
+    node.mode = (node.mode & !kept) | held;
 }
 
 /// Whether a node holding `flags` is a live file, one neither `Discarded` nor staged for
@@ -96,7 +111,7 @@ fn rewrite_record(node: &mut Node, content: &Content, rewrite: Rewrite) -> Resul
             write_content(node, content);
         }
         Rewrite::Dirty(flags, ext) => {
-            write_content(node, content);
+            write_content_keeping(node, content, NodeFileMode::UNMERGEABLE);
             node.flags &= !NodeFlags::DirtyBits;
             node.flags |= flags & NodeFlags::DirtyBits;
             node.ext_flags = ext.bits();
@@ -109,14 +124,14 @@ fn rewrite_record(node: &mut Node, content: &Content, rewrite: Rewrite) -> Resul
 
 /// [`State::node_modify_staged`] under the node's block write lock: a live file's content, and
 /// the staged and dirty flags an edit records in the same write, staged and dirty modified, or
-/// added still where the file is staged for addition ([`State::staged_edit_flags`]); else the
+/// added or moved still where the file is staged so ([`State::staged_edit_flags`]); else the
 /// node's flags, the error built off the lock.
 #[inline]
 fn edit_record(node: &mut Node, content: &Content) -> Result<(), u16> {
     if !live_file(node.flags) {
         return Err(node.flags);
     }
-    write_content(node, content);
+    write_content_keeping(node, content, NodeFileMode::RESERVED);
     let (staged, dirty) = State::staged_edit_flags(node);
     Mark::staged_and_dirty(staged, dirty).apply_to(node);
     Ok(())
@@ -131,12 +146,12 @@ fn restore_refuses(flags: u16) -> bool {
 }
 
 /// [`Rewrite::Restore`] of `node`, which [`restore_refuses`] admits: it takes the content its
-/// kind carries and loses its staged flags with the delete action its two halves share, a dirty
-/// node staying dirty.
+/// kind carries, keeping the bits of its mode Lore reserves, and loses its staged flags with the
+/// delete action its two halves share, a dirty node staying dirty.
 fn restore_record(node: &mut Node, content: &Content) {
     let file_id = node.address.context;
     node.flags &= !NodeFlags::StagedBits.bits();
-    node.mode = content.mode;
+    node.mode = (content.mode & !NodeFileMode::RESERVED) | (node.mode & NodeFileMode::RESERVED);
     if node.is_file() {
         node.size = content.size;
         node.address = content.address;
@@ -300,7 +315,7 @@ impl ServedNodes<'_> {
                         },
                     );
                     let node = locks.child_mut();
-                    write_content(node, content);
+                    write_content_keeping(node, content, NodeFileMode::UNMERGEABLE);
                     node.flags &= !NodeFlags::DirtyBits;
                     node.flags |= flags & NodeFlags::DirtyBits;
                     node.ext_flags = ext.bits();
@@ -471,22 +486,23 @@ impl State {
         }
     }
 
-    /// Takes node `node`, staged for deletion, back into the revision with `content`
-    /// ([`Rewrite::Restore`]), for the C API's add of a deleted name: marked staged and dirty
+    /// Takes node `node`, staged for deletion, back into the revision with `content`, keeping the
+    /// bits of its mode Lore reserves ([`Rewrite::Restore`]), for the C API's add of a deleted name: marked staged and dirty
     /// modified in the same write, then its ancestors staged and dirty: it is in the revision the
     /// State was loaded from, so what is staged is a change to it. Only the node named is
     /// restored; its children stay staged for deletion until each is. Unlike the C API's other
-    /// changes, the climb comes after the write (H8): the delete that staged the node marked its
+    /// changes, the climb comes after the write: the delete that staged the node marked its
     /// parent and their ancestors, before the node where through the C API, so a restore dropped
     /// between finds them staged and leaves no change below an unstaged directory.
     ///
     /// Refused as [`InvalidArguments`]: an invalid id, a node not staged for deletion or
     /// `Discarded`, and a node whose parent is `Discarded` or staged for deletion, tested under
     /// the parent's read lock and the node's write lock, so a restore and a delete of the parent
-    /// land in some order (H18). A node below an added directory, where a tracked node stands
+    /// land in some order. A node below an added directory, where a tracked node stands
     /// only once a move put it there, is restored under the State's moves permit, which a C API
     /// delete holds from its check of an added subtree to its detach, so a caller must not hold
-    /// the permit itself: tokio's semaphore is not reentrant. A parent a delete detached since
+    /// the permit itself, tokio's semaphore not being reentrant: one holding it restores through
+    /// [`Self::node_restore_holding`]. A parent a delete detached since
     /// ends the climb, the restore having come first. [`SlowDown`] where the node's parent keeps
     /// changing.
     #[allow(clippy::manual_async_fn)]
@@ -514,6 +530,28 @@ impl State {
         }
     }
 
+    /// [`Self::node_restore`] of `node` for a caller holding the State's moves permit, `permit`,
+    /// which a node below an added directory is restored under as well, so the restore and the
+    /// caller's other changes under the permit land together before or after a C API delete or
+    /// move.
+    pub async fn node_restore_holding(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        node: NodeID,
+        content: &Content,
+        permit: &MovesPermit<'_>,
+    ) -> Result<(), StateError> {
+        debug_assert!(
+            std::ptr::eq(permit.state, self),
+            "a restore under another State's moves permit"
+        );
+        if !node.is_valid_node_id() {
+            return Err(invalid_rewrite_id(Rewrite::Restore));
+        }
+        let parent = self.restore_permitted(repository, node, content).await?;
+        climb_from(self, repository, parent, MODIFIED).await
+    }
+
     /// [`Self::restore_below`] of `node`, below an added directory, under the moves permit.
     async fn restore_ordered(
         &self,
@@ -522,11 +560,23 @@ impl State {
         content: &Content,
     ) -> Result<NodeID, StateError> {
         let permit = self.moves_permit().await?;
-        let restored = self
-            .restore_below(repository, node, content, Some(MODIFIED), true)
-            .await;
+        let restored = self.restore_permitted(repository, node, content).await;
         drop(permit);
-        match restored? {
+        restored
+    }
+
+    /// [`Self::restore_below`] of `node` for a caller holding the moves permit, answering its
+    /// parent.
+    async fn restore_permitted(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        node: NodeID,
+        content: &Content,
+    ) -> Result<NodeID, StateError> {
+        match self
+            .restore_below(repository, node, content, Some(MODIFIED), true)
+            .await?
+        {
             Restored::Below(parent) => Ok(parent),
             Restored::AddedParent => Err(StateError::internal(
                 "a restore under the moves permit asked for the permit",
@@ -535,15 +585,16 @@ impl State {
     }
 
     /// Rewrites file `node`'s content as an edit records it, for the C API's modify: the content,
-    /// and the staged and dirty flags of an edit in the same write, staged and dirty modified, or
-    /// added still where the file is staged for addition ([`State::staged_edit_flags`]). Before
-    /// the rewrite, its parent and their ancestors are marked staged and dirty with the base bits,
-    /// each up to the first holding them (H8), and a modify that fails or is dropped after the
-    /// climb began and before the rewrite notes an unfinished change
-    /// ([`Self::note_unfinished_change`]), but under the root, whose climb only dirties block 0;
-    /// a file another task moved meanwhile climbs from its new parent after. Refused as
-    /// [`State::node_rewrite`] refuses a [`Rewrite::Plain`], a node read as no live file before
-    /// any mark. A detached directory ends a climb, and the rewrite decides.
+    /// keeping the bits of its mode Lore reserves ([`NodeFileMode::RESERVED`]), and the staged and
+    /// dirty flags of an edit in the same write, staged and dirty modified, or added or moved still
+    /// where the file is staged so ([`State::staged_edit_flags`]). Before the rewrite, its parent
+    /// and their ancestors are marked staged and dirty with the base bits, each up to the first
+    /// holding them, and a modify that fails or is dropped after the climb began and before
+    /// the rewrite notes an unfinished change ([`Self::note_unfinished_change`]), but under the
+    /// root, whose climb only dirties block 0; a file another task moved meanwhile climbs from its
+    /// new parent after. Refused as [`State::node_rewrite`] refuses a [`Rewrite::Plain`], a node
+    /// read as no live file before any mark. A detached directory ends a climb, and the rewrite
+    /// decides.
     pub async fn node_modify_staged(
         &self,
         repository: &Arc<RepositoryContext>,
@@ -620,7 +671,7 @@ impl State {
     /// [`Rewrite::Restore`] of `node` under its block's write lock and its parent's read lock, and
     /// with `mark` it takes `mark` in the same section: refused where the parent is `Discarded` or
     /// staged for deletion, so a restore and a delete of its parent land in some order, the
-    /// delete then reaching the node restored (H18). Answers the parent. A node that moved
+    /// delete then reaching the node restored. Answers the parent. A node that moved
     /// meanwhile is followed. Unless `ordered`, its caller holding the moves permit or running
     /// where no C API delete does, a node below an added directory is not restored but answered
     /// [`Restored::AddedParent`]: a delete of the added subtree checks it whole before it detaches
@@ -707,7 +758,7 @@ impl State {
     /// before the mark is reached through that head; one after it is refused, as a C API add
     /// refuses a parent staged for deletion ([`Self::node_add_staged`]). Before the node, the
     /// parent and its ancestors take the base `Staged` and `Dirty` bits where the parent, not the
-    /// root, lacks them (H8), climbed with no lock held and the node then marked in a second
+    /// root, lacks them, climbed with no lock held and the node then marked in a second
     /// section; a climb that fails answers its error with the node unmarked, and a delete that
     /// fails or is dropped after the climb began and before the node's mark notes an unfinished
     /// change ([`Self::note_unfinished_change`]). A level below a node this delete marked finds

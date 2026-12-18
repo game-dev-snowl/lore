@@ -18,22 +18,27 @@ use lore_proto::lore::user::v1::RepositoryListResponse;
 use lore_revision::lore_debug;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::RepositoryError;
+use lore_revision::state::no_link_traversal;
 use lore_storage::ImmutableStore;
 use lore_storage::MutableStore;
 use tokio_stream::StreamExt;
 use tonic::Code;
 use tonic::Status;
+use tonic::transport::Channel;
 use tracing::info;
 use tracing::warn;
 
-use super::auth::grpc_get_auth_client;
-use super::auth::grpc_get_repository_registry_client;
+use super::auth::LoreAuthClientHelper;
+use super::auth::auth_service_channel;
+use super::auth::repository_registry_client;
 use super::common::create_request_with_authorization;
 use super::repository_authorizer::VerifiedToken;
 use super::repository_authorizer::bearer_header;
 use super::repository_authorizer::select_repository_authorizer;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::ServerResultExt;
+use crate::settings::AuthServiceClientSettings;
 use crate::settings::AuthSettings;
 use crate::settings::BaselineAccess;
 use crate::settings::RepositoryCatalogMode;
@@ -138,23 +143,6 @@ impl BaselineRepositoryCatalog {
             mutable_store,
         }
     }
-
-    async fn list_held(&self) -> Result<Vec<RepositoryId>, Status> {
-        let repository = Arc::new(RepositoryContext::new_server_context(
-            self.immutable_store.clone(),
-            self.mutable_store.clone(),
-            Context::default().into(),
-        ));
-        let mut stream = repository::list_local(repository)
-            .await
-            .filter_slow_down()?
-            .warn_map_err(|err| Status::internal(format!("Failed to list repositories: {err}")))?;
-        let mut held = Vec::new();
-        while let Some(id) = stream.next().await {
-            held.push(id.into());
-        }
-        Ok(held)
-    }
 }
 
 #[async_trait]
@@ -167,9 +155,62 @@ impl RepositoryCatalog for BaselineRepositoryCatalog {
     ) -> Result<(Vec<RepositoryId>, Option<String>), Status> {
         match self.baseline {
             BaselineAccess::Denied => Ok((Vec::new(), None)),
-            BaselineAccess::Reachable => page(self.list_held().await?, page_size, page_token),
+            BaselineAccess::Reachable => page(
+                list_held(&self.immutable_store, &self.mutable_store).await?,
+                page_size,
+                page_token,
+            ),
         }
     }
+}
+
+/// Every repository the server's stores hold, enumerated from the mutable store, whatever any
+/// caller may see.
+///
+/// # Errors
+///
+/// `RESOURCE_EXHAUSTED` where the store asks the caller to back off, and `INTERNAL` for any other
+/// failure to list every repository.
+pub async fn list_held(
+    immutable_store: &Arc<dyn ImmutableStore>,
+    mutable_store: &Arc<dyn MutableStore>,
+) -> Result<Vec<RepositoryId>, Status> {
+    let (held, error) = list_held_until_error(immutable_store, mutable_store).await;
+    error.map_or(Ok(held), Err)
+}
+
+/// The repositories the server's stores hold, enumerated from the mutable store as
+/// [`list_held`] does, up to the point where the listing failed, with the status its failure
+/// maps to: `RESOURCE_EXHAUSTED` where the store asks the caller to back off, and `INTERNAL`
+/// otherwise. Without a status, the list holds every repository the listing read.
+pub async fn list_held_until_error(
+    immutable_store: &Arc<dyn ImmutableStore>,
+    mutable_store: &Arc<dyn MutableStore>,
+) -> (Vec<RepositoryId>, Option<Status>) {
+    let repository = Arc::new(RepositoryContext::new_server_context(
+        immutable_store.clone(),
+        mutable_store.clone(),
+        Context::default().into(),
+        no_link_traversal(),
+    ));
+    let mut held = Vec::new();
+    let listed: Result<(), RepositoryError> = async {
+        let mut stream = repository::list_local(repository).await?;
+        loop {
+            let Some(id) = stream.next().await else {
+                return Ok(());
+            };
+            held.push(RepositoryId::from(id?));
+        }
+    }
+    .await;
+    let error = match listed.filter_slow_down() {
+        Err(status) => Some(status),
+        Ok(listed) => listed
+            .warn_map_err(|err| Status::internal(format!("Failed to list repositories: {err}")))
+            .err(),
+    };
+    (held, error)
 }
 
 /// One page of a full listing, in identifier order. The continuation token
@@ -203,12 +244,12 @@ fn page(
 /// A `RepositoryCatalog` implementation using`UrcAuthApi`.
 /// Calls `LookupUserPermissions`.
 pub struct AuthClientRepositoryCatalog {
-    auth_url: String,
+    channel: Channel,
 }
 
 impl AuthClientRepositoryCatalog {
-    pub fn new(auth_url: String) -> Self {
-        Self { auth_url }
+    pub fn new(channel: Channel) -> Self {
+        Self { channel }
     }
 }
 
@@ -222,7 +263,7 @@ impl RepositoryCatalog for AuthClientRepositoryCatalog {
     ) -> Result<(Vec<RepositoryId>, Option<String>), Status> {
         lore_debug!("Repository fetch authorized repositories");
 
-        let mut client = grpc_get_auth_client(self.auth_url.clone()).await?;
+        let mut client = LoreAuthClientHelper::new(self.channel.clone());
         let request = lookup_request(bearer_header(token), page_size, page_token)?;
 
         let permissions = client
@@ -286,18 +327,18 @@ fn repositories_from_response(
 /// `lore.user.v1.RepositoryRegistryService`. Collects the `RepositoryList`
 /// stream and pages it as the baseline catalog pages the store.
 pub struct RepositoryRegistryCatalog {
-    user_url: String,
+    channel: Channel,
     limit: usize,
 }
 
 impl RepositoryRegistryCatalog {
-    pub fn new(user_url: String) -> Self {
-        Self::with_limit(user_url, MAX_LISTED_REPOSITORIES)
+    pub fn new(channel: Channel) -> Self {
+        Self::with_limit(channel, MAX_LISTED_REPOSITORIES)
     }
 
     #[lore_macro::test_pub]
-    fn with_limit(user_url: String, limit: usize) -> Self {
-        Self { user_url, limit }
+    fn with_limit(channel: Channel, limit: usize) -> Self {
+        Self { channel, limit }
     }
 }
 
@@ -311,7 +352,7 @@ impl RepositoryCatalog for RepositoryRegistryCatalog {
     ) -> Result<(Vec<RepositoryId>, Option<String>), Status> {
         lore_debug!("Repository fetch repositories from the repository registry");
 
-        let mut client = grpc_get_repository_registry_client(&self.user_url).await?;
+        let mut client = repository_registry_client(self.channel.clone());
         let request =
             create_request_with_authorization(RepositoryListRequest {}, bearer_header(token))?;
         let mut stream = client
@@ -444,6 +485,7 @@ pub fn repository_catalog(
     auth: Option<&AuthSettings>,
     auth_url: Option<&str>,
     user_url: Option<&str>,
+    client: &AuthServiceClientSettings,
     immutable_store: Arc<dyn ImmutableStore>,
     mutable_store: Arc<dyn MutableStore>,
 ) -> anyhow::Result<Arc<dyn RepositoryCatalog>> {
@@ -461,13 +503,21 @@ pub fn repository_catalog(
             if baseline_reachable {
                 warn!("[server.auth] baseline_access is not consulted by the auth_service catalog");
             }
-            Arc::new(AuthClientRepositoryCatalog::new(url))
+            Arc::new(AuthClientRepositoryCatalog::new(auth_service_channel(
+                &url,
+                "lore auth service",
+                client,
+            )?))
         }
         CatalogSelection::UserService(url) => {
             if baseline_reachable {
                 warn!("[server.auth] baseline_access is not consulted by the user_service catalog");
             }
-            Arc::new(RepositoryRegistryCatalog::new(url))
+            Arc::new(RepositoryRegistryCatalog::new(auth_service_channel(
+                &url,
+                "repository registry",
+                client,
+            )?))
         }
     })
 }

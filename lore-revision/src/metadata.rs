@@ -12,8 +12,10 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use bytes::BytesMut;
 use futures::FutureExt;
+use futures::future::Either;
 use lore_base::types::FRAGMENT_SIZE_THRESHOLD;
 use lore_error_set::prelude::*;
 use lore_storage::ContentSource;
@@ -21,11 +23,9 @@ use lore_storage::ReadOptions;
 use zerocopy::IntoBytes;
 
 use crate::errors::*;
-use crate::event::EventError;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;
-use crate::interface::LoreError;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Context;
@@ -43,12 +43,14 @@ use crate::util::path::make_absolute;
 /// value in the metadata.
 ///
 /// A single entry larger than this is refused when it is set, since no amount of
-/// removing other keys could make it fit. The total is checked when the metadata
-/// is serialized, which is the only point at which it is known.
+/// removing other keys could make it fit. The total is checked by
+/// [`Metadata::check_size`], which every serialize calls.
 pub const METADATA_MAX_SIZE: usize = 1024 * 1024;
 
 #[error_set]
 pub enum MetadataErrors {
+    Cancelled,
+    LinkPinsDiverge,
     InvalidArguments,
     FileNotFound,
     Oversized,
@@ -95,21 +97,6 @@ pub enum MetadataErrors {
     MissingIdentity,
 }
 
-impl EventError for MetadataErrors {
-    fn translated(&self) -> LoreError {
-        match self {
-            MetadataErrors::FileNotFound(_) => LoreError::NotFound,
-            MetadataErrors::Oversized(_) => LoreError::Oversized,
-            MetadataErrors::Disconnected(_) => LoreError::Connection,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Commit message ([`MetadataType::String`])
 pub const MESSAGE: &str = "message";
 /// Timestamp when revision was committed (`u64`)
@@ -128,11 +115,11 @@ pub const MERGED_BY: &str = "merged-by";
 pub const BRANCH: &str = "branch";
 /// Associated P4 changelist ([`MetadataType::String`])
 pub const P4_CHANGELIST: &str = "p4-changelist";
-/// Originating restored revision ([`MetadataType::String`])
+/// Originating restored revision ([`MetadataType::Hash`])
 pub const RESTORED_FROM: &str = "restored-from";
-/// Originating cherry-picked revision ([`MetadataType::String`])
+/// Originating cherry-picked revision ([`MetadataType::Hash`])
 pub const CHERRY_PICKED_FROM: &str = "cherry-picked-from";
-/// Originating reverted revision ([`MetadataType::String`])
+/// Originating reverted revision ([`MetadataType::Hash`])
 pub const REVERTED_FROM: &str = "reverted-from";
 /// Change request ID of the revision ([`MetadataType::String`])
 pub const CHANGE_REQUEST: &str = "change-request";
@@ -157,6 +144,48 @@ pub const RESERVED_ERASE: [&str; 4] = [
     RESTORED_FROM,
     FAST_FORWARD_MERGE,
 ];
+
+/// Uploads to the remote through `storage` the root of the metadata blob `metadata_hash`, which
+/// holds `metadata`, where the remote lacks it, and every fragment of that blob and of the binary
+/// values `metadata` holds, the fragments their lists name included, that the local store holds no
+/// durable copy of and the remote lacks. The remote is asked in batches of at most
+/// `max_query_batch` addresses, and the fragments are uploaded as a push uploads them
+/// ([`crate::branch::push::push_fragments`]).
+#[lore_macro::test_pub]
+pub(crate) async fn upload_metadata_fragments<E: ErrorSet>(
+    repository: &Arc<RepositoryContext>,
+    storage: Arc<lore_transport::StorageSession>,
+    max_query_batch: Option<usize>,
+    metadata: &Metadata,
+    metadata_hash: Hash,
+) -> Result<(), E> {
+    let root = Address {
+        hash: metadata_hash,
+        context: Context::default(),
+    };
+    let mut contents = metadata.address_values();
+    contents.push(root);
+    let mut fragments = crate::state::collect_new_content_fragments(repository.clone(), &contents)
+        .await
+        .forward_any::<E>("collecting the fragments of metadata")?;
+    fragments.push(root);
+    fragments.sort_unstable();
+    fragments.dedup();
+
+    let stats = crate::lore::execution_context().push_stats().clone();
+    let missing =
+        crate::branch::push::push_query(storage.clone(), fragments, max_query_batch, &stats)
+            .await
+            .forward_any::<E>("asking the remote for the fragments of metadata")?;
+    crate::branch::push::push_fragments(
+        repository.clone(),
+        storage,
+        missing,
+        Arc::new(crate::branch::push::PushProgress::new(stats)),
+    )
+    .await
+    .forward_any::<E>("uploading the fragments of metadata")
+}
 
 /// The address the file a user named as a binary metadata value was stored at.
 ///
@@ -201,7 +230,7 @@ where
     {
         let path = RelativePath::new_from_user_path(repository_path, &user_path)
             .forward_any::<E>("Failed to resolve the binary metadata path")?;
-        return with_operation(repository.file_system(), async |operation| {
+        return with_read_operation(repository.file_system(), async |operation| {
             let source = operation
                 .content_source(&path)
                 .await
@@ -226,8 +255,8 @@ pub(crate) async fn file_node_outside_links(
 ) -> Result<NodeID, MetadataErrors> {
     let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path)
         .forward_any::<MetadataErrors>("resolving user path")?;
-    let node_link = state
-        .find_node_link(repository.clone(), relative_path.as_str())
+    let found = state
+        .locate_node(repository.clone(), relative_path.as_str())
         .await
         .map_matched_err("finding node", |m| match m {
             MatchedStateErrors::NodeNotFound(traced) => MetadataErrors::FileNotFound(
@@ -238,19 +267,18 @@ pub(crate) async fn file_node_outside_links(
             ),
             other => other.forward::<MetadataErrors>("finding node"),
         })?;
-    if !node_link.is_valid() {
+    if !found.is_valid() {
         return Err(FileNotFound {
             resource: path.to_string(),
         }
         .into());
     }
-    if node_link.crosses_link(repository, state) {
-        return Err(NotSupported {
+    found.own_node().ok_or_else(|| {
+        NotSupported {
             operation: format!("file metadata on `{relative_path}`, which is inside a link"),
         }
-        .into());
-    }
-    Ok(node_link.node)
+        .into()
+    })
 }
 
 /// Which of a source revision's keys a merge or cherry-pick carries onto the
@@ -315,6 +343,7 @@ impl MetadataInherit {
 
 #[error_set]
 pub enum MetadataError {
+    Cancelled,
     InvalidArguments,
     FileNotFound,
     Oversized,
@@ -437,6 +466,9 @@ impl Metadata {
     /// Size of the [`MetadataItem`] header preceding each entry's bytes.
     #[lore_macro::test_pub]
     const ITEM_SIZE: usize = std::mem::size_of::<u32>() * 3;
+    /// The bytes of a key held more than once that the refusal of [`Self::check_unique_keys`]
+    /// names.
+    const KEY_SHOWN: usize = 64;
 
     pub fn new() -> Self {
         Self {
@@ -462,13 +494,7 @@ impl Metadata {
     }
 
     /// Read a stored metadata blob with `options`, refusing one larger than
-    /// [`METADATA_MAX_SIZE`].
-    ///
-    /// This is the only way bytes this process did not write become a
-    /// [`Metadata`], so it is the one place the entry chain has to be checked —
-    /// a buffer built by [`Self::set`] is correct by construction and pays
-    /// nothing. The check is one pass of integer arithmetic over the entries,
-    /// against a fetch that dominates it.
+    /// [`METADATA_MAX_SIZE`] and checking it with [`Self::from_stored`].
     ///
     /// Returns the read's future, built at the call, with the check mapped onto its output, so it
     /// holds nothing beside the read.
@@ -478,6 +504,33 @@ impl Metadata {
         hash: Hash,
         options: ReadOptions,
     ) -> impl Future<Output = Result<Self, MetadataError>> {
+        Self::read_stored(repository, hash, options).map(|read| -> Result<Self, MetadataError> {
+            Self::from_stored(read.forward::<MetadataError>("reading metadata")?)
+        })
+    }
+
+    /// [`Self::deserialize_with`], keeping a failed read apart from bytes that aren't metadata:
+    /// the outer result is the read's, and the inner one the check of [`Self::from_stored`].
+    ///
+    /// Returns the read's future with the check mapped onto its output, as
+    /// [`Self::deserialize_with`] does.
+    #[inline]
+    pub(crate) fn read_with(
+        repository: Arc<RepositoryContext>,
+        hash: Hash,
+        options: ReadOptions,
+    ) -> impl Future<Output = Result<Result<Self, MetadataError>, immutable::ImmutableError>> {
+        Self::read_stored(repository, hash, options).map(|read| read.map(Self::from_stored))
+    }
+
+    /// The read of the stored blob `hash` names, with `options`, refusing one larger than
+    /// [`METADATA_MAX_SIZE`].
+    #[inline]
+    fn read_stored(
+        repository: Arc<RepositoryContext>,
+        hash: Hash,
+        options: ReadOptions,
+    ) -> impl Future<Output = Result<Bytes, immutable::ImmutableError>> {
         let address = Address {
             hash,
             context: Context::default(),
@@ -488,12 +541,19 @@ impl Metadata {
             None, /* No range, read all */
             options.with_max_content_size(METADATA_MAX_SIZE as u64),
         )
-        .map(|read| -> Result<Self, MetadataError> {
-            let buffer = read.forward::<MetadataError>("reading metadata")?;
-            let metadata = Metadata::new_with_buffer(BytesMut::from(buffer));
-            metadata.check_buffer()?;
-            Ok(metadata)
-        })
+    }
+
+    /// The metadata that the stored blob `buffer` holds, refusing a buffer whose entry chain
+    /// [`Self::check_buffer`] doesn't accept.
+    ///
+    /// This is the only way bytes this process did not write become a [`Metadata`], so it is the
+    /// one place the entry chain has to be checked: a buffer built by [`Self::set`] is correct by
+    /// construction and pays nothing. The check is one pass of integer arithmetic over the entries,
+    /// against a fetch that dominates it.
+    fn from_stored(buffer: Bytes) -> Result<Self, MetadataError> {
+        let metadata = Metadata::new_with_buffer(BytesMut::from(buffer));
+        metadata.check_buffer()?;
+        Ok(metadata)
     }
 
     pub async fn serialize(
@@ -515,15 +575,7 @@ impl Metadata {
             return Ok(Hash::default());
         }
 
-        if self.buffer.len() > METADATA_MAX_SIZE {
-            return Err(MetadataError::from(Oversized {
-                context: format!(
-                    "metadata size {} exceeds {METADATA_MAX_SIZE} byte limit; store \
-                     large values as separate blobs and reference them via hash",
-                    self.buffer.len()
-                ),
-            }));
-        }
+        self.check_size()?;
 
         let buffer = self.buffer.clone();
         let address = immutable::write_with_tracker(
@@ -549,15 +601,7 @@ impl Metadata {
             return Ok(Hash::default());
         }
 
-        if self.buffer.len() > METADATA_MAX_SIZE {
-            return Err(MetadataError::from(Oversized {
-                context: format!(
-                    "metadata size {} exceeds {METADATA_MAX_SIZE} byte limit; store \
-                     large values as separate blobs and reference them via hash",
-                    self.buffer.len()
-                ),
-            }));
-        }
+        self.check_size()?;
 
         let buffer = self.buffer.clone();
         let address = immutable::write(
@@ -572,6 +616,80 @@ impl Metadata {
         .forward::<MetadataError>("writing metadata (local)")?;
 
         Ok(address.hash)
+    }
+
+    /// Write the metadata through the immutable data pipeline, over the store and the storage
+    /// session of `repository`, with `options`, and answer its hash: zero for empty metadata, which
+    /// writes nothing, and before any write, [`Oversized`] over [`METADATA_MAX_SIZE`].
+    ///
+    /// The write reads the buffer in place where it fits one fragment, and copies it otherwise
+    /// ([`immutable::write_borrowed`]), where [`Self::serialize`] copies it whole first.
+    ///
+    /// Returns the write's future mapped to the hash, without a future of its own.
+    #[inline]
+    pub fn serialize_borrowed(
+        &self,
+        repository: Arc<RepositoryContext>,
+        options: lore_storage::WriteOptions,
+    ) -> impl Future<Output = Result<Hash, MetadataError>> + '_ {
+        if self.is_empty() {
+            return Either::Left(std::future::ready(Ok(Hash::default())));
+        }
+        if let Err(err) = self.check_size() {
+            return Either::Left(std::future::ready(Err(err)));
+        }
+        Either::Right(
+            immutable::write_borrowed(repository, Context::default(), &self.buffer, options).map(
+                |written| {
+                    written
+                        .map(|address| address.hash)
+                        .forward::<MetadataError>("writing metadata")
+                },
+            ),
+        )
+    }
+
+    /// Write the metadata at the remote as [`Self::serialize_borrowed`] does, and answer its hash:
+    /// zero for empty metadata, which writes nothing; before any write, [`Oversized`] over
+    /// [`METADATA_MAX_SIZE`], and [`NoRemote`] for a context without a remote.
+    ///
+    /// It asks to keep no payload, so the store it writes through records each fragment the upload
+    /// makes durable without a payload it didn't already hold. That store still keeps the payload
+    /// of a fragment list, and of a fragment whose upload failed. The hash is answered whatever
+    /// the upload's outcome, since the pipeline doesn't say why an upload failed: the caller learns
+    /// at the remote whether the blob arrived. Unlike [`Self::serialize`], it uploads in a dry run
+    /// too.
+    ///
+    /// Returns the write's future, without a future of its own.
+    #[inline]
+    pub fn serialize_remote(
+        &self,
+        repository: Arc<RepositoryContext>,
+    ) -> impl Future<Output = Result<Hash, MetadataError>> + '_ {
+        if repository.is_offline() && !self.is_empty() {
+            let refused = self
+                .check_size()
+                .and_then(|()| Err::<Hash, _>(MetadataError::from(NoRemote)));
+            return Either::Left(std::future::ready(refused));
+        }
+        Either::Right(self.serialize_borrowed(
+            repository,
+            lore_storage::WriteOptions::default().with_remote_write(),
+        ))
+    }
+
+    /// Refuse metadata larger than [`METADATA_MAX_SIZE`] with [`Oversized`].
+    pub fn check_size(&self) -> Result<(), MetadataError> {
+        if self.buffer.len() > METADATA_MAX_SIZE {
+            return Err(MetadataError::from(Oversized {
+                context: format!(
+                    "metadata size {} exceeds {METADATA_MAX_SIZE} byte limit; store \
+                     large values as separate blobs and reference them via hash",
+                    self.buffer.len()
+                ),
+            }));
+        }
+        Ok(())
     }
 
     pub fn set_branch(&mut self, branch: BranchId) -> Result<(), MetadataError> {
@@ -620,7 +738,64 @@ impl Metadata {
 
     /// Returns the raw value bytes and the [`MetadataType`] for the given key.
     pub fn get_typed(&self, key: &str) -> Result<(&[u8], MetadataType), MetadataError> {
-        self.get_with_type(key.as_bytes())
+        self.find_typed(key)?.ok_or_else(|| {
+            FileNotFound {
+                resource: "metadata key".into(),
+            }
+            .into()
+        })
+    }
+
+    /// The raw value bytes and the [`MetadataType`] for the given key, `None` where the metadata
+    /// doesn't hold the key.
+    pub fn find_typed(&self, key: &str) -> Result<Option<(&[u8], MetadataType)>, MetadataError> {
+        let key = key.as_bytes();
+        let header_size = std::mem::size_of::<u32>() * 2;
+        let item_size = std::mem::size_of::<u32>() * 3;
+
+        let mut offset = header_size;
+        let buffer = self.buffer.as_ref();
+        while offset < self.buffer.len() {
+            let raw_pointer = unsafe { buffer.as_ptr().add(offset).cast::<MetadataItem>() };
+            let item: MetadataItem = unsafe { raw_pointer.read_unaligned() };
+
+            let key_length = item.key_length as usize;
+            let value_length = item.value_length as usize;
+            let value_type = item.value_type;
+            offset += item_size;
+
+            let key_data = unsafe { buffer.as_ptr().add(offset) };
+            let key_slice = unsafe { std::slice::from_raw_parts(key_data, key_length) };
+            offset += key_length;
+
+            if key_slice == key {
+                let value_data = unsafe { buffer.as_ptr().add(offset) };
+                let value_slice = unsafe { std::slice::from_raw_parts(value_data, value_length) };
+                return Ok(Some((value_slice, MetadataType::try_from(value_type)?)));
+            }
+
+            offset += value_length;
+        }
+        Ok(None)
+    }
+
+    /// Whether the metadata holds `key`, whatever the type and the value it holds for it.
+    pub fn holds_key(&self, key: &str) -> bool {
+        !matches!(self.find_typed(key), Ok(None))
+    }
+
+    /// Whether the metadata holds `key` with a value of type `value_type` equal to `value`, the
+    /// bytes a metadata buffer stores for a value of that type. Two Boolean values are equal where
+    /// both are zero or both are not.
+    pub fn holds_value(&self, key: &str, value: &[u8], value_type: MetadataType) -> bool {
+        let is_set = |bytes: &[u8]| bytes.iter().any(|byte| *byte != 0);
+        match self.find_typed(key) {
+            Ok(Some((held, held_type))) if held_type == value_type => match value_type {
+                MetadataType::Boolean => is_set(held) == is_set(value),
+                _ => held == value,
+            },
+            _ => false,
+        }
     }
 
     pub fn to_string(value: &[u8]) -> Result<&str, MetadataError> {
@@ -762,48 +937,9 @@ impl Metadata {
         .into())
     }
 
-    fn get_with_type<'a>(&'a self, key: &[u8]) -> Result<(&'a [u8], MetadataType), MetadataError> {
-        if self.is_empty() {
-            return Err(FileNotFound {
-                resource: "metadata key".into(),
-            }
-            .into());
-        }
-
-        let header_size = std::mem::size_of::<u32>() * 2;
-        let item_size = std::mem::size_of::<u32>() * 3;
-
-        let mut offset = header_size;
-        let buffer = self.buffer.as_ref();
-        while offset < self.buffer.len() {
-            let raw_pointer = unsafe { buffer.as_ptr().add(offset).cast::<MetadataItem>() };
-            let item: MetadataItem = unsafe { raw_pointer.read_unaligned() };
-
-            let key_length = item.key_length as usize;
-            let value_length = item.value_length as usize;
-            let value_type = item.value_type;
-            offset += item_size;
-
-            let key_data = unsafe { buffer.as_ptr().add(offset) };
-            let key_slice = unsafe { std::slice::from_raw_parts(key_data, key_length) };
-            offset += key_length;
-
-            if key_slice == key {
-                let value_data = unsafe { buffer.as_ptr().add(offset) };
-                let value_slice = unsafe { std::slice::from_raw_parts(value_data, value_length) };
-                return Ok((value_slice, MetadataType::try_from(value_type)?));
-            }
-
-            offset += value_length;
-        }
-        Err(FileNotFound {
-            resource: "metadata key".into(),
-        }
-        .into())
-    }
-
     pub fn set_string(&mut self, key: &str, value: &str) -> Result<(), MetadataError> {
-        self.set(key.as_bytes(), value.as_bytes(), MetadataType::String)
+        self.set(key.as_bytes(), value.as_bytes(), MetadataType::String)?;
+        Ok(())
     }
 
     pub fn set_u64(&mut self, key: &str, value: u64) -> Result<(), MetadataError> {
@@ -811,19 +947,23 @@ impl Metadata {
             key.as_bytes(),
             value.to_le_bytes().as_slice(),
             MetadataType::Numeric,
-        )
+        )?;
+        Ok(())
     }
 
     pub fn set_context(&mut self, key: &str, value: Context) -> Result<(), MetadataError> {
-        self.set(key.as_bytes(), value.as_bytes(), MetadataType::Context)
+        self.set(key.as_bytes(), value.as_bytes(), MetadataType::Context)?;
+        Ok(())
     }
 
     pub fn set_hash(&mut self, key: &str, value: Hash) -> Result<(), MetadataError> {
-        self.set(key.as_bytes(), value.as_bytes(), MetadataType::Hash)
+        self.set(key.as_bytes(), value.as_bytes(), MetadataType::Hash)?;
+        Ok(())
     }
 
     pub fn set_address(&mut self, key: &str, value: Address) -> Result<(), MetadataError> {
-        self.set(key.as_bytes(), value.as_bytes(), MetadataType::Address)
+        self.set(key.as_bytes(), value.as_bytes(), MetadataType::Address)?;
+        Ok(())
     }
 
     pub fn set_bool(&mut self, key: &str, value: bool) -> Result<(), MetadataError> {
@@ -831,15 +971,19 @@ impl Metadata {
             key.as_bytes(),
             if value { &[1u8] } else { &[0u8] },
             MetadataType::Boolean,
-        )
+        )?;
+        Ok(())
     }
 
     pub fn set_binary(&mut self, key: &str, value: &[u8]) -> Result<(), MetadataError> {
-        self.set(key.as_bytes(), value, MetadataType::Binary)
+        self.set(key.as_bytes(), value, MetadataType::Binary)?;
+        Ok(())
     }
 
     /// Stores already-encoded value bytes under `key` with an explicit
-    /// [`MetadataType`], the write-side mirror of [`Self::get_typed`].
+    /// [`MetadataType`], the write-side mirror of [`Self::get_typed`], and
+    /// answers whether the buffer changed: `false` where `key` already holds
+    /// `value` under `value_type`, which writes nothing.
     ///
     /// The typed setters above cover values Rust code holds as Rust types. A
     /// caller that arrives with encoded bytes and a separate type tag — anything
@@ -849,7 +993,7 @@ impl Metadata {
         key: &str,
         value: &[u8],
         value_type: MetadataType,
-    ) -> Result<(), MetadataError> {
+    ) -> Result<bool, MetadataError> {
         self.set(key.as_bytes(), value, value_type)
     }
 
@@ -943,23 +1087,30 @@ impl Metadata {
         Self::HEADER_SIZE + Self::ITEM_SIZE + key_length + value_length
     }
 
-    /// Whether metadata could ever hold this pair, given [`METADATA_MAX_SIZE`].
+    /// Whether metadata could ever hold these pairs together, given
+    /// [`METADATA_MAX_SIZE`]. The pairs' keys are taken to be distinct.
     ///
-    /// Answers about the pair alone, not about what a buffer already carries: a
-    /// pair this refuses cannot be stored however much else is removed, while
-    /// one it accepts may still push a particular buffer past the limit. That
-    /// total is only known when the metadata is serialized.
-    pub fn can_hold(key: &str, value: &[u8]) -> bool {
-        Self::stored_size(key.len(), value.len()) <= METADATA_MAX_SIZE
+    /// Answers about the pairs alone, not about what a buffer already carries:
+    /// pairs this refuses cannot be stored together however much else is
+    /// removed, while pairs it accepts may still push a particular buffer past
+    /// the limit. That total is checked by [`Self::check_size`], which every
+    /// serialize calls.
+    pub fn can_hold<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> bool {
+        let entries = pairs.into_iter().fold(0usize, |size, (key, value)| {
+            size.saturating_add(Self::ITEM_SIZE + key.len() + value.len())
+        });
+        Self::HEADER_SIZE.saturating_add(entries) <= METADATA_MAX_SIZE
     }
 
+    /// Store `value` under `key` with `value_type`, answering whether the
+    /// buffer changed.
     #[lore_macro::test_pub]
     fn set(
         &mut self,
         key: &[u8],
         value: &[u8],
         value_type: MetadataType,
-    ) -> Result<(), MetadataError> {
+    ) -> Result<bool, MetadataError> {
         let header_size = std::mem::size_of::<u32>() * 2;
         let item_size = std::mem::size_of::<u32>() * 3;
 
@@ -993,8 +1144,11 @@ impl Metadata {
 
             if key == key_slice {
                 if value_length == value.len() {
+                    let tag = value_type as u32;
+                    if item.value_type == tag && buffer[offset..offset + value_length] == *value {
+                        return Ok(false);
+                    }
                     unsafe {
-                        let tag = value_type as u32;
                         std::ptr::copy_nonoverlapping(
                             std::ptr::addr_of!(tag).cast::<u8>(),
                             buffer
@@ -1008,7 +1162,7 @@ impl Metadata {
                             value.len(),
                         );
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
 
                 // Erase the current key-value pair by moving remaining items
@@ -1082,7 +1236,7 @@ impl Metadata {
 
         unsafe { self.buffer.set_len(next_size) };
 
-        Ok(())
+        Ok(true)
     }
 
     fn set_header(&mut self) -> Result<(), MetadataError> {
@@ -1111,7 +1265,8 @@ impl Metadata {
     }
 
     /// Establish that the buffer is a metadata blob this build can read, and
-    /// that its entry chain stays inside it.
+    /// that its entry chain stays inside it. A blob of a version this build
+    /// doesn't read fails as not supported.
     ///
     /// Every accessor walks the chain with raw pointers and takes the stored
     /// lengths at their word, which is only sound because a buffer that reached
@@ -1140,7 +1295,10 @@ impl Metadata {
         }
         if header.version != VERSION {
             // Handle version change when modifying VERSION.
-            return Err(MetadataError::internal("bad metadata header"));
+            return Err(NotSupported {
+                operation: format!("reading metadata of version {}", header.version),
+            }
+            .into());
         }
 
         // Each bound is checked against the room left before it is consumed, so
@@ -1173,52 +1331,132 @@ impl Metadata {
         Ok(())
     }
 
+    /// Refuse metadata that holds a key more than once with [`InvalidArguments`], whatever the
+    /// entries' type tags, and metadata over [`METADATA_MAX_SIZE`] with [`Oversized`].
+    ///
+    /// Takes each entry's key with its hash ([`lore_storage::hash_string_bytes`]) in one walk of
+    /// the entries, into one allocation sized to the most entries the buffer can hold, sorts them
+    /// by hash, comparing the keys' bytes only where two hashes are equal, and compares
+    /// neighbours. A key held twice has equal hashes, so its entries are neighbours.
+    /// [`METADATA_MAX_SIZE`] bounds the entry count: an entry takes [`Self::ITEM_SIZE`] bytes and
+    /// its key, so metadata holds at most 87,380 entries, and at most 74,307 of distinct keys,
+    /// since only 257 keys are shorter than two bytes and 65,536 are two bytes long.
+    pub fn check_unique_keys(&self) -> Result<(), MetadataError> {
+        self.check_size()?;
+        let buffer = self.buffer.as_ref();
+        let mut keys = Vec::with_capacity(buffer.len() / Self::ITEM_SIZE);
+        keys.extend(self.entries().map(|(key, _, _)| {
+            (
+                lore_storage::hash_string_bytes(key),
+                Self::key_span(buffer, key),
+            )
+        }));
+        let key_of = |&(start, end): &(u32, u32)| &buffer[start as usize..end as usize];
+        keys.sort_unstable_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| key_of(&left.1).cmp(key_of(&right.1)))
+        });
+        match keys
+            .windows(2)
+            .find(|pair| pair[0].0 == pair[1].0 && key_of(&pair[0].1) == key_of(&pair[1].1))
+        {
+            Some(pair) => Err(Self::doubled_key(key_of(&pair[0].1))),
+            None => Ok(()),
+        }
+    }
+
+    /// Where `key`, a slice of `buffer`, starts and ends in it. Both fit in a `u32` for a buffer of
+    /// at most [`METADATA_MAX_SIZE`] bytes.
+    fn key_span(buffer: &[u8], key: &[u8]) -> (u32, u32) {
+        let start = key.as_ptr() as usize - buffer.as_ptr() as usize;
+        (start as u32, (start + key.len()) as u32)
+    }
+
+    /// The refusal of a buffer that holds `key` more than once, naming at most the first
+    /// [`Self::KEY_SHOWN`] bytes of the key, so that a key of up to [`METADATA_MAX_SIZE`] bytes
+    /// doesn't size the message.
+    fn doubled_key(key: &[u8]) -> MetadataError {
+        let shown = &key[..key.len().min(Self::KEY_SHOWN)];
+        let cut = if shown.len() < key.len() { "..." } else { "" };
+        InvalidArguments {
+            reason: format!(
+                "metadata holds the key `{}{cut}` more than once",
+                String::from_utf8_lossy(shown)
+            ),
+        }
+        .into()
+    }
+
     /// Visit every entry this build can read, in stored order.
     ///
     /// An entry stored under a kind this build does not know is passed over
     /// rather than ending the walk: the keys either side of it are still
     /// readable, and a kind that cannot be named here is not one a caller could
     /// have acted on. A caller that must know a specific key was unreadable
-    /// asks for it by name through [`Self::get_typed`], which refuses it.
-    ///
-    /// Cannot fail: a buffer read from the store was checked on the way in and
-    /// one built here is written entry by entry, so there is nothing left for
-    /// the walk itself to reject.
+    /// asks for it by name through [`Self::get_typed`], which refuses it, and
+    /// one that must count such entries reads them with [`Self::entries`].
     pub fn walk<F>(&self, mut work: F)
     where
         F: FnMut(&[u8], &[u8], MetadataType),
     {
-        let header_size = std::mem::size_of::<u32>() * 2;
-        let item_size = std::mem::size_of::<u32>() * 3;
-
-        let mut offset = header_size;
-        while offset + item_size <= self.buffer.len() {
-            let buffer = self.buffer.as_ref();
-            let raw_pointer = unsafe { buffer.as_ptr().add(offset).cast::<MetadataItem>() };
-            let item: MetadataItem = unsafe { raw_pointer.read_unaligned() };
-
-            let key_length = item.key_length as usize;
-            let value_length = item.value_length as usize;
-            let value_type = item.value_type;
-            offset += item_size;
-
-            if offset + key_length + value_length > buffer.len() {
-                break;
+        for (key, value, tag) in self.entries() {
+            if let Ok(value_type) = MetadataType::try_from(tag) {
+                work(key, value, value_type);
             }
-
-            let key_data = unsafe { buffer.as_ptr().add(offset) };
-            let key_slice = unsafe { std::slice::from_raw_parts(key_data, key_length) };
-            offset += key_length;
-
-            let value_data = unsafe { buffer.as_ptr().add(offset) };
-            let value_slice = unsafe { std::slice::from_raw_parts(value_data, value_length) };
-            offset += value_length;
-
-            let Ok(value_type) = MetadataType::try_from(value_type) else {
-                continue;
-            };
-            work(key_slice, value_slice, value_type);
         }
+    }
+
+    /// Every entry in stored order as its key, its value and the type tag it is stored under,
+    /// whether or not [`MetadataType`] defines it.
+    ///
+    /// Cannot fail: a buffer read from the store was checked on the way in and
+    /// one built here is written entry by entry, so there is nothing left for
+    /// the walk itself to reject. An entry whose lengths reach past the buffer ends it.
+    pub fn entries(&self) -> impl Iterator<Item = (&[u8], &[u8], u32)> {
+        let buffer = self.buffer.as_ref();
+        let mut offset = Self::HEADER_SIZE;
+        std::iter::from_fn(move || {
+            if offset + Self::ITEM_SIZE > buffer.len() {
+                return None;
+            }
+            // SAFETY: the entry header fits, as just checked.
+            let item: MetadataItem = unsafe {
+                buffer
+                    .as_ptr()
+                    .add(offset)
+                    .cast::<MetadataItem>()
+                    .read_unaligned()
+            };
+            let key_at = offset + Self::ITEM_SIZE;
+            let value_at = key_at + item.key_length as usize;
+            let end = value_at + item.value_length as usize;
+            if end > buffer.len() {
+                return None;
+            }
+            offset = end;
+            Some((
+                &buffer[key_at..value_at],
+                &buffer[value_at..end],
+                item.value_type,
+            ))
+        })
+    }
+
+    /// The addresses the address values name, in stored order. An address with a zero hash names
+    /// empty content, which is stored as no blob, so it is left out.
+    pub fn address_values(&self) -> Vec<Address> {
+        let mut addresses = Vec::new();
+        self.walk(|_key: &[u8], value: &[u8], value_type: MetadataType| {
+            if value_type == MetadataType::Address && value.len() == std::mem::size_of::<Address>()
+            {
+                let address: Address = value.into();
+                if !address.hash.is_zero() {
+                    addresses.push(address);
+                }
+            }
+        });
+        addresses
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1227,3 +1465,21 @@ impl Metadata {
 }
 
 unsafe impl Send for Metadata {}
+
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use super::Metadata;
+
+    impl Metadata {
+        /// Append an entry of `key` and `value` under the type tag `tag` after the entries of
+        /// this metadata, which must hold one so that its header is written. No setter writes a
+        /// tag [`super::MetadataType`] doesn't define, or a second entry of a key.
+        pub fn append_raw_entry(&mut self, key: &[u8], value: &[u8], tag: u32) {
+            for field in [key.len() as u32, value.len() as u32, tag] {
+                self.buffer.extend_from_slice(&field.to_ne_bytes());
+            }
+            self.buffer.extend_from_slice(key);
+            self.buffer.extend_from_slice(value);
+        }
+    }
+}

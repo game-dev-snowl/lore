@@ -33,10 +33,17 @@ from types import SimpleNamespace
 
 import grpc
 import pytest
-from error_types import LoreException, NotAuthenticatedError
+from error_types import (
+    NOT_AUTHORIZED,
+    NOT_SUPPORTED,
+    LoreException,
+    NotAuthenticatedError,
+    NotFound,
+)
 from grpc_probe import REVISION_INFO, STORAGE_QUERY, call, repository_metadata
 from protobuf_wire import (
     encode_bytes_field,
+    encode_string_field,
     field_int,
     field_message,
     parse_fields,
@@ -53,6 +60,7 @@ from test_forwarded_requests import (
     repository_get_by_name_request,
     repository_name_in_response,
 )
+from test_repository_rename import remote_repository, remote_url_of
 from mock_auth_server import (
     USER1,
     USER2,
@@ -67,7 +75,15 @@ from mock_auth_server import (
     user_info_response,
     user_token_response,
 )
-from thin_client import revision_tree
+from thin_client import (
+    ACTION_KEEP,
+    NODE_TYPE_LINK,
+    ContentAddress,
+    DiffChange,
+    revision_diff,
+    revision_tree,
+    wire_identity,
+)
 
 from lore import Lore
 
@@ -581,6 +597,29 @@ def test_repository_list_is_the_auth_services_answer(auth_env, make_actor):
 
 
 @pytest.mark.smoke
+def test_an_access_token_alone_clones_and_pushes(auth_env, make_actor, scratch_dir):
+    """A caller with no login and only an access token for a repository
+    resolves the repository's name, clones it and pushes to it."""
+    owner = provision_owner(auth_env, make_actor, "owner", USER1)
+    commit_file(owner.repo, "owner.txt", "owner content")
+
+    agent = make_actor("agent").make_repo(remote_path=owner.repo.remote_path)
+    clone_path = scratch_dir("access-token-clone")
+    agent.clone(path=str(clone_path), access_token=owner.authz_token)
+    assert (clone_path / "owner.txt").read_text() == "owner content"
+
+    (clone_path / "agent.txt").write_text("agent content")
+    for command in (
+        ["file", "stage", "agent.txt"],
+        ["revision", "commit", "add agent.txt"],
+        ["push"],
+    ):
+        agent.run(command, path=str(clone_path), access_token=owner.authz_token)
+    owner.repo.sync()
+    assert (Path(owner.repo.path) / "agent.txt").read_text() == "agent content"
+
+
+@pytest.mark.smoke
 def test_each_user_owns_their_created_repositories(auth_env, make_actor):
     """USER2 creates repository C with an API-key login: the rebac
     registration carries USER2's credential, not USER1's."""
@@ -741,10 +780,35 @@ PARTITION_SCOPED_PROBES = (
 )
 
 SUBSCRIBE = "/lore.notification.NotificationService/Subscribe"
+REPOSITORY_RENAME = "/lore.repository.v1.RepositoryService/RepositoryRename"
 
 
 def grpc_target(remote_url: str) -> str:
     return remote_url.removeprefix("lore://").rstrip("/")
+
+
+def rename_status(auth_env, owner, name: str) -> grpc.StatusCode:
+    """The status the server answers a `RepositoryRename` of `owner`'s
+    repository to `name`, sent under the owner's login token as the CLI sends
+    it."""
+    request = encode_bytes_field(
+        1, bytes.fromhex(owner.resource_id.removeprefix("urc-"))
+    ) + encode_string_field(2, name)
+    status, _, details = call(
+        grpc_target(auth_env.remote_url),
+        REPOSITORY_RENAME,
+        request,
+        metadata=(("authorization", f"Bearer {owner.login_token}"),),
+    )
+    logger.info("RepositoryRename to %s: %s %s", name, status, details)
+    return status
+
+
+def server_name(owner) -> str:
+    """The name the server holds for `owner`'s repository, looked up by ID."""
+    return remote_repository(
+        owner.repo, remote_url_of(owner.repo, owner.repo.get_id())
+    )["name"]
 
 
 def subscribe_code(target: str, repo_id_hex: str, token: str) -> grpc.StatusCode:
@@ -877,8 +941,8 @@ RPC_ACTIONS = {
     "/urc.rpc.RevisionService/BranchGet": ("read",),
     "/urc.rpc.RevisionService/BranchList": ("read",),
     "/urc.rpc.RevisionService/BranchPush": ("write", "push-protected"),
-    "/urc.rpc.RevisionService/BranchProtect": ("owner", "admin"),
-    "/urc.rpc.RevisionService/BranchUnprotect": ("owner", "admin"),
+    "/urc.rpc.RevisionService/BranchProtect": ("owner", "admin", "set-protected"),
+    "/urc.rpc.RevisionService/BranchUnprotect": ("owner", "admin", "set-protected"),
     "/urc.rpc.RevisionService/BranchDiff": ("read",),
     "/urc.rpc.RevisionService/BranchRevisionList": ("read",),
     "/urc.rpc.RevisionService/BranchMetadataGet": ("read",),
@@ -961,7 +1025,15 @@ def test_every_partition_scoped_rpc_asks_its_action(auth_env, make_actor):
 
     tokens = {
         action: holding(action)
-        for action in ("read", "write", "owner", "admin", "migrate", "push-protected")
+        for action in (
+            "read",
+            "write",
+            "owner",
+            "admin",
+            "migrate",
+            "push-protected",
+            "set-protected",
+        )
     }
     failures = []
     for method, accepted in RPC_ACTIONS.items():
@@ -1052,16 +1124,12 @@ def test_cross_partition_copy_requires_a_source_grant(auth_env):
 LINKER_API_KEY = "linker-api-key"
 
 
-@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
-@pytest.mark.smoke
-def test_cross_partition_link_read_follows_the_token_claim(auth_env, make_actor):
-    """A revision tree walk follows a link into another partition only when
-    the caller's token grants that partition: with the parent's grant alone
-    the link node is reported and nothing beneath it, with both grants the
-    linked content streams. The walk asks the authorizer synchronously, so
-    both verdicts must come from the access token's own `resources` claim:
-    no CheckUserPermission rule is scripted for either probe token, and the
-    stub's records prove nothing asked for one."""
+def mount_cross_partition_link(
+    auth_env, make_actor, link_path: str = "linked"
+) -> tuple[Lore, Lore, str, str]:
+    """A parent repository holding a link at `link_path` to a repository of its
+    own, both pushed, with a token granting the parent alone and one granting
+    both."""
     mock = auth_env.mock
     parent_id, linked_id = uuid.uuid4().hex, uuid.uuid4().hex
     parent_resource, linked_resource = f"urc-{parent_id}", f"urc-{linked_id}"
@@ -1087,20 +1155,32 @@ def test_cross_partition_link_read_follows_the_token_claim(auth_env, make_actor)
     parent = actor.make_repo(repo_id=parent_id)
     parent.repository_create(repo_id=parent_id, identity=USER1.user_id)
     commit_file(parent, "own.txt", "parent content")
-    parent.link_add("linked", linked_id, "/")
+    parent.link_add(link_path, linked_id, "/")
     parent.commit("mount the link")
     parent.push()
-
-    latest = parent.branch_info().local_latest
-    assert len(latest) == 64, f"expected a full revision signature, got {latest!r}"
-    target = grpc_target(auth_env.remote_url)
-    repository_id, signature = bytes.fromhex(parent_id), bytes.fromhex(latest)
 
     parent_only = mock.mint_token(USER1, resources=authz_resources(parent_resource))
     both = mock.mint_token(
         USER1,
         resources=authz_resources(parent_resource) + authz_resources(linked_resource),
     )
+    return parent, linked, parent_only, both
+
+
+@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
+@pytest.mark.smoke
+def test_cross_partition_link_read_follows_the_token_claim(auth_env, make_actor):
+    """A revision tree walk follows a link into another partition only when
+    the caller's token grants that partition: with the parent's grant alone
+    the link node is reported and nothing beneath it, with both grants the
+    linked content streams. The walk asks the authorizer synchronously, so
+    both verdicts must come from the access token's own `resources` claim:
+    no CheckUserPermission rule is scripted for either probe token, and the
+    stub's records prove nothing asked for one."""
+    mock = auth_env.mock
+    parent, _, parent_only, both = mount_cross_partition_link(auth_env, make_actor)
+    target = grpc_target(auth_env.remote_url)
+    repository_id, signature = wire_identity(parent)
 
     def tree_paths(token: str) -> set[str]:
         return {
@@ -1133,6 +1213,57 @@ def test_cross_partition_link_read_follows_the_token_claim(auth_env, make_actor)
         "the link-read verdicts must come from the access token's resources "
         f"claim, not an online check: {probed}"
     )
+
+
+@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
+@pytest.mark.smoke
+def test_revision_diff_reports_a_moved_link_once_whatever_the_token_grants(
+    auth_env, make_actor
+):
+    """A revision diff over a link a branch re-pinned reports one link entry at
+    the mount, the same whether the caller's token grants the linked
+    repository or not: against the branch point, and against main where main
+    moved on too."""
+    link_path = "platforms/linked"
+    parent, linked, parent_only, both = mount_cross_partition_link(
+        auth_env, make_actor, link_path
+    )
+    pin_before = linked.branch_info().local_latest
+    repository_id, branch_point = wire_identity(parent)
+    commit_file(linked, "inner.txt", "linked content, revised")
+    pin_after = linked.branch_info().local_latest
+    parent.branch_create("feature")
+    parent.link_update(link_path, pin=pin_after)
+    parent.commit("move the pin")
+    parent.push()
+    _, feature = wire_identity(parent)
+    parent.branch_switch("main")
+    commit_file(parent, "own.txt", "parent content, revised")
+    _, main = wire_identity(parent)
+
+    moved = DiffChange(
+        path=link_path,
+        action=ACTION_KEEP,
+        node_type=NODE_TYPE_LINK,
+        tracking=False,
+        partition=linked.get_id(),
+        content_from=ContentAddress(hash=pin_before, context=linked.get_id()),
+        content_to=ContentAddress(hash=pin_after, context=linked.get_id()),
+    )
+    target = grpc_target(auth_env.remote_url)
+    for diff, (source, against) in (
+        ("2-way", (branch_point, feature)),
+        ("3-way", (feature, main)),
+    ):
+        for caller, token in (("parent-only", parent_only), ("both", both)):
+            changes = revision_diff(
+                target, repository_id, source, against, authorization=token
+            )
+            at_mount = [change for change in changes if change.path == link_path]
+            assert at_mount == [moved], (
+                f"the {diff} diff must show the {caller} token the moved pin as "
+                f"one link entry, got {changes}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1223,6 +1354,60 @@ def test_cli_admin_grant_releases_anothers_lock(auth_env, make_actor):
 
     assert "locked.txt" in owner.repo.lock_acquire("locked.txt").acquired
     assert "locked.txt" in member.repo.lock_release("locked.txt").released
+
+
+@pytest.mark.smoke
+def test_cli_repository_rename_is_refused_to_a_member_without_admin(
+    auth_env, make_actor
+):
+    """`lore repository rename` takes the permission a delete takes: a member
+    with `read` and `write` who did not create the repository is refused, and
+    the repository keeps its name."""
+    owner = provision_owner(auth_env, make_actor, "user1", USER1)
+    member = provision_member(
+        auth_env, make_actor, owner, "member-rename", ("read", "write")
+    )
+
+    with pytest.raises(LoreException) as refused:
+        member.repo.repository_rename(f"{owner.repo.name}-renamed")
+
+    assert refused.value.returncode == NOT_AUTHORIZED, refused.value
+    # `admin` passes the check the member failed and reaches the registry,
+    # which cannot rename here, so the refusal above is the rename's
+    # permission check and not the connection's.
+    admin = provision_member(
+        auth_env, make_actor, owner, "member-rename-admin", ("read", "write", "admin")
+    )
+    with pytest.raises(LoreException) as past_the_check:
+        admin.repo.repository_rename(f"{owner.repo.name}-renamed")
+    assert past_the_check.value.returncode == NOT_SUPPORTED, past_the_check.value
+    [data] = parse_jsonl(
+        owner.repo.repository_info(owner.repo.remote_path, json=True),
+        "repositoryData",
+    )
+    assert data["name"] == owner.repo.name
+
+
+@pytest.mark.smoke
+def test_repository_rename_on_a_rebac_registry_calls_no_registry(auth_env, make_actor):
+    """`RebacApi`, the registry of a server with `auth_url` and no `user_url`,
+    has no rename operation: the server answers `UNIMPLEMENTED` without a
+    registry call, and the repository keeps its name."""
+    mock = auth_env.mock
+    owner = provision_owner(auth_env, make_actor, "rebac-rename", USER1)
+    registry_methods = ("CreateResource", "DeleteResource", "RepositoryRename")
+    calls_before = {method: mock.calls[method] for method in registry_methods}
+    new_name = f"{owner.repo.name}-renamed"
+
+    with pytest.raises(LoreException) as refused:
+        owner.repo.repository_rename(new_name)
+
+    assert refused.value.returncode == NOT_SUPPORTED, refused.value
+    assert rename_status(auth_env, owner, new_name) == grpc.StatusCode.UNIMPLEMENTED
+    assert {method: mock.calls[method] for method in registry_methods} == calls_before
+    assert server_name(owner) == owner.repo.name
+    with pytest.raises(NotFound):
+        owner.repo.repository_info(remote_url_of(owner.repo, new_name))
 
 
 @pytest.mark.smoke
@@ -1321,7 +1506,7 @@ def test_cli_notification_subscribe_follows_the_grant(auth_env, make_actor):
             identity_token=unscoped,
             access_token=unscoped,
         )
-    assert refused.value.returncode == 17, refused.value
+    assert refused.value.returncode == NOT_AUTHORIZED, refused.value
 
 
 # ---------------------------------------------------------------------------

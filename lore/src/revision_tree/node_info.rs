@@ -4,23 +4,26 @@
 //! `NodeID`. The record is uniform across every node, including the root;
 //! revision-level metadata is served separately by `lore_revision_tree_info`.
 
+use lore_base::cancellation::check_cancelled;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::types::Address;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
-use lore_revision::event::EventError;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::event::revision_tree::LoreRevisionTreeNodeInfoEventData;
-use lore_revision::interface::LoreError;
 use lore_revision::interface::LoreNodeStagedAction;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
 use lore_revision::node::INVALID_NODE;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::NodeIDExt;
 use lore_revision::node::ROOT_NODE;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -29,7 +32,17 @@ use crate::revision_tree::handle::LoreRevisionTree;
 
 /// Arguments for `lore_revision_tree_node_info`.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(node_info_impl)]
 pub struct LoreRevisionTreeNodeInfoArgs {
     /// Per-call correlation id echoed back in events
@@ -43,19 +56,7 @@ pub struct LoreRevisionTreeNodeInfoArgs {
 #[error_set]
 enum NodeInfoError {
     InvalidArguments,
-}
-
-impl EventError for NodeInfoError {
-    fn translated(&self) -> LoreError {
-        match self {
-            NodeInfoError::InvalidArguments(_) => LoreError::InvalidArguments,
-            NodeInfoError::Internal(_) => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
+    Cancelled,
 }
 
 fn invalid(reason: &str) -> NodeInfoError {
@@ -77,6 +78,12 @@ fn emit_node_info_error(id: u64, error_code: LoreErrorCode) {
     .send();
 }
 
+/// Report the call `id` stopped by a cancel, on its terminal, and make its error.
+fn cancelled(id: u64) -> NodeInfoError {
+    emit_node_info_error(id, LoreErrorCode::Cancelled);
+    NodeInfoError::from(Cancelled)
+}
+
 /// Fetch the per-node record for a single node id.
 ///
 /// On success the caller receives `LORE_EVENT_REVISION_TREE_NODE_INFO` carrying
@@ -88,20 +95,24 @@ fn emit_node_info_error(id: u64, error_code: LoreErrorCode) {
 /// name-table read); revision-level metadata is served by
 /// `lore_revision_tree_info`, not here. An invalid or unknown node id completes
 /// with `error_code = INVALID_ARGUMENTS`; a name-table read failure on a
-/// non-root node completes with `error_code = INTERNAL`. The verb materializes
-/// no bytes to disk.
+/// non-root node reports the read's own `error_code` and completes with
+/// `INTERNAL`. The verb materializes no bytes to disk.
 ///
 /// Node ids are opaque values issued by the API. An id the API never issued
 /// that happens to land on an unallocated slot of an existing block reads back
 /// as a zeroed record with an empty name; since every non-root node has a
 /// non-empty name, such an id is rejected with `INVALID_ARGUMENTS` rather than
 /// reported as a bogus record (consistent with `node_path`).
-pub async fn node_info(
+///
+/// A cancel stops the call while it waits for the handle, as a commit holds the handle alone, and
+/// right before it reads the node. Stopped there, it reports `CANCELLED` on its terminal and fails
+/// with `Cancelled`. Once it reads the node, the call runs to its end and reports its own status.
+pub fn node_info(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeNodeInfoArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, node_info_impl).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, node_info_impl)
 }
 
 async fn node_info_impl(
@@ -110,7 +121,7 @@ async fn node_info_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -128,9 +139,14 @@ async fn node_info_impl(
                 return Err(invalid("node id is invalid"));
             }
 
-            let access = internal.access_shared().await;
+            let Ok(access) = unless_cancelled(internal.access_shared()).await else {
+                return Err(cancelled(id));
+            };
             let state = access.state();
 
+            if check_cancelled().is_err() {
+                return Err(cancelled(id));
+            }
             let Ok(node) = state
                 .node(internal.repository_context.clone(), node_id)
                 .await
@@ -138,6 +154,11 @@ async fn node_info_impl(
                 emit_node_info_error(id, LoreErrorCode::InvalidArguments);
                 return Err(invalid("node id is unknown"));
             };
+
+            if node_id != ROOT_NODE && node.name_length == 0 {
+                emit_node_info_error(id, LoreErrorCode::InvalidArguments);
+                return Err(invalid("node id does not resolve to a named node"));
+            }
 
             let name = if node_id == ROOT_NODE {
                 String::new()
@@ -148,7 +169,7 @@ async fn node_info_impl(
                 {
                     Ok(name) => name,
                     Err(error) => {
-                        emit_node_info_error(id, LoreErrorCode::Internal);
+                        emit_node_info_error(id, LoreErrorCode::from_ffi_code(error.ffi_code()));
                         return Err(NodeInfoError::internal_with_context(
                             error,
                             "State::node_name_clone",
@@ -156,11 +177,6 @@ async fn node_info_impl(
                     }
                 }
             };
-
-            if node_id != ROOT_NODE && name.is_empty() {
-                emit_node_info_error(id, LoreErrorCode::InvalidArguments);
-                return Err(invalid("node id does not resolve to a named node"));
-            }
 
             // A discarded node reads as a freed slot does, whatever it was: one a delete left
             // for the commit to free keeps its kind and its staging for that commit alone.
@@ -190,7 +206,7 @@ async fn node_info_impl(
                 parent_id: node.parent,
                 kind,
                 staged_action,
-                mode: node.mode,
+                mode: NodeFileMode::caller_bits(node.mode),
                 size: node.size,
                 address,
                 file_id: address.context,
@@ -199,6 +215,6 @@ async fn node_info_impl(
             .send();
             Ok(())
         },
-    )
+    ))
     .await
 }

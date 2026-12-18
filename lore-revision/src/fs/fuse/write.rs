@@ -54,9 +54,13 @@ use lore_fuse::reply::OpenReply;
 use lore_fuse::reply::ReadFault;
 use smallvec::SmallVec;
 
+use crate::change::NodeChange;
 use crate::filter::FilterStates;
+use crate::fs::created_directory::created_after;
+use crate::fs::created_directory::effects_below;
 use crate::fs::fuse::FuseProviderError;
 use crate::fs::fuse::attr::host_attr;
+use crate::fs::fuse::attr::served_file_permissions;
 use crate::fs::fuse::filesystem::FuseFilesystem;
 use crate::fs::fuse::filesystem::HostKind;
 use crate::fs::fuse::filesystem::LookupCase;
@@ -77,6 +81,7 @@ use crate::fs::fuse::listing::Hit;
 use crate::fs::fuse::listing::Listing;
 use crate::fs::fuse::listing::ListingEntry;
 use crate::fs::fuse::listing::entry_flags;
+use crate::fs::fuse::listing::holds_local;
 use crate::fs::fuse::listing::is_representable;
 use crate::fs::fuse::local_tree::LocalKind;
 use crate::fs::fuse::operation::ServedContent;
@@ -84,8 +89,10 @@ use crate::fs::fuse::operation::ServedFile;
 use crate::fs::fuse::operation::StoredContent;
 use crate::fs::fuse::served::Served;
 use crate::fs::fuse::spelling::DEFAULT_TIMEOUTS;
+use crate::fs::fuse::view::child_view_states;
 use crate::fs::fuse::view::filter_states_to_u8;
 use crate::fs::fuse::view::view_line;
+use crate::fs::hold;
 use crate::fs::hold::SwapPhase;
 use crate::hash::hash_string;
 use crate::lore_warn;
@@ -630,19 +637,19 @@ impl Drop for TakenAside<'_> {
 
 impl LocalFiles {
     /// Opens `write`, creating it on first use, and empties the staging directory beside it.
-    /// Blocking.
+    /// Neither is made where the external directory that holds them is missing. Blocking.
     #[lore_macro::test_pub]
     pub(crate) fn open(write: &Path) -> Result<Self, FuseProviderError> {
         let root_path = write.to_path_buf();
         let staging = write.with_file_name(STAGING_DIRECTORY);
-        std::fs::create_dir_all(&root_path)
+        lore_io::create_dir_in_existing_parent(&root_path)
             .map_err(|error| open_failed("creating", &root_path, &error))?;
         if let Err(error) = std::fs::remove_dir_all(&staging)
             && error.kind() != std::io::ErrorKind::NotFound
         {
             return Err(open_failed("emptying", &staging, &error));
         }
-        std::fs::create_dir_all(&staging)
+        lore_io::create_dir_in_existing_parent(&staging)
             .map_err(|error| open_failed("creating", &staging, &error))?;
         let root = File::open(&root_path)
             .map_err(|error| open_failed("opening", &root_path, &error))?
@@ -1159,12 +1166,16 @@ pub(crate) enum Found {
         local: bool,
     },
     Symlink,
+    /// A link, which no write changes.
+    Link,
 }
 
 impl Found {
     fn of_entry(entry: &ListingEntry) -> Self {
         let local = entry.flags & entry_flags::LOCAL != 0;
-        if entry.flags & entry_flags::IS_DIR != 0 {
+        if entry.flags & entry_flags::LINK != 0 {
+            Self::Link
+        } else if entry.flags & entry_flags::IS_DIR != 0 {
             Self::Dir { local }
         } else if entry.flags & entry_flags::SYMLINK != 0 {
             Self::Symlink
@@ -1188,15 +1199,32 @@ pub(crate) struct Resolved {
     /// For a name nothing holds, its absence as the listing and the directory's log showed it,
     /// where they could and it was asked for ([`FuseFilesystem::resolve_to_attach`]).
     pub absent: Option<Absent>,
+    /// Where `node` is given, whether the view shows it: a row in view answered, the node holds
+    /// local content, or the view is empty. Otherwise a row the build found view-excluded
+    /// ([`Listing::hidden_row`]), the directory's log or the State by name answered, any of
+    /// which may name a node the view hides.
+    pub shown: bool,
 }
 
 impl Resolved {
+    /// The name `listing` holds at row `index`, whose entry is `entry`.
+    fn of_row(listing: &Listing, index: usize, entry: &ListingEntry, shown: bool) -> Self {
+        Self {
+            found: Found::of_entry(entry),
+            spelled: Name::from_slice(listing.name(index)),
+            node: Some(listing.node_ids[index]),
+            absent: None,
+            shown,
+        }
+    }
+
     fn nothing(name: &str) -> Self {
         Self {
             found: Found::Nothing,
             spelled: Name::from_slice(name.as_bytes()),
             node: None,
             absent: None,
+            shown: false,
         }
     }
 }
@@ -1211,7 +1239,7 @@ fn resolved_from_block(
     name: &str,
 ) -> Result<Option<Resolved>, Errno> {
     block
-        .read_node_and_name(Node::index(node_id), |node, held| {
+        .read_node_and_name(node_id, |node, held| {
             if !holds_name(node, dir, hash_string(name)) {
                 return Ok(None);
             }
@@ -1224,6 +1252,7 @@ fn resolved_from_block(
                 spelled: Name::from_slice(held.as_bytes()),
                 node: Some(node_id),
                 absent: None,
+                shown: holds_local(node),
             }))
         })
         .map_err(|error| unnamed(name, &error))
@@ -1447,7 +1476,7 @@ impl FuseFilesystem {
     /// directory and its detach, or a rename replacing it), the create's host step may have made
     /// the host directory again, and other creates their entries in it: the entry goes at the path
     /// the inodes spell, orphaned ones included, and then the directory's host directory, while
-    /// left empty, so the next mount takes no directory back (H11); the last create to go removes
+    /// left empty, so the next mount takes no directory back; the last create to go removes
     /// it. That host directory stays unless the State finds no node at the place: any node there,
     /// as a directory renamed over the gone one, any error finding it, or a create's or rename's
     /// claim on the name keeps it. The State is read before any host path is built, so no await
@@ -1864,24 +1893,31 @@ impl FuseFilesystem {
             (listing.lookup(name), None)
         };
         let resolved = match hit {
-            Hit::Listed(index, entry) => Some(Resolved {
-                found: Found::of_entry(&entry),
-                spelled: Name::from_slice(listing.name(index)),
-                node: Some(listing.node_ids[index]),
-                absent: None,
-            }),
-            Hit::Miss => Some(Resolved {
-                absent,
-                ..Resolved::nothing(name)
-            }),
+            Hit::Listed(index, entry) => Some(Resolved::of_row(&listing, index, &entry, true)),
+            Hit::Miss => {
+                let hidden = if to_attach && absent.is_none() {
+                    listing.hidden_row(name)
+                } else {
+                    None
+                };
+                Some(match hidden {
+                    Some((index, entry)) => Resolved::of_row(&listing, index, &entry, false),
+                    None => Resolved {
+                        absent,
+                        ..Resolved::nothing(name)
+                    },
+                })
+            }
             Hit::Added(node_id, block) => resolved_from_block(&block, dir, node_id, name)?,
             Hit::Stale => None,
         };
         drop(listing);
-        match resolved {
-            Some(resolved) => Ok(resolved),
-            None => self.resolved_by_name(served, dir, name).await,
-        }
+        let mut resolved = match resolved {
+            Some(resolved) => resolved,
+            None => self.resolved_by_name(served, dir, name).await?,
+        };
+        resolved.shown |= served.repository.filter.view.is_empty();
+        Ok(resolved)
     }
 
     /// What `name` holds in directory `dir`, found by name in the State.
@@ -1915,8 +1951,11 @@ impl FuseFilesystem {
 
     /// CREATE, MKNOD, MKDIR and SYMLINK: `name` in `parent` as `kind`, with `mode`, a symlink
     /// pointing at `target`: the host entry under `write/`, then a dirty, zero-address
-    /// local-content node attached to the parent's. Without `fetch`, a directory whose listing
-    /// needs a build answers [`ReadFault::WouldFetch`] before any change.
+    /// local-content node attached to the parent's, or, where a node of `kind` the view hides
+    /// holds the name, that node taken over, as an ordinary instance holds nothing there
+    /// ([`Self::take_over_hidden`]); a directory taken over accepts a host directory standing
+    /// there already, as one emptied before a remount does. Without `fetch`, a directory whose
+    /// listing needs a build, or a take-over, answers [`ReadFault::WouldFetch`].
     pub(crate) async fn create_node(
         &self,
         parent: u64,
@@ -1927,15 +1966,39 @@ impl FuseFilesystem {
     ) -> Result<EntryReply, ReadFault> {
         let local = self.writable()?;
         let name = new_name(name)?;
-        let (dir_node, parent_filter) = self.dir_node(parent)?;
+        let (dir_node, parent_filter) = self.dir_to_change(parent)?;
         let served = self.served();
-        let absent = match self.resolve_to_attach(&served, parent, name, fetch).await? {
+        let (absent, holder) = match self.resolve_to_attach(&served, parent, name, fetch).await? {
             Resolved {
                 found: Found::Nothing,
                 absent,
                 ..
-            } => absent,
+            } => (absent, None),
+            Resolved {
+                found,
+                spelled,
+                node: Some(holder),
+                shown: false,
+                ..
+            } => (
+                None,
+                Some((holder, found.is_dir(), spelled[..] == *name.as_bytes())),
+            ),
             _ => return Err(Errno::EEXIST.into()),
+        };
+        let hidden = match holder {
+            Some((holder, is_dir, spelled)) => {
+                let at = (parent, parent_filter);
+                let held = (name, holder, is_dir, spelled);
+                let hiding = self
+                    .hidden_holder(&served, at, held, Some(kind), fetch)
+                    .await?;
+                if hiding != Hiding::TakenOver {
+                    return Err(Errno::EEXIST.into());
+                }
+                Some(holder)
+            }
+            None => None,
         };
         let name_hash = hash_string(name);
         // Every kind: a lookup finding the node before its inode waits for this.
@@ -1945,7 +2008,17 @@ impl FuseFilesystem {
                 self.write_step_allowed(WriteStep::HostPathBuilt { parent });
                 let made = self.with_host_dirs_made(parent, made_dirs, || match kind {
                     LocalKind::File => local.create_file(path, mode).map(Some),
-                    LocalKind::Dir => local.mkdir(path, mode).map(|()| None),
+                    LocalKind::Dir => match local.mkdir(path, mode) {
+                        Err(Errno::EEXIST)
+                            if hidden.is_some()
+                                && local.stat(path).is_ok_and(|stat| {
+                                    stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+                                }) =>
+                        {
+                            Ok(None)
+                        }
+                        made => made.map(|()| None),
+                    },
                     LocalKind::Symlink => local.symlink(target, path).map(|()| None),
                 });
                 if made.is_ok() {
@@ -1962,52 +2035,47 @@ impl FuseFilesystem {
             .and_then(|file| file_stat(file).ok())
             .map_or(0, |stat| stat.st_ino);
         let executable = kind == LocalKind::File && mode & 0o111 != 0;
-        let (flags, ext) = match kind {
-            LocalKind::Dir => (NodeFlags::NoFlags, NodeExtFlags::LocalContent),
-            LocalKind::File => (NodeFlags::File, NodeExtFlags::LocalContent),
-            LocalKind::Symlink => (
-                NodeFlags::File,
-                NodeExtFlags::LocalContent | NodeExtFlags::Symlink,
-            ),
-        };
-        let node = Node {
-            flags: (flags | NodeFlags::DirtyAdd).bits(),
-            ext_flags: ext.bits(),
-            mode: if executable {
-                NodeFileMode::Executable.bits()
-            } else {
-                0
-            },
-            size: if kind == LocalKind::Symlink {
-                target.len() as u64
-            } else {
-                0
-            },
-            ..Node::default()
-        };
-        let node_id = match self
-            .attach_local(&served, dir_node, node, name, (fetch, absent.as_ref()))
+        let shape = Shape::of(kind, executable, target);
+        let claimed = if let Some(holder) = hidden {
+            Self::take_over_hidden(&served, dir_node, (name, holder), shape)
+                .await
+                .map(|()| (holder, true))
+        } else {
+            self.attach_local(
+                &served,
+                dir_node,
+                shape.added(),
+                name,
+                (fetch, absent.as_ref()),
+            )
             .await
-        {
-            Ok(node_id) => node_id,
+            .map(|node_id| (node_id, false))
+        };
+        let (node_id, taken_over) = match claimed {
+            Ok(claimed) => claimed,
             Err(fault) => {
-                let entry = (name, kind == LocalKind::Dir);
-                self.remove_failed_entry(&served, (parent, dir_node), entry, fetch)
-                    .await;
+                // A directory another create took over holds that create's host directory.
+                if !matches!(fault, ReadFault::Errno(Errno::EEXIST)) || hidden.is_none() {
+                    let entry = (name, kind == LocalKind::Dir);
+                    self.remove_failed_entry(&served, (parent, dir_node), entry, fetch)
+                        .await;
+                }
                 return Err(fault);
             }
         };
-        if kind == LocalKind::Dir {
+        if kind == LocalKind::Dir && !taken_over {
             self.cache_empty_listing(&served, node_id);
         }
         self.write_step_allowed(WriteStep::Created);
         self.invalidate_spellings(parent, name_hash, name.as_bytes());
+        self.show_written(parent);
         let inode_kind = match kind {
             LocalKind::File => InodeKind::File {
                 address: Address::default(),
                 size: 0,
                 executable,
                 local: true,
+                source: 0,
             },
             LocalKind::Symlink => InodeKind::Symlink,
             LocalKind::Dir => {
@@ -2022,7 +2090,10 @@ impl FuseFilesystem {
                     filter_state: filter_states_to_u8(state),
                     view_line: view_line(state),
                     node: node_id,
-                    local: true,
+                    local: !taken_over,
+                    link: false,
+                    entered: false,
+                    source: 0,
                 }
             }
         };
@@ -2060,6 +2131,99 @@ impl FuseFilesystem {
             generation: 0,
             attr,
             timeouts,
+        })
+    }
+
+    /// Takes over `holder`, named `name` in directory node `dir`, a node the view hides that a
+    /// create of the kind in `shape` takes ([`Self::hidden_holder`]): a directory is marked
+    /// dirty, which lists it outside the view with what the view hides below it still hidden,
+    /// and a file or symlink takes `shape`'s mode, size and extension flags as local content.
+    /// The node is then logged as attached to `dir`, so a listing that left it out finds it
+    /// ([`crate::state::ServedNodes::node_relist`]). A directory another create marked first
+    /// answers `EEXIST` ([`crate::state::ServedNodes::node_claim`]), as a host directory standing
+    /// already keeps `mkdirat` from telling the two creates apart.
+    ///
+    /// Cold, and boxed: a take-over is rare, and inline it would grow the future of every
+    /// create.
+    fn take_over_hidden<'a>(
+        served: &'a Served,
+        dir: NodeID,
+        (name, holder): (&'a str, NodeID),
+        shape: Shape,
+    ) -> crate::BoxFuture<'a, Result<(), ReadFault>> {
+        Box::pin(async move {
+            let failed = |error: StateError| state_errno("take over", name, &error);
+            let nodes = served.state.served();
+            if shape.kind == LocalKind::Dir {
+                if !nodes
+                    .node_claim(&served.repository, holder)
+                    .await
+                    .map_err(failed)?
+                {
+                    return Err(Errno::EEXIST.into());
+                }
+                nodes.node_relist(holder, dir);
+                return Ok(());
+            }
+            nodes
+                .node_copy_up(
+                    &served.repository,
+                    holder,
+                    dir,
+                    (shape.mode, shape.size),
+                    (NodeFlags::DirtyModify, shape.kind.node_flags().1),
+                )
+                .await
+                .map_err(failed)?;
+            nodes.node_relist(holder, dir);
+            Ok(())
+        })
+    }
+
+    /// What `holder` answers a create or a rename of `kind` at `name` in directory inode `parent`,
+    /// whose view states are `parent_filter` ([`Hiding`]). `is_dir` and `spelled` say whether the
+    /// holder is a directory and spelled `name`. A holder the view hides is taken over where it is
+    /// of `kind`, spelled `name`, as the host entry and the inode carry that spelling, and
+    /// [`takes_over`] allows it; `None` takes over nothing. Without `fetch`, a holder whose block
+    /// is not in memory, or one to take over, answers [`ReadFault::WouldFetch`].
+    ///
+    /// Cold, and boxed: it runs only where a node the view may hide holds the name, and inline it
+    /// would grow the future of every create and rename.
+    fn hidden_holder<'a>(
+        &'a self,
+        served: &'a Served,
+        (parent, parent_filter): (u64, FilterStates),
+        (name, holder, is_dir, spelled): (&'a str, NodeID, bool, bool),
+        kind: Option<LocalKind>,
+        fetch: bool,
+    ) -> crate::BoxFuture<'a, Result<Hiding, ReadFault>> {
+        Box::pin(async move {
+            // No exclusion event: a take-over makes the path visible, and a directory's inode
+            // reports its own.
+            let path = self.path_of(parent)?.0.join(name);
+            if !child_view_states(&served.repository, parent_filter, &path, is_dir).1 {
+                return Ok(Hiding::Shown);
+            }
+            let node = match served.state.resident_block(NodeBlock::index(holder)) {
+                Some(block) => block.node(Node::index(holder)),
+                None if !fetch => return Err(ReadFault::WouldFetch),
+                None => served
+                    .state
+                    .node(served.repository.clone(), holder)
+                    .await
+                    .map_err(|error| state_errno("take over", name, &error))?,
+            };
+            let hiding = match kind {
+                _ if holds_local(&node) => Hiding::Shown,
+                Some(kind) if spelled && takes_over(&node, kind == LocalKind::Dir) => {
+                    Hiding::TakenOver
+                }
+                _ => Hiding::Refused,
+            };
+            if hiding == Hiding::TakenOver && !fetch {
+                return Err(ReadFault::WouldFetch);
+            }
+            Ok(hiding)
         })
     }
 
@@ -2243,6 +2407,8 @@ impl FuseFilesystem {
         let local = self.writable()?;
         let kept = match self.inodes().get(ino).ok_or(Errno::ENOENT)?.kind {
             InodeKind::File { local: true, .. } => None,
+            // What a link serves, which no write changes.
+            InodeKind::File { source, .. } if source != 0 => return Err(Errno::EROFS.into()),
             InodeKind::File { size, .. } => Some(truncate_to.map_or(size, |len| len.min(size))),
             InodeKind::Dir { .. } => return Err(Errno::EISDIR.into()),
             InodeKind::Symlink => return Err(Errno::EINVAL.into()),
@@ -2299,8 +2465,11 @@ impl FuseFilesystem {
             let entry = self.inodes().get(ino).ok_or(Errno::ENOENT)?;
             match entry.kind {
                 InodeKind::File { local: true, .. } => return Ok(()),
-                // Its path is gone, and a copy-up has nowhere to go.
-                InodeKind::File { .. } if entry.orphaned => return Err(Errno::EROFS.into()),
+                // Its path is gone, and a copy-up has nowhere to go; what a link serves no write
+                // changes.
+                InodeKind::File { source, .. } if entry.orphaned || source != 0 => {
+                    return Err(Errno::EROFS.into());
+                }
                 InodeKind::File {
                     address,
                     size,
@@ -2344,7 +2513,7 @@ impl FuseFilesystem {
         if len != content {
             file.set_len(len).map_err(|error| io_errno(&error))?;
         }
-        set_file_mode(&file, if executable { 0o755 } else { 0o644 })?;
+        set_file_mode(&file, served_file_permissions(executable))?;
         let ((), raced) =
             self.at_host_path_watched(parent, Some(name.as_bytes()), |path, made_dirs| {
                 self.write_step_allowed(WriteStep::CopyUpPathBuilt { parent });
@@ -2495,7 +2664,8 @@ impl FuseFilesystem {
     }
 
     /// SETATTR of inode `ino`: size, mode and times; owner and group only as they are. A
-    /// tracked file is copied up first, and a tracked directory takes a new time only.
+    /// tracked file is copied up first, a tracked directory takes a new time only, and a link and
+    /// what it serves take nothing (`EROFS`).
     pub(crate) async fn setattr_node(
         &self,
         ino: u64,
@@ -2503,6 +2673,15 @@ impl FuseFilesystem {
         fetch: bool,
     ) -> Result<AttrReply, ReadFault> {
         let local = self.writable()?;
+        if self
+            .inodes()
+            .get(ino)
+            .ok_or(Errno::ENOENT)?
+            .kind
+            .is_read_only()
+        {
+            return Err(Errno::EROFS.into());
+        }
         let valid = attr.valid;
         let context = self.attr_context();
         if (valid & setattr_valid::UID != 0 && attr.uid != context.uid)
@@ -2646,11 +2825,13 @@ impl FuseFilesystem {
         fetch: bool,
     ) -> Result<(), ReadFault> {
         self.writable()?;
+        self.dir_to_change(parent)?;
         let name = std::str::from_utf8(name).map_err(|_invalid| Errno::ENOENT)?;
         let served = self.served();
         let resolved = self.resolve(&served, parent, name, fetch).await?;
         match (resolved.found, dir) {
             (Found::Nothing, _) => return Err(Errno::ENOENT.into()),
+            (Found::Link, _) => return Err(Errno::EROFS.into()),
             (found, true) if !found.is_dir() => return Err(Errno::ENOTDIR.into()),
             (found, false) if found.is_dir() => return Err(Errno::EISDIR.into()),
             _ => {}
@@ -2666,6 +2847,9 @@ impl FuseFilesystem {
         removed
     }
 
+    /// Removes node `node_id`, inode `ino` in directory `parent`, as `resolved` found it. A
+    /// directory goes only while its chain holds what its emptiness check walked, so an entry a
+    /// create or a swap attached since keeps it.
     async fn remove_held(
         &self,
         served: &Served,
@@ -2679,8 +2863,6 @@ impl FuseFilesystem {
         let dir = resolved.found.is_dir();
         let mut checks: u8 = 0;
         loop {
-            // A directory goes only while its chain holds what its emptiness check walked, so an
-            // entry a create or a swap attached since keeps it (H11).
             let unchanged = if dir {
                 let Some(unchanged) = self.dir_is_empty(served, ino, fetch, false).await? else {
                     return Err(Errno::ENOTEMPTY.into());
@@ -2715,6 +2897,7 @@ impl FuseFilesystem {
                         self.inodes().orphan(ino);
                         self.invalidate_spellings(parent, hash_string(spelled), spelled.as_bytes());
                         self.touch_dir(parent);
+                        self.show_written(parent);
                         return Ok(());
                     }
                     Ok(false) => self.restore_aside(local, parent, spelled, aside),
@@ -2798,7 +2981,7 @@ impl FuseFilesystem {
                     ],
                 })
             }
-            Found::File { local: false } | Found::Nothing => Ok(Aside::Nothing),
+            Found::File { local: false } | Found::Nothing | Found::Link => Ok(Aside::Nothing),
         })
     }
 
@@ -2954,18 +3137,19 @@ impl FuseFilesystem {
         let served = self.served();
         let from = Side {
             dir: parent,
-            node: self.dir_node(parent)?.0,
+            node: self.dir_to_change(parent)?.0,
             name,
         };
         let to = Side {
             dir: newparent,
-            node: self.dir_node(newparent)?.0,
+            node: self.dir_to_change(newparent)?.0,
             name: newname,
         };
         let source = self.resolve(&served, from.dir, name, fetch).await?;
         let same_name = from.dir == to.dir && fold_eq(name, newname);
         match source.found {
             Found::Nothing => return Err(Errno::ENOENT.into()),
+            Found::Link => return Err(Errno::EROFS.into()),
             // A change of case alone respells the directory in place, whatever it holds.
             Found::Dir { .. } if same_name => {}
             Found::Dir { local: false } => return Err(Errno::EXDEV.into()),
@@ -2987,6 +3171,11 @@ impl FuseFilesystem {
         renamed
     }
 
+    /// The rename of the source at inode `ino`, resolved as `source`, once held: the target
+    /// resolved, then replaced. A file or symlink the view hides, renamed over by a file, is no
+    /// target, as an ordinary instance holds nothing there: the State step replaces it
+    /// ([`Self::rename_in_state`]), and the host holds nothing to set aside. Another node the view
+    /// hides at the target, but a link, answers `EEXIST` ([`Self::hidden_holder`]).
     async fn rename_held(
         &self,
         served: &Served,
@@ -3002,9 +3191,28 @@ impl FuseFilesystem {
             self.resolve_to_attach(served, to.dir, to.name, fetch)
                 .await?
         };
+        if target.found == Found::Link {
+            return Err(Errno::EROFS.into());
+        }
+        let hiding = match target.node {
+            Some(holder) if !target.shown => {
+                let kind = (matches!(source.found, Found::File { .. })
+                    && matches!(target.found, Found::File { .. } | Found::Symlink))
+                .then_some(LocalKind::File);
+                let at = (to.dir, self.dir_to_change(to.dir)?.1);
+                let spelled = target.spelled[..] == *to.name.as_bytes();
+                let holder = (to.name, holder, target.found.is_dir(), spelled);
+                self.hidden_holder(served, at, holder, kind, fetch).await?
+            }
+            _ => Hiding::Shown,
+        };
+        if hiding == Hiding::Refused {
+            return Err(Errno::EEXIST.into());
+        }
+        let hidden = hiding == Hiding::TakenOver;
         let mut replaced = None;
         let mut counted = false;
-        if target.found != Found::Nothing {
+        if target.found != Found::Nothing && !hidden {
             if flags & libc::RENAME_NOREPLACE != 0 {
                 return Err(Errno::EEXIST.into());
             }
@@ -3198,6 +3406,7 @@ impl FuseFilesystem {
         }
         self.invalidate_spellings(from.dir, from_hash, from.name.as_bytes());
         self.invalidate_spellings(to.dir, to_hash, to.name.as_bytes());
+        self.show_written(to.dir);
         // The kernel moves the source's dentry to the name it renamed to, so it caches that
         // spelling with no LOOKUP recording it: a swap removing the name drops it only where it
         // is recorded.
@@ -3544,7 +3753,7 @@ impl FuseFilesystem {
             let Some((_, block)) = &current else {
                 return Err(ReadFault::WouldFetch);
             };
-            let (child, name) = block.node_and_name_ref(Node::index(child_id));
+            let (child, name) = block.node_and_name_ref(child_id);
             if child.parent != node {
                 return Err(ReadFault::WouldFetch);
             }
@@ -3651,6 +3860,48 @@ impl FuseFilesystem {
         Ok(())
     }
 
+    /// Places `placing` as `name` in directory inode `parent` of the filesystem State: a link
+    /// node of the instance's own tree in place of what stands there, the taking away of the link
+    /// standing there, or a copy of a committed node where nothing stands
+    /// ([`hold::place_link`], [`hold::place_copy`]), serialized with swaps; answers whether the
+    /// State changed. The inode the kernel holds at the name is orphaned, so a lookup finds what
+    /// was placed. A directory inside a link takes nothing: the link's pin serves it.
+    pub(crate) async fn place(
+        &self,
+        parent: u64,
+        name: &str,
+        placing: hold::Placing<'_>,
+    ) -> Result<bool, Errno> {
+        if self
+            .inodes()
+            .get(parent)
+            .is_some_and(|entry| entry.kind.is_read_only())
+        {
+            return Ok(false);
+        }
+        let _swaps = self.swap_plan().lock().await;
+        let (dir, _) = self.dir_node(parent)?;
+        let served = self.served();
+        let held = (&served.repository, &*served.state);
+        let placed = match placing {
+            hold::Placing::Link(link) => hold::place_link(held, dir, name, link).await,
+            hold::Placing::Copy(side) => hold::place_copy(held, dir, name, side).await,
+        }
+        .map_err(|error| {
+            lore_warn!("FUSE placing '{name}' failed: {error}");
+            Errno::EIO
+        })?;
+        if placed {
+            let name_hash = hash_string(name);
+            if let Some(ino) = self.inodes().find_child(parent, name_hash, name) {
+                self.inodes().orphan(ino);
+            }
+            self.invalidate_spellings(parent, name_hash, name.as_bytes());
+            self.touch_dir(parent);
+        }
+        Ok(placed)
+    }
+
     /// Drops the kernel's dentries for every other spelling of `name`'s key in `parent`, which
     /// the change being answered leaves stale. Queued on the mount's notification thread without
     /// waiting: the kernel holds `parent` locked until this request is answered.
@@ -3742,6 +3993,13 @@ impl FuseFilesystem {
     /// by the node, place and inode recorded at its read, never by its path. A file or directory
     /// that cannot be read stays dirty, which is where it stood. Serialized with swaps.
     ///
+    /// The commit recorded the time each file showed as it was read, however recent. Before the
+    /// flips, the filesystem holding `write/` is waited on until it stamps later than each of them
+    /// ([`crate::state::wait_until_settled`]), so a write after a flip shows a later time; a file
+    /// a write changed since its read stays local, and its record is cleared, whatever time a
+    /// diff recorded for it before the lock was taken, and the records written back, so a diff
+    /// reads the file rather than compare it by a time.
+    ///
     /// `handed` are the directories the commit adds or moves, settled as the others are, empty
     /// ones included. The host directories of those cleared go once the deletion list is
     /// rewritten. Answers whether every step completed with no error, swallowed ones included,
@@ -3754,8 +4012,17 @@ impl FuseFilesystem {
         served: &ServedContent,
         handed: Vec<RelativePath>,
     ) -> Result<bool, FuseProviderError> {
-        if self.local_files().is_none() {
+        let Some(local) = self.local_files() else {
             return Ok(true);
+        };
+        let stored = served.stored_files();
+        if let Some(mtime_max) = stored.iter().map(|file| file.mtime).max() {
+            // Boxed, once per commit: the probe's futures would otherwise sit in the commit's.
+            Box::pin(crate::state::wait_until_settled(
+                local.staging_dir(),
+                mtime_max,
+            ))
+            .await;
         }
         let _swaps = self.swap_plan().lock().await;
         if let Some(hook) = self.commit_hook() {
@@ -3768,7 +4035,7 @@ impl FuseFilesystem {
         let mut dirs = handed;
         let mut kept = Vec::new();
         let mut unheld = Vec::new();
-        for file in served.stored_files() {
+        for file in stored {
             match self.flip_to_tracked(&current, &file).await {
                 Ok(Flip::Flipped) => {
                     self.count_commit_outcome(true);
@@ -3799,8 +4066,12 @@ impl FuseFilesystem {
             }
         }
         let mut gone = Vec::new();
+        let cleared = !kept.is_empty();
         for file in kept {
             self.count_commit_outcome(false);
+            self.recorded_times()
+                .set(&repository, &file.spelled, 0)
+                .await;
             match self.keep_committed(&current, &file).await {
                 Ok(true) => dirs.push(file.spelled.parent_path()),
                 Ok(false) => gone.push(file.spelled),
@@ -3812,6 +4083,10 @@ impl FuseFilesystem {
                     clean = false;
                 }
             }
+        }
+        if cleared && let Err(error) = Box::pin(self.recorded_times().write_back(&repository)).await
+        {
+            lore_warn!("FUSE writing back the records a commit cleared failed: {error}");
         }
         // Unread, the list is left whole, and the settle stays owed.
         let listed = self.read_deletions().unwrap_or_else(|| {
@@ -3844,7 +4119,64 @@ impl FuseFilesystem {
         self.rewrite_deletions((&mut in_revision, &mut in_state), listed, gone)
             .await?;
         self.remove_settled_host_dirs(&current, &settled.cleared);
+        self.relist_committed(&settled.cleared);
         Ok(clean && settled.clean)
+    }
+
+    /// Serves from the store each of `files`, local files whose content an operation read from
+    /// `served` and found to be what `revision` holds for their node, as [`Self::committed`] flips
+    /// the files a commit stored ([`Self::flip_to_tracked`]): a file a write changed since its
+    /// read stays local. Then, as after a commit, the deletion list keeps only the paths the
+    /// revision holds and the State does not serve from it, so a path a move recorded while the
+    /// file was read leaves it.
+    /// Serialized with swaps; where `served` is no longer the one served, or stands at another
+    /// revision, nothing is flipped. Answers how many files it flipped.
+    pub(crate) async fn serve_unchanged(
+        &self,
+        files: &[ServedFile],
+        served: &Arc<Served>,
+        revision: &State,
+    ) -> usize {
+        if self.local_files().is_none() || files.is_empty() {
+            return 0;
+        }
+        let _swaps = self.swap_plan().lock().await;
+        if let Some(hook) = self.commit_hook() {
+            hook().await;
+        }
+        let current = self.served();
+        if !Arc::ptr_eq(&current, served) || current.revision() != revision.revision() {
+            return 0;
+        }
+        let mut flipped = 0;
+        let mut unheld = Vec::new();
+        for file in files {
+            match self.flip_to_tracked(&current, file).await {
+                Ok(Flip::Flipped) => flipped += 1,
+                Ok(Flip::Kept) => {}
+                Ok(Flip::Unheld(held)) => unheld.push(*held),
+                Err(error) => lore_warn!(
+                    "FUSE serving '{}' from the store failed: {error}",
+                    file.spelled
+                ),
+            }
+        }
+        for (settled, file) in unheld.iter().enumerate() {
+            if settled % SETTLES_BETWEEN_YIELDS == SETTLES_BETWEEN_YIELDS - 1 {
+                tokio::task::yield_now().await;
+            }
+            flipped += usize::from(self.settle_unheld(&current, file));
+        }
+        if flipped > 0
+            && let Err(error) = self
+                .rewrite_deletions_for(&current, (revision, &current.repository))
+                .await
+        {
+            lore_warn!(
+                "FUSE rewriting the deletion list after serving files from the store failed: {error}"
+            );
+        }
+        flipped
     }
 
     /// Arms the settle a commit owes before its revision may become current ([`SettleOwed`]),
@@ -3979,7 +4311,9 @@ impl FuseFilesystem {
     /// the committed bytes through it. With `since`, an inode found after a read that no inode
     /// held, no write may be arriving at `place` and no written inode of the node forgotten since
     /// that read's count: the forget marks the node under the number's shard lock, which this
-    /// inode's insert took after it, so the check under its guard sees the mark.
+    /// inode's insert took after it, so the check under its guard sees the mark. It must stand for
+    /// `node_id`: after a swap of two directories holding the same names, the read path holds the
+    /// other node's inode (the hazard A flip through another node's inode).
     fn flip_held(
         &self,
         path: &RelativePath,
@@ -4007,8 +4341,6 @@ impl FuseFilesystem {
             let Some(mut entry) = self.inodes().get_mut(ino) else {
                 return Ok(false);
             };
-            // The inode must stand for the node flipped: after a swap of two directories
-            // holding the same names, the read path holds the other node's inode (H25).
             let unchanged = !entry.orphaned
                 && entry.node == node_id
                 && entry.incarnation == incarnation
@@ -4068,7 +4400,10 @@ impl FuseFilesystem {
         settled
     }
 
-    /// [`Self::settle_unheld`] with the name claimed.
+    /// [`Self::settle_unheld`] with the name claimed. The host file at the read path may be another
+    /// node's: after a swap of two directories holding the same names, the path leads elsewhere
+    /// (the hazard A flip through another node's inode), so it flips only where the host file set
+    /// aside is the one found before and the path still leads to the file's node.
     fn settle_claimed(&self, current: &Served, local: &LocalFiles, file: &Unheld) -> bool {
         let path = &file.served.spelled;
         self.write_step_allowed(WriteStep::Settle {
@@ -4104,8 +4439,6 @@ impl FuseFilesystem {
         // With the host file aside, a lookup below a directory inode made since makes no local
         // inode of the file, so one found now covers every inode that could hold it.
         let dir = held.or_else(parent);
-        // The host file at the read path may be another node's: after a swap of two directories
-        // holding the same names, the path leads elsewhere (H25).
         let flipped = std::fs::symlink_metadata(&aside.staged)
             .is_ok_and(|taken| taken.dev() == file.host.st_dev && taken.ino() == file.host.st_ino)
             && path_leads_to(&current.state, file.served.node, path)
@@ -4513,77 +4846,85 @@ impl FuseFilesystem {
 
     /// Gives local file `node_id`, at `path` as the State spells it and held at `place`, the
     /// content `target` over its local content, as a forced sync does: its node takes `target`
-    /// clean, the inode the kernel holds at the path turns store-served under its write guard,
-    /// which a WRITE holds across its host operation, and the host file leaves `write/` under the
-    /// same guard. The name is claimed throughout and recorded settled, as a commit's flip of a
-    /// file no inode holds is ([`Self::settle_unheld`]), so a lookup that read the file local
-    /// before makes no inode of it. Answers whether the node changed; a symbolic link, or a node
-    /// moved meanwhile, is left as it stands.
-    pub(crate) async fn overwrite_local_file(
-        &self,
-        current: &Served,
-        path: &RelativePath,
+    /// clean, the inode the kernel holds at the path turns store-served at `mtime`, the time the
+    /// caller records for the path, under its write guard, which a WRITE holds across its host
+    /// operation, and the host file leaves `write/` under the same guard. The name is claimed
+    /// throughout and recorded settled, as a commit's flip of a file no inode holds is
+    /// ([`Self::settle_unheld`]), so a lookup that read the file local before makes no inode of
+    /// it. Answers whether the node changed; a symbolic link, or a node moved meanwhile, is left
+    /// as it stands.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    pub(crate) fn overwrite_local_file<'a>(
+        &'a self,
+        current: &'a Served,
+        path: &'a RelativePath,
         node_id: NodeID,
         place: (NodeID, u64),
-        target: &StoredContent,
-    ) -> Result<bool, FuseProviderError> {
-        let Some(local) = self.local_files() else {
-            return Ok(false);
-        };
-        let block = current
-            .state
-            .block(current.repository.clone(), NodeBlock::index(node_id))
-            .await
-            .forward_any::<FuseProviderError>("reading a node a sync overwrites")?;
-        let take = |held: &mut NodeContent<'_>| {
-            if !held.is_file() || held.ext_flags().contains(NodeExtFlags::Symlink) {
-                return false;
-            }
-            held.set_content(target.address, target.size, target.mode);
-            held.clear_dirty_flags()
-        };
-        let remove_host = || {
-            if let Some(host) = relative_host_path(path) {
-                match local.remove_path(&host, false) {
-                    Ok(()) | Err(Errno::ENOENT) => {}
-                    Err(errno) => {
-                        lore_warn!(
-                            "FUSE could not remove the overwritten '{path}' from write/: {errno:?}"
-                        );
+        target: &'a StoredContent,
+        mtime: u64,
+    ) -> impl Future<Output = Result<bool, FuseProviderError>> + 'a {
+        async move {
+            let Some(local) = self.local_files() else {
+                return Ok(false);
+            };
+            let block = current
+                .state
+                .block(current.repository.clone(), NodeBlock::index(node_id))
+                .await
+                .forward_any::<FuseProviderError>("reading a node a sync overwrites")?;
+            let take = |held: &mut NodeContent<'_>| {
+                if !held.is_file() || held.ext_flags().contains(NodeExtFlags::Symlink) {
+                    return false;
+                }
+                held.set_content(target.address, target.size, target.mode);
+                held.clear_dirty_flags()
+            };
+            let remove_host = || {
+                if let Some(host) = relative_host_path(path) {
+                    match local.remove_path(&host, false) {
+                        Ok(()) | Err(Errno::ENOENT) => {}
+                        Err(errno) => {
+                            lore_warn!(
+                                "FUSE could not remove the overwritten '{path}' from write/: {errno:?}"
+                            );
+                        }
                     }
                 }
-            }
-        };
-        let _settling = Settling {
-            claim: Some(local.settling.claim(place)),
-            settled: &local.settled,
-        };
-        let held = self.live_inode(path);
-        let changed = if let Some(mut entry) = held.and_then(|ino| self.inodes().get_mut(ino)) {
-            let changed = current
-                .state
-                .node_change_in_place(&block, node_id, place, take);
-            if changed {
-                entry.kind = committed_kind(target);
-                entry.host_epoch += 1;
-                entry.host_file = 0;
-                remove_host();
-                let ino = entry.ino;
-                drop(entry);
-                self.fragment_cache().forget(ino);
-            }
-            changed
-        } else {
-            let changed = current
-                .state
-                .node_change_in_place(&block, node_id, place, take);
-            if changed {
-                remove_host();
-            }
-            changed
-        };
-        local.settle_log.record(place);
-        Ok(changed)
+            };
+            let _settling = Settling {
+                claim: Some(local.settling.claim(place)),
+                settled: &local.settled,
+            };
+            let held = self.live_inode(path);
+            let changed = if let Some(mut entry) = held.and_then(|ino| self.inodes().get_mut(ino)) {
+                let changed = current
+                    .state
+                    .node_change_in_place(&block, node_id, place, take);
+                if changed {
+                    entry.kind = committed_kind(target);
+                    entry.host_epoch += 1;
+                    entry.host_file = 0;
+                    entry.mtime = mtime;
+                    remove_host();
+                    let ino = entry.ino;
+                    drop(entry);
+                    self.fragment_cache().forget(ino);
+                }
+                changed
+            } else {
+                let changed = current
+                    .state
+                    .node_change_in_place(&block, node_id, place, take);
+                if changed {
+                    remove_host();
+                }
+                changed
+            };
+            local.settle_log.record(place);
+            Ok(changed)
+        }
     }
 
     /// Removes the host file of `path`, a local file a forced sync detached.
@@ -4656,22 +4997,30 @@ impl FuseFilesystem {
     /// holding `target`'s content, and where it carries the name `before`, the revision served
     /// before the swap, gives its path, or `target` where `before` lacks it. One that differs
     /// keeps its address and flags, so a diff descends it. The clear is the served State's
-    /// ([`crate::state::ServedNodes::node_clear`]).
+    /// ([`crate::state::ServedNodes::node_clear`]). Settles from `changes`, the swap's, the answer
+    /// recorded of whether a plain instance creates each of them ([`Self::settle_answers`]), and
+    /// answers the parent of each answer changed or forgotten; then, under a view that can leave
+    /// a row to what lies below it, the parent of each directory settled whose answer no listing
+    /// of that parent records, sorted.
     pub(crate) async fn settle_swapped(
         &self,
         current: &Served,
         (target, before): (StateIn<'_>, StateIn<'_>),
-        dirs: Vec<RelativePath>,
-    ) {
+        (dirs, changes): (Vec<RelativePath>, &[NodeChange]),
+    ) -> (Vec<RelativePath>, Vec<RelativePath>) {
         let paths = with_ancestors(dirs);
         if paths.is_empty() {
-            return;
+            return (Vec::new(), Vec::new());
         }
         let mut pass = Box::new(SwapPass {
             in_revision: ChildIndex::new(target),
             in_before: ChildIndex::new(before),
             in_state: ChildIndex::new((&current.state, &current.repository)),
             scratch: ClearScratch::default(),
+            answered: Vec::new(),
+            emptied: Vec::new(),
+            decides: current.decides(),
+            unknown: Vec::new(),
         });
         for (_, dir) in &paths {
             if let Err(error) = self
@@ -4681,6 +5030,68 @@ impl FuseFilesystem {
                 lore_warn!("FUSE settling '{dir}' with a swap failed: {error}");
             }
         }
+        let mut unknown = std::mem::take(&mut pass.unknown);
+        unknown.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        unknown.dedup();
+        if pass.answered.is_empty() {
+            return (Vec::new(), unknown);
+        }
+        // Boxed: it runs once a swap, only where a listing records an answer, and inline it
+        // would grow the future of every swap's settle.
+        let answers: crate::BoxFuture<'_, _> =
+            Box::pin(self.settle_answers(current, changes, &mut pass));
+        (answers.await, unknown)
+    }
+
+    /// Drops the answers an earlier sync carried
+    /// ([`crate::fs::fuse::listing_cache::ListingCache::drop_carried`]), then settles the answer
+    /// recorded of each directory `pass` found answered from `changes` and the directories it found
+    /// emptied alone ([`created_after`]), each change below such a directory read once against the
+    /// view ([`effects_below`]), held against the address the directory has once settled, and
+    /// answers the parent of each answer it changed or forgot. Reads the record of each such
+    /// directory again, and nothing below it. The cold path of a swap's settle, taken only where a
+    /// listing records an answer.
+    async fn settle_answers(
+        &self,
+        current: &Served,
+        changes: &[NodeChange],
+        pass: &mut SwapPass<'_, '_, '_>,
+    ) -> Vec<RelativePath> {
+        current.listings.drop_carried();
+        let emptied = std::mem::take(&mut pass.emptied);
+        let below = {
+            let mut dirs: Vec<&str> = pass
+                .answered
+                .iter()
+                .map(|answered| answered.dir.as_str())
+                .collect();
+            dirs.sort_unstable();
+            effects_below(&current.repository.filter, changes, &emptied, &dirs)
+        };
+        let mut inside = String::new();
+        let mut parents = Vec::new();
+        for answered in std::mem::take(&mut pass.answered) {
+            inside.clear();
+            inside.push_str(answered.dir.as_str());
+            inside.push('/');
+            let first = below.partition_point(|(path, _)| path.as_str() < inside.as_str());
+            let effects = below[first..]
+                .iter()
+                .take_while(|(path, _)| path.as_str().starts_with(inside.as_str()))
+                .map(|(_, effect)| *effect);
+            let created = created_after(answered.was, effects);
+            let (created, address) = match pass.in_state.record(&answered.dir).await {
+                Ok(Some((_, record))) => (created, record.address),
+                _ => (None, Address::default()),
+            };
+            current
+                .listings
+                .settle_answer(answered.key, address, created);
+            if created != Some(answered.was) {
+                parents.push(answered.dir.parent_path());
+            }
+        }
+        parents
     }
 
     /// [`Self::settle_swapped`] of one directory, `dir`.
@@ -4692,19 +5103,42 @@ impl FuseFilesystem {
         pass: &mut SwapPass<'_, '_, '_>,
         dir: &RelativePath,
     ) -> Result<(), FuseProviderError> {
+        let decides = pass.decides;
         // What the settle reads of each record, copied out: no record is held across a lookup.
         let (found, own, hash) = match pass.in_state.record(dir).await? {
-            Some((node, record)) if record.is_directory() => (
-                FoundDir::of(node, &record, (0, 0)),
-                (record.parent, record.name_hash),
-                record.address.hash,
-            ),
+            Some((node, record)) if record.is_directory() => {
+                if decides {
+                    match current
+                        .listings
+                        .answer(record.parent, node, record.name_hash)
+                    {
+                        Some(Some(was)) => pass.answered.push(Answered {
+                            dir: dir.clone(),
+                            key: (record.parent, node, record.name_hash),
+                            was,
+                        }),
+                        Some(None) if !dir.is_empty() => {
+                            pass.unknown.push(dir.parent_path());
+                        }
+                        _ => {}
+                    }
+                }
+                (
+                    FoundDir::of(node, &record, (0, 0)),
+                    (record.parent, record.name_hash),
+                    record.address.hash,
+                )
+            }
             _ => return Ok(()),
         };
         let wanted_id = match pass.in_revision.record(dir).await? {
-            Some((wanted_id, wanted))
-                if wanted.is_directory() && (found.dirty || wanted.address.hash != hash) =>
-            {
+            Some((wanted_id, wanted)) if wanted.is_directory() => {
+                if decides && wanted.child().is_none() {
+                    pass.emptied.push(dir.clone());
+                }
+                if !(found.dirty || wanted.address.hash != hash) {
+                    return Ok(());
+                }
                 wanted_id
             }
             _ => return Ok(()),
@@ -4861,6 +5295,75 @@ impl FuseFilesystem {
 /// A State with its repository.
 type StateIn<'a> = (&'a State, &'a Arc<RepositoryContext>);
 
+/// Whether a create of a directory where `dir` says, else of a file or symlink, takes over
+/// `node`, one the view hides holding no local content: a live node of that kind carrying no
+/// change, but for a directory the staged mark a change below it climbs with, as a take-over
+/// only marks a directory dirty.
+fn takes_over(node: &Node, dir: bool) -> bool {
+    let unchanged = if dir {
+        node.is_directory()
+            && node.flags & (NodeFlags::StagedBits.bits() & !NodeFlags::Staged.bits()) == 0
+    } else {
+        node.is_file() && !node.has_any_change_flags()
+    };
+    !node.is_discarded() && unchanged
+}
+
+/// What a node holding a name answers a create or a rename at the name
+/// ([`FuseFilesystem::hidden_holder`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hiding {
+    /// The view shows the node, or it holds local content: an ordinary target.
+    Shown,
+    /// The view hides the node, and the create or rename takes it over.
+    TakenOver,
+    /// The view hides the node, and the create or rename cannot take it over: `EEXIST`.
+    Refused,
+}
+
+/// The node a create makes, which a take-over gives the node it takes
+/// ([`FuseFilesystem::take_over_hidden`]).
+#[derive(Clone, Copy)]
+struct Shape {
+    /// The kind made.
+    kind: LocalKind,
+    /// The node's file mode bits.
+    mode: u16,
+    /// The node's size: a symlink's target length, 0 otherwise.
+    size: u64,
+}
+
+impl Shape {
+    /// The node of `kind`, executable where `executable` says, a symlink pointing at `target`.
+    fn of(kind: LocalKind, executable: bool, target: &[u8]) -> Self {
+        Self {
+            kind,
+            mode: if executable {
+                NodeFileMode::Executable.bits()
+            } else {
+                0
+            },
+            size: if kind == LocalKind::Symlink {
+                target.len() as u64
+            } else {
+                0
+            },
+        }
+    }
+
+    /// The new node a create attaches: dirty, added, of this shape.
+    fn added(self) -> Node {
+        let (flags, ext) = self.kind.node_flags();
+        Node {
+            flags: (flags | NodeFlags::DirtyAdd).bits(),
+            ext_flags: ext.bits(),
+            mode: self.mode,
+            size: self.size,
+            ..Node::default()
+        }
+    }
+}
+
 /// A directory a settle found, copied out of its record: its node, whether it is dirty and
 /// holds local content, and its place as the lookup found it.
 #[derive(Clone, Copy)]
@@ -4897,6 +5400,25 @@ struct SwapPass<'t, 'b, 's> {
     in_before: ChildIndex<'b>,
     in_state: ChildIndex<'s>,
     scratch: ClearScratch,
+    /// The directories settled whose parent's listing records an answer of whether a plain
+    /// instance creates them.
+    answered: Vec<Answered>,
+    /// The directories settled that the revision holds empty.
+    emptied: Vec<RelativePath>,
+    /// Whether the view can leave a row to what lies below it
+    /// ([`crate::filter::Filter::view_leaves_below`]).
+    decides: bool,
+    /// The parents of the directories settled whose answer no listing of that parent records,
+    /// where `decides`.
+    unknown: Vec<RelativePath>,
+}
+
+/// A directory a swap settles, at `dir`, whose answer `was` of whether a plain instance creates
+/// it the listing of its parent records, keyed by parent, node and name hash.
+struct Answered {
+    dir: RelativePath,
+    key: (NodeID, NodeID, u64),
+    was: bool,
 }
 
 /// What [`FuseFilesystem::settle_directories`] made of the directories it visited.
@@ -5303,6 +5825,7 @@ fn committed_kind(stored: &StoredContent) -> InodeKind {
         size: stored.size,
         executable: stored.mode & NodeFileMode::Executable == NodeFileMode::Executable,
         local: false,
+        source: 0,
     }
 }
 

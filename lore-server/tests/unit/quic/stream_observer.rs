@@ -131,6 +131,9 @@ fn finished_peaks(event: &StreamMetricEvent) -> FinishedPeaks {
         StreamMetricEvent::ChunkStall(stall) => {
             panic!("expected a finished report, got a stall of {stall:?}")
         }
+        StreamMetricEvent::HeldOverCap => {
+            panic!("expected a finished report, got a held cap report")
+        }
     }
 }
 
@@ -138,6 +141,9 @@ fn stall_duration(event: &StreamMetricEvent) -> Duration {
     match event {
         StreamMetricEvent::ChunkStall(stall) => *stall,
         StreamMetricEvent::Finished { .. } => panic!("expected a stall, got a finished report"),
+        StreamMetricEvent::HeldOverCap => {
+            panic!("expected a stall, got a held cap report")
+        }
     }
 }
 
@@ -337,5 +343,36 @@ mod context_updated {
             label(&observer.stream_labels(), USER_AGENT_NAME),
             Value::String(USER_AGENT_NONE.as_ref().into())
         );
+    }
+}
+
+mod exceeds {
+    use super::*;
+
+    #[test]
+    fn exceeds_when_either_part_passes_the_threshold() {
+        let threshold = Duration::from_millis(20);
+        let waited = ResponseWrite {
+            queue: Duration::from_millis(21),
+            ..ResponseWrite::default()
+        };
+        let wrote = ResponseWrite {
+            write: Duration::from_millis(21),
+            ..ResponseWrite::default()
+        };
+
+        assert!(waited.exceeds(threshold));
+        assert!(wrote.exceeds(threshold));
+    }
+
+    #[test]
+    fn does_not_exceed_at_the_threshold() {
+        let response = ResponseWrite {
+            queue: Duration::from_millis(20),
+            write: Duration::from_millis(20),
+            bytes: 0,
+        };
+
+        assert!(!response.exceeds(Duration::from_millis(20)));
     }
 }

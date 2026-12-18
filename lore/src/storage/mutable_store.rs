@@ -18,25 +18,35 @@ use lore_base::types::Partition;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
+use lore_revision::event::LoreErrorDetail;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
 use lore_revision::store::event::LoreStorageMutableStoreItemCompleteEventData;
 use lore_storage::StorageError;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
 use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
-use crate::storage::item_detail;
 use crate::storage::store::EffectiveFlags;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One `mutable_store` item — the `(partition, key, value, key_type)` to write.
 #[repr(C)]
 #[derive(
-    Copy, Clone, Default, Debug, PartialEq, ValidateText, bitcode::Encode, bitcode::Decode,
+    Copy,
+    Clone,
+    Default,
+    Debug,
+    PartialEq,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
 )]
 pub struct LoreStorageMutableStoreItem {
     /// Caller-chosen id echoed back in `MUTABLE_STORE_ITEM_COMPLETE`
@@ -53,7 +63,16 @@ pub struct LoreStorageMutableStoreItem {
 
 /// Arguments for `lore_storage_mutable_store`.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(mutable_store_impl)]
 pub struct LoreStorageMutableStoreArgs {
     /// Open storage handle
@@ -63,12 +82,12 @@ pub struct LoreStorageMutableStoreArgs {
 }
 
 /// Write one or more mutable key-value pairs.
-pub async fn mutable_store(
+pub fn mutable_store(
     globals: LoreGlobalArgs,
     args: LoreStorageMutableStoreArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, mutable_store_impl).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, mutable_store_impl)
 }
 
 async fn mutable_store_impl(
@@ -78,7 +97,7 @@ async fn mutable_store_impl(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -98,13 +117,18 @@ async fn mutable_store_impl(
             }
             let mut reuse = crate::storage::store::SessionReuse::default();
 
-            crate::storage::fan_out_items!(items, "mutable_store", |item| {
-                let session = reuse.session_for(&store, item.partition, effective.no_local);
-                let store = store.clone();
-                async move { store_item(store, &item, effective, session).await }
-            })
+            crate::storage::fan_out_items!(
+                items,
+                "mutable_store",
+                |item| {
+                    let session = reuse.session_for(&store, item.partition, effective.no_local);
+                    let store = store.clone();
+                    async move { store_item(store, &item, effective, session).await }
+                },
+                unstarted = |item| emit_complete(item, Err(unstarted_item())),
+            )
         },
-    )
+    ))
     .await
 }
 
@@ -152,7 +176,7 @@ fn emit_complete(
 ) -> Result<(), StorageError> {
     LoreEvent::StorageMutableStoreItemComplete(LoreStorageMutableStoreItemCompleteEventData {
         id: item.id,
-        error: item_detail(&result),
+        error: LoreErrorDetail::from_result(&result),
     })
     .send();
     result

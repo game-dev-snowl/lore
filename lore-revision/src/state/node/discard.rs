@@ -12,7 +12,10 @@ use lore_error_set::prelude::*;
 use smallvec::SmallVec;
 use tokio::task::JoinSet;
 
+use crate::filter::FilterMode;
+use crate::filter::FilterStates;
 use crate::node::BLOCK_NODE_COUNT;
+use crate::node::ChainPatch;
 use crate::node::Node;
 use crate::node::NodeBlock;
 use crate::node::NodeBlockData;
@@ -20,14 +23,17 @@ use crate::node::NodeBlockWriter;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
+use crate::node::PatchKind;
 use crate::node::SiblingCycleGuard;
 use crate::repository::RepositoryContext;
+use crate::state::LinkMountInfo;
 use crate::state::State;
 use crate::state::StateError;
 use crate::state::clear_propagation;
 #[cfg(feature = "state-hooks")]
 use crate::state::node::hooks::log;
 use crate::subtask;
+use crate::util::path::RelativePath;
 
 /// Read-only walk of `parent_node_id`'s `child → sibling → …` chain formatted for diagnostic
 /// error messages. Called only from the error paths of a discard's detach and of a chain change
@@ -106,7 +112,8 @@ impl DiscardCounts {
 /// What a discard's detach leaves of the node it detaches.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Remains {
-    /// Marked `Discarded`, its child and type kept for the frees below it.
+    /// Marked `Discarded`, its child and type kept for the frees below it, and flagged for the next
+    /// sweep, which frees it where the discard fails before it does.
     Marked,
     /// Freed, as a node with nothing below it to free is.
     Freed,
@@ -207,8 +214,6 @@ async fn detach_exclusive(
             },
         );
         match then {
-            // Detached, and freed below unless the discard fails first, which leaves it to the
-            // next sweep (C15).
             Remains::Marked => {
                 writer.node(node_index).flags |= NodeFlags::Discarded.bits();
                 writer.mark_unswept();
@@ -227,13 +232,42 @@ async fn detach_exclusive(
         } else {
             predecessor.sibling = node.sibling;
         }
+        let append_detach_patch = |writer: &mut NodeBlockWriter<'_>| {
+            if let Some(log) = writer.chain_log_mut(parent_index) {
+                log.append(ChainPatch {
+                    name_hash: node.name_hash,
+                    block: Arc::downgrade(block),
+                    node: node_id,
+                    kind: PatchKind::Detached,
+                });
+            }
+        };
         if predecessor_block_index == block_index {
             finish(&mut writer, counts);
+        }
+        if predecessor_block_index == parent_block_index {
+            append_detach_patch(&mut writer);
         }
         writer.mark_dirty()
     };
     if dirtied {
         modified(state, predecessor_block, predecessor_block_index);
+    }
+    // Look up via `resident_block` rather than keeping `parent_block` live across the predecessor
+    // walk's await, which would grow `detach_exclusive` and every discard caller's future by 8 B.
+    if predecessor_block_index != parent_block_index
+        && let Some(parent_block) = state.resident_block(parent_block_index)
+        && parent_block.has_chain_log(parent_index)
+    {
+        let mut writer = parent_block.write();
+        if let Some(log) = writer.chain_log_mut(parent_index) {
+            log.append(ChainPatch {
+                name_hash: node.name_hash,
+                block: Arc::downgrade(block),
+                node: node_id,
+                kind: PatchKind::Detached,
+            });
+        }
     }
     if predecessor_block_index != block_index {
         let dirtied = {
@@ -300,7 +334,7 @@ fn free_node(
 }
 
 /// Discards the subtree at `root` under an exclusive claim, with no parent marked: detaches
-/// `root` first, marking it `Discarded` (H6), then frees its subtree, each directory after its
+/// `root` first, marking it `Discarded`, then frees its subtree, each directory after its
 /// own children, a task per directory, and `root` last. An error part way leaves a detached
 /// subtree partly freed, never a live node over a freed slot. A root already `Discarded` is
 /// skipped. Links are leaves: their child belongs to the linked State.
@@ -375,7 +409,7 @@ fn take_unfreed(
 /// as their tasks start on that block. A chain that breaks, meets a `Discarded` node or reaches a
 /// block that fails to load ends this directory's walk; that, or a task that fails, makes it
 /// answer the first error once every task is joined, which leaves `directory` itself unfreed for
-/// the next sweep (C15). A block that fails to load leaves the chain from its node on unfreed, and
+/// the next sweep. A block that fails to load leaves the chain from its node on unfreed, and
 /// `directory` takes that node as its head, as the slots freed before it continue the free list now.
 fn free_below(
     state: Arc<State>,
@@ -518,6 +552,11 @@ where
     walk_below(state, repository, root, node.child(), handler).await
 }
 
+/// Walks the nodes below `directory`, its chain starting at `first`, with a task per directory
+/// child. Every walk it spawns is joined before it returns, whatever fails, and the first error is
+/// answered: its own, then its children's in the order they end. Its own error is boxed after the
+/// failed step's locals end, as it is rare and lives across the drain. Boxed inside the step, it
+/// would be reserved across the block load.
 fn walk_below<F>(
     state: Arc<State>,
     repository: Arc<RepositoryContext>,
@@ -535,57 +574,74 @@ where
         let mut cycle = SiblingCycleGuard::new(directory);
         // The block of the last child read, as siblings mostly share one.
         let mut held: Option<(usize, Arc<NodeBlock>)> = None;
-        while let Some(child_id) = next {
-            let block_index = NodeBlock::index(child_id);
-            let block = match &held {
-                Some((index, block)) if *index == block_index => block,
-                _ => {
-                    // Not through `known_block`, whose own future would sit in this boxed one.
-                    let block = match state.resident_block(block_index) {
-                        Some(block) => block,
-                        None => state.block(repository.clone(), block_index).await?,
-                    };
-                    &held.insert((block_index, block)).1
+        let broken = 'chain: loop {
+            let failed = 'child: {
+                let Some(child_id) = next else {
+                    break 'chain None;
+                };
+                let block_index = NodeBlock::index(child_id);
+                let block = match &held {
+                    Some((index, block)) if *index == block_index => block,
+                    _ => {
+                        // Not through `known_block`, whose own future would sit in this boxed one.
+                        let block = match state.resident_block(block_index) {
+                            Some(block) => block,
+                            None => match state.block(repository.clone(), block_index).await {
+                                Ok(block) => block,
+                                Err(error) => break 'child error,
+                            },
+                        };
+                        &held.insert((block_index, block)).1
+                    }
+                };
+                let child = block.node(Node::index(child_id));
+                if let Err(error) = child.walk_step(child_id, directory, &mut cycle) {
+                    break 'child error;
                 }
+                next = child.sibling();
+                handler(child_id, child.flags);
+                if child.is_directory() {
+                    let set = tasks.get_or_insert_with(JoinSet::new);
+                    lore_spawn!(
+                        set,
+                        subtask!(walk_below(
+                            state.clone(),
+                            repository.clone(),
+                            child_id,
+                            child.child(),
+                            handler.clone(),
+                        ))
+                    );
+                }
+                continue 'chain;
             };
-            let child = block.node(Node::index(child_id));
-            child.walk_step(child_id, directory, &mut cycle)?;
-            next = child.sibling();
-            handler(child_id, child.flags);
-            if child.is_directory() {
-                let set = tasks.get_or_insert_with(JoinSet::new);
-                lore_spawn!(
-                    set,
-                    subtask!(walk_below(
-                        state.clone(),
-                        repository.clone(),
-                        child_id,
-                        child.child(),
-                        handler.clone(),
-                    ))
-                );
+            break Some(Box::new(failed));
+        };
+        let joined = match tasks {
+            Some(mut tasks) => {
+                lore_base::lore_drain_tasks!(tasks, StateError::internal("Discard walk task"))
             }
+            None => Ok(()),
+        };
+        match broken {
+            Some(error) => Err(*error),
+            None => joined,
         }
-        if let Some(mut tasks) = tasks {
-            while let Some(joined) = tasks.join_next().await {
-                joined.internal("Discard walk task")??;
-            }
-        }
-        Ok(())
     })
 }
 
 /// Frees, under an exclusive claim, `roots` and the nodes below them a walk collected
-/// ([`node_discard_walk`]), with no parent marked. Each root is detached first and `on_root` told
-/// its flags: a directory marked `Discarded` (H6), the rest freed, having nothing below them. Then
-/// every block a collected node or a directory root lies in is loaded, so a load error frees
-/// nothing below a root, and those nodes are freed a block at a time, under one write lock each,
-/// skipping a slot already free (`discard_node` has no guard against a second free). A root
-/// already `Discarded` is skipped. The counts cover every node freed.
+/// ([`node_discard_walk`]), with no parent marked. Each root, listed with flags of the caller's, is
+/// detached first and `on_root` told it with those flags: a directory marked `Discarded`, the
+/// rest freed, having nothing below them. Then every block a collected node or a directory root
+/// lies in is loaded, so a load error frees nothing below a root, and those nodes are freed a
+/// block at a time, under one write lock each, skipping a slot already free (`discard_node` has
+/// no guard against a second free). A root already `Discarded` is skipped. The counts cover every
+/// node freed.
 pub async fn node_discard_free<F>(
     state: &Arc<State>,
     repository: &Arc<RepositoryContext>,
-    roots: &[NodeID],
+    roots: &[(NodeID, u16)],
     mut collected: Vec<NodeID>,
     mut on_root: F,
 ) -> Result<DiscardCounts, StateError>
@@ -597,7 +653,7 @@ where
     // The blocks of the last root and of its parent, as consecutive roots mostly share them.
     let mut held: Option<(usize, Arc<NodeBlock>)> = None;
     let mut parent_held: Option<(usize, Arc<NodeBlock>)> = None;
-    for &root in roots {
+    for &(root, listed) in roots {
         let block_index = NodeBlock::index(root);
         let block = match &held {
             Some((index, block)) if *index == block_index => block,
@@ -625,7 +681,7 @@ where
             &mut parent_held,
         )
         .await?;
-        on_root(root, node.flags);
+        on_root(root, listed);
     }
     #[cfg(feature = "state-hooks")]
     crate::state::node::hooks::reached(crate::state::node::hooks::Point::Discard).await;
@@ -794,7 +850,7 @@ async fn discard_pending(
         } else {
             discard_node.parent
         };
-        clear_propagation(&state, &repository, stays).await?;
+        clear_propagation(&state, &repository, stays, discard_node.flags).await?;
     }
     Ok(())
 }
@@ -822,21 +878,85 @@ async fn discard_emptied_adds(
     Ok(directory)
 }
 
-/// Nodes walks over a tree found stale, each with the tree it belongs to, held for
-/// `apply_pending_discards` until every walk that marks the tree has drained.
+/// Nodes walks over a tree found stale, each with the tree it belongs to, and the unstaged dirty
+/// moves they found the working tree no longer holds, to return
+/// ([`State::nodes_return_removed_moves`]), held for [`Self::apply`] until every walk that marks
+/// the tree has drained. A walk that only reports holds here the deletions it found of nodes a
+/// walk that marks would discard ([`HeldDeletion`]), until it has ended.
 ///
 /// A walk crosses into linked and layer trees, so what it holds can belong to several.
 #[derive(Default)]
 pub struct WalkDiscards {
     batches: SegQueue<DiscardBatch>,
+    returns: SegQueue<ReturnBatch>,
     /// Whether a directory marked dirty as added and not staged leaves with the last node it held.
     emptied_adds: bool,
+    /// Held while [`Self::take_back`] holds the batches out of the queue.
+    taking_back: parking_lot::Mutex<()>,
+    deletions: parking_lot::Mutex<Vec<HeldDeletion>>,
 }
 
-/// Nodes of `state` a walk found stale.
+/// The deletion of a node marked dirty as added and not staged, which a walk that only reports
+/// found missing from its directory, held until the walk has ended: a walk of another spelling of
+/// a directory above it takes it back where it finds the node's entry there
+/// ([`WalkDiscards::take_back`]), and the walk reports each one left as deleted.
+pub(crate) struct HeldDeletion {
+    pub(crate) state: Arc<State>,
+    pub(crate) repository: Arc<RepositoryContext>,
+    pub(crate) node: NodeID,
+    pub(crate) path: RelativePath,
+    /// The filter's verdict at the node, as the walk that held it read it.
+    pub(crate) states: FilterStates,
+    pub(crate) filter_mode: FilterMode,
+    pub(crate) link_mounts: Arc<Vec<LinkMountInfo>>,
+}
+
+/// Nodes of `state` a walk found stale, and the directories among the adds it found that take
+/// their committed nodes out before their discard.
 pub(in crate::state) struct DiscardBatch {
     state: Arc<State>,
     repository: Arc<RepositoryContext>,
+    nodes: Vec<NodeID>,
+    leaving: Option<Leaving>,
+}
+
+/// Directories among the adds a walk found the working tree no longer holds, each holding a
+/// committed node, which leaves against `current`, the revision their State is staged on, as
+/// `lore file dirty` takes it out, before the directory's discard.
+struct Leaving {
+    current: Arc<State>,
+    directories: Vec<NodeID>,
+}
+
+/// What a walk settling a State found the working tree no longer holds. Only a provider diff,
+/// served on Linux alone, settles a State.
+#[lore_macro::test_pub]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Default)]
+pub struct Removals {
+    /// Adds to discard.
+    pub(crate) discards: Vec<NodeID>,
+    /// Directories among the adds, each holding a committed node, to discard once that node is
+    /// out.
+    pub(crate) leaving: Vec<NodeID>,
+    /// Unstaged dirty moves to return.
+    pub(crate) returns: Vec<NodeID>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Removals {
+    /// Whether it holds no node.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.discards.is_empty() && self.leaving.is_empty() && self.returns.is_empty()
+    }
+}
+
+/// Unstaged dirty moves of `state`, staged on `current`, a walk found the working tree no longer
+/// holds.
+struct ReturnBatch {
+    state: Arc<State>,
+    repository: Arc<RepositoryContext>,
+    current: Arc<State>,
     nodes: Vec<NodeID>,
 }
 
@@ -846,8 +966,55 @@ impl WalkDiscards {
     pub(crate) fn emptying_adds() -> Self {
         Self {
             batches: SegQueue::new(),
+            returns: SegQueue::new(),
             emptied_adds: true,
+            taking_back: parking_lot::Mutex::new(()),
+            deletions: parking_lot::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Takes `node` of `state` back out of the nodes held for discarding, or out of the deletions
+    /// held ([`HeldDeletion`]), answering whether it was held. Every batch is taken out of the
+    /// queue and put back, a cold path: only a node a walk of another spelling of its directory
+    /// finds on disk is taken back.
+    pub(crate) fn take_back(&self, state: &Arc<State>, node: NodeID) -> bool {
+        {
+            let mut deletions = self.deletions.lock();
+            if let Some(at) = deletions
+                .iter()
+                .position(|held| held.node == node && Arc::ptr_eq(&held.state, state))
+            {
+                deletions.swap_remove(at);
+                return true;
+            }
+        }
+        let _taking_back = self.taking_back.lock();
+        let mut held = Vec::new();
+        let mut taken = false;
+        while let Some(mut batch) = self.batches.pop() {
+            if !taken && Arc::ptr_eq(&batch.state, state) {
+                let before = batch.nodes.len();
+                batch.nodes.retain(|queued| *queued != node);
+                taken = batch.nodes.len() != before;
+            }
+            held.push(batch);
+        }
+        for batch in held {
+            self.batches.push(batch);
+        }
+        taken
+    }
+
+    /// Holds `deletion` until the walk holding it has ended.
+    pub(crate) fn hold_deletion(&self, deletion: HeldDeletion) {
+        self.deletions.lock().push(deletion);
+    }
+
+    /// Takes out the deletions held, ordered by path.
+    pub(crate) fn take_deletions(&self) -> Vec<HeldDeletion> {
+        let mut deletions = std::mem::take(&mut *self.deletions.lock());
+        deletions.sort_unstable_by(|lhs, rhs| lhs.path.as_str().cmp(rhs.path.as_str()));
+        deletions
     }
 
     /// Hold `nodes` of `state` for discarding.
@@ -863,27 +1030,137 @@ impl WalkDiscards {
                 state,
                 repository,
                 nodes,
+                leaving: None,
             });
         }
     }
 
-    /// Whether no node is held, which leaves nothing to [apply](Self::apply).
-    pub(crate) fn is_empty(&self) -> bool {
-        self.batches.is_empty()
+    /// Holds `removals`, what a walk settling `state` against `current`, the revision it is
+    /// staged on, found the working tree no longer holds.
+    #[lore_macro::test_pub]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn queue_settled(
+        &self,
+        state: &Arc<State>,
+        repository: &Arc<RepositoryContext>,
+        current: &Arc<State>,
+        removals: Removals,
+    ) {
+        let Removals {
+            discards,
+            leaving,
+            returns,
+        } = removals;
+        if !discards.is_empty() || !leaving.is_empty() {
+            self.batches.push(DiscardBatch {
+                state: state.clone(),
+                repository: repository.clone(),
+                nodes: discards,
+                leaving: (!leaving.is_empty()).then(|| Leaving {
+                    current: current.clone(),
+                    directories: leaving,
+                }),
+            });
+        }
+        if !returns.is_empty() {
+            self.returns.push(ReturnBatch {
+                state: state.clone(),
+                repository: repository.clone(),
+                current: current.clone(),
+                nodes: returns,
+            });
+        }
     }
 
-    /// Discard every node held. Call only once every walk holding nodes here has drained.
+    /// [`Self::queue_settled`] and [`Self::apply`] for a walk that holds no queue.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) async fn apply_settled(
+        state: &Arc<State>,
+        repository: &Arc<RepositoryContext>,
+        current: &Arc<State>,
+        removals: Removals,
+    ) -> Result<(), StateError> {
+        let held = Self::default();
+        held.queue_settled(state, repository, current, removals);
+        held.apply().await
+    }
+
+    /// Whether no node is held, which leaves nothing to [apply](Self::apply).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.batches.is_empty() && self.returns.is_empty() && self.deletions.lock().is_empty()
+    }
+
+    /// Discards every node held, then returns every unstaged dirty move held
+    /// ([`State::nodes_return_removed_moves`]), as a directory marked dirty as added holds a place
+    /// until its discard ([`State::node_return_unstaged_move`]). Call once every walk holding nodes
+    /// here has ended.
+    ///
+    /// Taking committed nodes out of a directory before its discard and returning moves are cold
+    /// paths, which few statuses take, so each is boxed.
     #[lore_macro::test_pub]
     pub(crate) async fn apply(&self) -> Result<(), StateError> {
-        while let Some(batch) = self.batches.pop() {
-            discard_pending(
-                batch.state,
-                batch.repository,
-                batch.nodes,
-                self.emptied_adds,
-            )
+        loop {
+            let Some(batch) = self.batches.pop() else {
+                break;
+            };
+            let mut nodes = batch.nodes;
+            if let Some(leaving) = batch.leaving {
+                Box::pin(take_committed_out(
+                    &batch.state,
+                    &batch.repository,
+                    leaving,
+                    &mut nodes,
+                ))
+                .await?;
+            }
+            discard_pending(batch.state, batch.repository, nodes, self.emptied_adds).await?;
+        }
+        loop {
+            let Some(batch) = self.returns.pop() else {
+                break;
+            };
+            Box::pin(batch.state.nodes_return_removed_moves(
+                &batch.repository,
+                &batch.current,
+                &batch.nodes,
+            ))
             .await?;
         }
         Ok(())
     }
+}
+
+/// Takes the committed nodes out of each of `leaving`'s directories, nodes of `state`, as
+/// `lore file dirty` takes them out
+/// ([`leave_removed_added_directory`](crate::file::dirty::leave_removed_added_directory)), and adds
+/// to `nodes` each directory every one of them left, to discard. One a node cannot leave yet
+/// stays, for the commit to return the node and drop the directory. Boxed by its caller, as only
+/// a directory holding a committed node takes it.
+async fn take_committed_out(
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    leaving: Leaving,
+    nodes: &mut Vec<NodeID>,
+) -> Result<(), StateError> {
+    for directory in leaving.directories {
+        let present = state
+            .node(repository.clone(), directory)
+            .await
+            .is_ok_and(|record| record.is_directory() && !record.is_discarded());
+        if present
+            && crate::file::dirty::leave_removed_added_directory(
+                repository,
+                &leaving.current,
+                state,
+                directory,
+            )
+            .await
+            .forward::<StateError>(
+                "Failed to take committed nodes out of a removed added directory",
+            )?
+        {
+            nodes.push(directory);
+        }
+    }
+    Ok(())
 }

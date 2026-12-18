@@ -8,6 +8,7 @@
 //! in-band. See [`super::get_resolved`] for why the `Err(Status)` form the other storage streams
 //! use cannot express a per-item failure.
 use std::pin::Pin;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -42,6 +43,7 @@ use tracing::Instrument;
 use tracing::debug;
 use tracing::info_span;
 
+use super::open_usage_window;
 use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::extract_correlation_id;
@@ -52,10 +54,13 @@ use crate::grpc::log_server_error;
 use crate::grpc::map_message_handle_error_to_status;
 use crate::grpc::require_action;
 use crate::grpc::rpc_code_to_str;
+use crate::grpc::until_request_cancelled;
+use crate::hooks::HookDispatcher;
 use crate::protocol::storage::messages::LoreResponse;
 use crate::protocol::storage::put::Put;
 use crate::protocol::storage::put::UnvalidatedPut;
 use crate::protocol::storage::put_resolved::handle_put_resolved;
+use crate::protocol::storage::usage::PutCounts;
 use crate::telemetry::StorageProtocol;
 use crate::telemetry::Transport;
 use crate::util::setup_execution;
@@ -171,13 +176,21 @@ pub async fn handler(
     authorizer: &Arc<dyn RepositoryAuthorizer>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    hook_dispatcher: &Arc<HookDispatcher>,
     instrument_provider: &impl InstrumentProvider,
 ) -> Result<Response<PutResolvedResponseStream>, Status> {
     require_action(authorizer, &request, Action::Write).await?;
     let repository = get_repository(request.metadata())?;
     let user_id = get_user_id(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
-    let mut stream = request.into_inner();
+    let usage = open_usage_window(
+        &request,
+        hook_dispatcher,
+        repository,
+        &user_id,
+        &correlation_id,
+    );
+    let stream = request.into_inner();
 
     let (tx, rx) = mpsc::channel(super::STREAM_PROCESS_LIMIT);
 
@@ -191,6 +204,9 @@ pub async fn handler(
         .scope(execution, async move {
             lore_spawn!(async move {
                 let task_limiter = Arc::new(Semaphore::new(super::STREAM_PROCESS_LIMIT));
+                // Ends once nobody reads the answers. An item already started finishes, so no
+                // store operation is cut off part way.
+                let mut stream = pin!(until_request_cancelled(stream));
                 while let Some(request) = stream.next().await {
                     let permit = match Arc::clone(&task_limiter).acquire_owned().await {
                         Ok(p) => p,
@@ -203,6 +219,7 @@ pub async fn handler(
                     let mutable_store = mutable_store.clone();
                     let immutable_store = immutable_store.clone();
                     let tx = tx.clone();
+                    let usage = usage.clone();
                     let correlation_id = correlation_id.clone();
                     let user_id = user_id.clone();
                     let histogram = histogram.clone();
@@ -238,6 +255,10 @@ pub async fn handler(
                             let response = match parsed {
                                 Ok(Ok(parsed)) => {
                                     let request_id = parsed.request_id;
+                                    let stored =
+                                        usage.as_ref().and(parsed.put.as_ref()).map(|put| {
+                                            PutCounts::of(put.fragment(), put.payload_len())
+                                        });
                                     match store_item(
                                         parsed,
                                         repository,
@@ -248,7 +269,14 @@ pub async fn handler(
                                     )
                                     .await
                                     {
-                                        Ok(response) => Ok(response),
+                                        Ok(response) => {
+                                            if let Some(usage) = &usage
+                                                && let Some(stored) = stored
+                                            {
+                                                usage.window().record_put(stored);
+                                            }
+                                            Ok(response)
+                                        }
                                         Err(status) => {
                                             log_server_error(&status);
                                             Ok(error_response(request_id, &status))

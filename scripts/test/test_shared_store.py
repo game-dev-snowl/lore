@@ -3,7 +3,9 @@
 import enum
 import logging
 import os
+import random
 import shutil
+import uuid
 
 import pytest
 from assertion_helpers import AlwaysEqual
@@ -12,6 +14,7 @@ from error_types import (
     BranchAdvanced,
     ExistingSharedStore,
     LocalMutableStoreWithSharedStore,
+    LoreException,
     MissingSharedStore,
     WrongSharedStoreRemote,
 )
@@ -19,16 +22,32 @@ from lore_parsers import (
     SharedStoreList,
     SharedStoreListEntry,
     SpecificSharedStoreInfo,
+    assert_store_lists_instance,
+    assert_warnings_precede_event,
+    listed_instance_entry,
+    listed_instance_line,
+    listed_values_of,
+    parse_complete_json,
     parse_jsonl,
+    parse_jsonl_events,
+    warning_messages,
 )
 from test_repository_info import get_instance_id
-from test_utils import to_posix
+from test_utils import (
+    register_a_file_as_a_shared_store,
+    shared_stores_listed_in_text_and_json,
+    to_posix,
+)
 
-from lore import Lore
+from lore import Lore, external_root, per_url_store_path, strip_protocol
 
 logger = logging.getLogger(__name__)
 
 CONFIG_TOML = "shared_store.toml"
+
+#: The `status` and `errorCode` a complete event carries for `Internal`,
+#: `LORE_ERROR_CODE_INTERNAL` in `lore-capi/lore.h`.
+INTERNAL_ERROR_CODE = -1
 
 
 class CreationType(enum.Enum):
@@ -72,33 +91,26 @@ def same_path(path1, path2):
     return os.path.abspath(path1) == os.path.abspath(path2)
 
 
-def _strip_protocol(url: str) -> str:
-    """Strip protocol scheme (e.g. 'lore://') and trailing slash from a URL."""
-    url = url.removesuffix("/")
-    if "://" in url:
-        url = url.split("://", 1)[1]
-    return url
-
-
-def per_url_store_path(base: str, remote: str) -> str:
-    """Path to the shared store for `remote` under base path `base`, mirroring the
-    Rust layout <base>/<escaped-url>/shared_store. Each remote URL gets its own
-    subdirectory so one base path can back multiple endpoints."""
-    escaped = "".join(
-        "_" if c in '/\\:*?"<>|' or ord(c) < 32 else c for c in _strip_protocol(remote)
-    )
-    return os.path.join(base, escaped, "shared_store")
-
-
 def get_shared_store_info(repo: Lore) -> SpecificSharedStoreInfo:
     logger.info(f"Getting shared store info for {repo.shared_store_info()}")
-    return repo.shared_store_info().stores[_strip_protocol(repo.remote)]
+    return repo.shared_store_info().stores[strip_protocol(repo.remote)]
 
 
 def _get_shared_store_list(repo: Lore, path: str) -> SharedStoreListEntry:
     registry = repo.shared_store_list()
     logger.info(f"Getting shared store registry for {path} from {registry}")
     return registry.entries[path]
+
+
+def enable_cache_payloads(repo: Lore) -> None:
+    """Set `cache_payloads` in the repo's `[store]` table, so the file contents its commands
+    write or fetch are kept in its store."""
+    config_path = os.path.join(repo.dot_path(), "config.toml")
+    with open(config_path, encoding="utf-8") as f:
+        config = f.read()
+    assert "[store]\n" in config, f"No [store] table in {config_path}"
+    with open(config_path, "w", encoding="utf-8") as f:
+        f.write(config.replace("[store]\n", "[store]\ncache_payloads = true\n", 1))
 
 
 def verify_shared_store_repo(
@@ -186,7 +198,7 @@ def test_create(new_lore_repo, scratch_dir):
 
     assert (
         shared_store_info.stores[other_remote_name].path
-        != shared_store_info.stores[_strip_protocol(repo.remote)].path
+        != shared_store_info.stores[strip_protocol(repo.remote)].path
     )
 
 
@@ -364,10 +376,16 @@ def test_create_two_repos(new_lore_repo, create_repo):
         repo2, shared_store_path, previous_data_size=size_after_repo1_create
     )
 
-    # Create the contents of two files whose size in the immutable store will be much larger than the metadata associated with storing them
-    file_name = "test_file.txt"
-    large_file_contents = "".join(str(x) for x in range(1000))
-    other_large_file_contents = "".join(str(x) for x in range(1000, 2000))
+    # Without cache_payloads, the store keeps the entries of the file contents a commit writes but drops their payloads.
+    enable_cache_payloads(repo1)
+    enable_cache_payloads(repo2)
+
+    # Create the contents of two files whose size in the immutable store will be much larger than the metadata associated with storing them.
+    # The contents must not compress: a commit's metadata takes a few kilobytes of the store, and that varies by hundreds of bytes
+    # with the store groups its hashes fall in, so compressible contents would be lost in that variation.
+    file_name = "test_file.bin"
+    large_file_contents = random.Random(0).randbytes(128 * 1024)
+    other_large_file_contents = random.Random(1).randbytes(128 * 1024)
 
     # Add the same commit to both repo1 and repo2. The second identical commit should add less data to the immutable store because the fragments containing file contents are reused.
     repo1.write_commit_push("test commit", {file_name: large_file_contents})
@@ -401,12 +419,12 @@ def test_create_two_repos(new_lore_repo, create_repo):
     # Verify that both repos can recover their contents from the shared store.
     repo1.remove_file(file_name)
     repo1.reset(".")
-    with repo1.open_file(file_name, "r") as f:
+    with repo1.open_file(file_name, "rb") as f:
         assert f.read() == large_file_contents
 
     repo2.remove_file(file_name)
     repo2.reset(".")
-    with repo2.open_file(file_name, "r") as f:
+    with repo2.open_file(file_name, "rb") as f:
         assert f.read() == other_large_file_contents
 
 
@@ -421,7 +439,7 @@ def test_shared_store_remote_mismatch_rejected(new_lore_repo, scratch_dir):
 
     config_path = os.path.join(per_url_store_path(base, repo.remote), CONFIG_TOML)
     with open(config_path, "r+") as f:
-        contents = f.read().replace(_strip_protocol(repo.remote), "some.other.host")
+        contents = f.read().replace(strip_protocol(repo.remote), "some.other.host")
         f.seek(0)
         f.write(contents)
         f.truncate()
@@ -430,11 +448,36 @@ def test_shared_store_remote_mismatch_rejected(new_lore_repo, scratch_dir):
         repo.status()
 
 
+@pytest.mark.own_vfs("asserts what an ordinary instance's Lore directory holds")
+@pytest.mark.smoke
+def test_create_over_a_shared_store_of_another_remote_is_refused(
+    new_lore_repo, scratch_dir
+):
+    """A create over a shared store whose config names another remote fails with
+    `WrongSharedStoreRemote`, after it has written the instance's `id`, `instance` and
+    `records` in the Lore directory at its path."""
+    base = str(scratch_dir("other_remote"))
+    first: Lore = new_lore_repo(create_repo=False)
+    first.repository_create(use_shared_store=True, shared_store_path=base)
+    config_path = os.path.join(per_url_store_path(base, first.remote), CONFIG_TOML)
+    with open(config_path, "r+") as f:
+        contents = f.read().replace(strip_protocol(first.remote), "some.other.host")
+        f.seek(0)
+        f.write(contents)
+        f.truncate()
+    second: Lore = new_lore_repo(create_repo=False)
+
+    with pytest.raises(WrongSharedStoreRemote):
+        second.repository_create(use_shared_store=True, shared_store_path=base)
+
+    assert sorted(os.listdir(second.dot_path())) == ["id", "instance", "records"]
+
+
 @pytest.mark.smoke
 def test_create_repo_remote_different_but_correct(new_lore_repo, create_repo):
     # Create the shared store with a protocol-less url
     repo: Lore = new_lore_repo(create_repo=False)
-    no_protocol_remote = _strip_protocol(repo.remote)
+    no_protocol_remote = strip_protocol(repo.remote)
     assert no_protocol_remote != repo.remote
     repo.shared_store_create(no_protocol_remote, offline=True)
     shared_store_path = get_shared_store_info(repo).path
@@ -490,6 +533,20 @@ def test_registry(new_lore_repo, scratch_dir):
     ]
     expected_list.entries[additional_shared_store_path].instances = []
     assert expected_list == repo.shared_store_list(include_instances=True)
+
+
+@pytest.mark.smoke
+def test_shared_store_list_reports_the_vfs_of_an_instance(new_lore_repo):
+    """The line of an ordinary instance over a shared store ends at its path, and
+    its store's lists read `none` and `notMounted` for it. Where `LORE_TEST_VFS`
+    makes the repository virtual, it lists with the run's VFS, mounted, in text
+    and in JSON. `default` names the VFS the platform serves, which is none
+    where it serves none."""
+    repo: Lore = new_lore_repo(create_repo=False)
+    repo.repository_create(use_shared_store=True)
+
+    text, listed = shared_stores_listed_in_text_and_json(repo)
+    assert_store_lists_instance(text, listed, repo.path, *listed_values_of(repo.vfs))
 
 
 @pytest.mark.smoke
@@ -573,6 +630,18 @@ def test_create_repo_creates_missing_default_shared_store(new_lore_repo, create_
 
 
 @pytest.mark.smoke
+def test_untracked_clone_makes_no_shared_store(new_lore_repo, scratch_dir):
+    """A clone with `--no-tracking` keeps its stores in memory, so it makes no shared store, even
+    one it names that does not exist."""
+    base = str(scratch_dir("untracked_clone_store"))
+    repo: Lore = new_lore_repo()
+
+    repo.clone(no_tracking=True, use_shared_store=True, shared_store_path=base)
+
+    assert not os.path.exists(base), "the untracked clone made a shared store"
+
+
+@pytest.mark.smoke
 def test_create_repo_creates_store_for_new_endpoint(new_lore_repo, create_repo):
     """A shared store already registered for one endpoint must not stop a repo
     for a different endpoint from creating its own store. Reproduces the original
@@ -584,7 +653,7 @@ def test_create_repo_creates_store_for_new_endpoint(new_lore_repo, create_repo):
     repo = create_repo(use_shared_store=True)
 
     info = repo.shared_store_info()
-    real_endpoint = _strip_protocol(repo.remote)
+    real_endpoint = strip_protocol(repo.remote)
     assert info.stores[real_endpoint].exists, (
         "The new endpoint's shared store should have been auto-created"
     )
@@ -1230,21 +1299,35 @@ def test_instance_prune_nothing_to_prune(new_lore_repo):
 
 
 SWFS_CONFIG = '[vfs]\nvfs_type = "Swfs"\n'
+FUSE_CONFIG = '[vfs]\nvfs_type = "Fuse"\n'
 NON_SWFS_CONFIG = '[vfs]\nvfs_type = "None"\n'
 
 
-def plant_external_instance(global_dir_name: str, repo: Lore, config: str):
-    """Write the external `.lore` directory the Lore service keeps for an SWFS
-    instance, so `repo` stands in for an SWFS instance that isn't mounted. SWFS
-    is not available to smoke tests, so they cannot create a real one."""
+def plant_external_instance(
+    global_dir_name: str, repo: Lore, config: str, missing_root: str | None = None
+):
+    """Write an external `.lore` directory for the instance of `repo`, with
+    `config` as its config, where the Lore service keeps the one of a virtual
+    instance. With a config that names a VFS, `repo` stands in for a virtual
+    instance that no service has mounted. A planted instance needs no VFS, so
+    the test also runs on a platform without that VFS. With `missing_root`,
+    `external-root` then names that missing directory, so the instance's
+    external directory reads as unknown, as while a root's volume isn't
+    mounted."""
     instance_id = get_instance_id(repo.repository_info())
     assert instance_id is not None
     external_dot_lore = os.path.join(
-        global_dir_name, "data", "external", instance_id, ".lore"
+        external_root(global_dir_name), instance_id, ".lore"
     )
     os.makedirs(external_dot_lore)
     with open(os.path.join(external_dot_lore, "config.toml"), "w") as f:
         f.write(config)
+    if missing_root is not None:
+        assert not os.path.exists(missing_root)
+        with open(os.path.join(global_dir_name, "data", "external-root"), "w") as f:
+            f.write(
+                f"path = '{missing_root}'\nid = \"{uuid.uuid4().hex}\"\ngeneration = 1\n"
+            )
 
 
 @pytest.mark.own_vfs("plants an SWFS instance's external directory and deletes its path, which a virtual clone's own external directory and mount hold")
@@ -1277,6 +1360,45 @@ def test_instance_prune_keeps_unmounted_swfs_instance(
     assert swfs_instance["revision"] != "0" * 64
 
 
+@pytest.mark.own_vfs("plants a virtual instance's external directory and empties its path, which a virtual clone's own external directory and mount hold")
+@pytest.mark.smoke
+def test_an_instance_whose_external_root_is_missing_is_kept_and_its_path_refused(
+    new_lore_repo, global_dir_name, scratch_dir
+):
+    """While `external-root` names a missing directory, a virtual instance whose
+    mount point is empty reads as unknown: prune keeps it, listing reports it
+    active, switching to its branch warns about it, and a clone at its path is
+    refused with exit code 3 and writes nothing there."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    repo_a.run(["branch", "create", "feature-branch"])
+    plant_external_instance(
+        global_dir_name,
+        repo_b,
+        SWFS_CONFIG,
+        missing_root=str(scratch_dir("missing-root")),
+    )
+    shutil.rmtree(repo_b.path)
+    os.makedirs(repo_b.path)
+
+    output = repo_a.run(["repository", "instance", "prune"], json=True)
+    assert parse_jsonl(output, "repositoryInstance") == []
+
+    output = repo_a.run(["repository", "instance", "list"], json=True)
+    by_path = {
+        to_posix(i["path"]): i for i in parse_jsonl(output, "repositoryInstance")
+    }
+    assert by_path[to_posix(repo_b.path)]["stale"] == 0
+
+    output = repo_a.run(["branch", "switch", "main"], json=True)
+    [warning] = parse_jsonl(output, "branchMultipleInstance")
+    assert any(to_posix(repo_b.path) in path for path in warning["instancePaths"])
+
+    with pytest.raises(LoreException) as refused:
+        repo_a.clone(path=repo_b.path, use_shared_store=True)
+    assert refused.value.returncode == 3
+    assert os.listdir(repo_b.path) == []
+
+
 @pytest.mark.own_vfs("deletes an instance's directory to leave it stale, which a virtual clone's mount holds")
 @pytest.mark.smoke
 def test_instance_prune_removes_instance_with_non_swfs_external_dir(
@@ -1293,6 +1415,177 @@ def test_instance_prune_removes_instance_with_non_swfs_external_dir(
     pruned = parse_jsonl(output, "repositoryInstance")
     assert len(pruned) == 1, f"Expected 1 pruned instance, got {pruned}"
     assert to_posix(pruned[0]["path"]) == to_posix(repo_b.path)
+
+
+@pytest.mark.own_vfs("plants an instance's external directory, which a virtual instance's own external directory holds")
+@pytest.mark.smoke
+def test_instance_list_marks_an_instance_whose_vfs_cannot_be_read(
+    new_lore_repo, global_dir_name
+):
+    """An instance whose external config can't be parsed is still listed, and not
+    as stale: its line ends with `(vfs unreadable)`, its JSON entry reads
+    `unreadable`, and a log event names the instance."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    plant_external_instance(global_dir_name, repo_b, "this is not toml = = =")
+
+    text = repo_a.repository_instance_list()
+    line = listed_instance_line(text, repo_b.path)
+    assert line.endswith(" (vfs unreadable)"), text
+
+    listed = repo_a.repository_instance_list(json=True)
+    entry = listed_instance_entry(listed, repo_b.path)
+    assert (entry["vfsType"], entry["stale"]) == ("unreadable", 0), entry
+    instance_id = line.split()[0]
+    logged = [event["message"] for event in parse_jsonl(listed, "log")]
+    assert [message for message in logged if instance_id in message], logged
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "vfs, config", [("swfs", SWFS_CONFIG), ("fuse", FUSE_CONFIG)], ids=["swfs", "fuse"]
+)
+def test_shared_store_list_reports_a_virtual_instance_no_service_has_mounted(
+    new_lore_repo, global_dir_name, background_lore_service, vfs, config
+):
+    """A listing of the shared stores with their instances lists a virtual
+    instance that no service has mounted with the VFS its external directory
+    names, SWFS or FUSE. A running service that did not mount it lists it as not
+    mounted. Once the service has stopped, the listing runs in its own process,
+    which lists it with an unknown mount state. An ordinary instance over the
+    same store lists as not mounted both times.
+
+    The external directory is planted once the service runs, so the service
+    never mounts the instance. Both listings run with relaying off: the listing
+    goes to a service that is already running."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    plant_external_instance(global_dir_name, repo_b, config)
+
+    text, in_service = shared_stores_listed_in_text_and_json(repo_a)
+    assert_store_lists_instance(text, in_service, repo_b.path, vfs, "notMounted")
+    assert_store_lists_instance(text, in_service, repo_a.path, "none", "notMounted")
+
+    repo_a.service_stop()
+    text, in_process = shared_stores_listed_in_text_and_json(repo_a)
+    assert_store_lists_instance(text, in_process, repo_b.path, vfs, "unknown")
+    assert_store_lists_instance(text, in_process, repo_a.path, "none", "notMounted")
+
+
+@pytest.mark.smoke
+def test_shared_store_list_run_by_a_service_marks_an_instance_whose_vfs_cannot_be_read(
+    new_lore_repo, global_dir_name, background_lore_service
+):
+    """A running service lists an instance whose external config can't be parsed
+    as `unreadable` and not mounted. The caller receives the service's warning
+    that names the instance. The warning comes before the `sharedStoreList`
+    event."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    plant_external_instance(global_dir_name, repo_b, "this is not toml = = =")
+
+    text, listed = shared_stores_listed_in_text_and_json(repo_a)
+    instance_id = assert_store_lists_instance(
+        text, listed, repo_b.path, "unreadable", "notMounted"
+    )
+    warnings = assert_warnings_precede_event(listed, "sharedStoreList")
+    assert [message for message in warnings if instance_id in message], warnings
+
+
+@pytest.mark.runs_in_process("asserts the mount state a listing outside a service reports")
+@pytest.mark.smoke
+def test_shared_store_list_reports_an_unknown_vfs_for_an_instance_whose_path_is_gone(
+    new_lore_repo,
+):
+    """A listing outside a service still lists an ordinary instance whose
+    directory is gone, with an unknown VFS and an unknown mount state. Nothing
+    names a VFS for it and nothing is at its path, so it may have been a virtual
+    instance. Its line carries no words after the path."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    shutil.rmtree(repo_b.path)
+
+    text, listed = shared_stores_listed_in_text_and_json(repo_a)
+    assert_store_lists_instance(text, listed, repo_b.path, "unknown", "unknown")
+    assert_store_lists_instance(text, listed, repo_a.path, "none", "notMounted")
+
+
+@pytest.mark.runs_in_process("asserts the mount state a listing outside a service reports")
+@pytest.mark.smoke
+def test_shared_store_list_marks_an_instance_whose_vfs_cannot_be_read(
+    new_lore_repo, global_dir_name
+):
+    """An instance whose external config can't be parsed is still listed with its
+    store: its line ends with `(vfs unreadable)`, and its store's lists read
+    `unreadable` for it. A warning names the instance. The warning comes before
+    the `sharedStoreList` event."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    plant_external_instance(global_dir_name, repo_b, "this is not toml = = =")
+
+    text, listed = shared_stores_listed_in_text_and_json(repo_a)
+    instance_id = assert_store_lists_instance(
+        text, listed, repo_b.path, "unreadable", "unknown"
+    )
+    assert_store_lists_instance(text, listed, repo_a.path, "none", "notMounted")
+    warnings = assert_warnings_precede_event(listed, "sharedStoreList")
+    assert [message for message in warnings if instance_id in message], warnings
+
+
+@pytest.mark.runs_in_process("asserts the mount state a listing outside a service reports")
+@pytest.mark.smoke
+def test_shared_store_list_warns_once_while_the_external_root_is_missing(
+    new_lore_repo, global_dir_name, scratch_dir
+):
+    """While `external-root` names a missing directory, Lore can't read the VFS of
+    any instance. The listing lists each instance as `unreadable`, and sends one
+    warning for them all, not one for each. The warning counts the two
+    instances. It comes before the `sharedStoreList` event."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    plant_external_instance(
+        global_dir_name,
+        repo_b,
+        SWFS_CONFIG,
+        missing_root=str(scratch_dir("missing-root")),
+    )
+
+    text, listed = shared_stores_listed_in_text_and_json(repo_a)
+    for repo in (repo_a, repo_b):
+        assert_store_lists_instance(text, listed, repo.path, "unreadable", "unknown")
+    warnings = assert_warnings_precede_event(listed, "sharedStoreList")
+    assert len(warnings) == 1, warnings
+    assert " 2 instance(s)" in warnings[0], warnings
+
+
+@pytest.mark.own_vfs("plants an instance's external directory, which a virtual instance's own external directory holds")
+@pytest.mark.smoke
+def test_shared_store_list_that_fails_still_sends_its_counted_warning(
+    new_lore_repo, global_dir_name, scratch_dir
+):
+    """A listing that fails at a later store still sends the one warning that
+    counts the instances whose VFS it couldn't read in the stores before it:
+    two here.
+
+    `external-root` names a missing directory, so the listing counts both
+    instances of the first store. The second entry of the registry names a file
+    where a store would be, so the listing fails there."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    plant_external_instance(
+        global_dir_name,
+        repo_b,
+        SWFS_CONFIG,
+        missing_root=str(scratch_dir("missing-root")),
+    )
+    register_a_file_as_a_shared_store(global_dir_name)
+
+    output = repo_a.run(
+        ["shared-store", "list", "--include-instances", "true"],
+        json=True,
+        check=False,
+    )
+    complete = parse_complete_json(output)
+    assert complete is not None, output
+    assert complete["status"] == INTERNAL_ERROR_CODE, output
+    assert complete["error"]["errorCode"] == INTERNAL_ERROR_CODE, output
+    assert parse_jsonl(output, "sharedStoreList") == [], output
+    warnings = warning_messages(parse_jsonl_events(output))
+    assert len(warnings) == 1, output
+    assert " 2 instance(s)" in warnings[0], output
 
 
 @pytest.mark.smoke
@@ -1373,36 +1666,85 @@ def test_update_path_after_move(new_lore_repo, scratch_dir):
     assert len(old_path_instances) == 0
 
 
+@pytest.mark.own_vfs("moves an instance's directory away to leave it stale, which a virtual clone's mount holds")
+@pytest.mark.smoke
+def test_clone_keeps_a_stale_instance_and_its_state(new_lore_repo):
+    """Cloning with --use-shared-store prunes no stale instance: an instance
+    whose path the clone can't see keeps its registration, branch and revision,
+    and opens again once its path is back."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    instance_b = get_instance_id(repo_b.repository_info())
+    assert instance_b is not None
+
+    def listed_b(repo):
+        output = repo.run(["repository", "instance", "list"], json=True)
+        listed = [
+            i
+            for i in parse_jsonl(output, "repositoryInstance")
+            if to_posix(i["path"]) == to_posix(repo_b.path)
+        ]
+        assert len(listed) == 1, listed
+        return listed[0]["branchName"], listed[0]["revision"]
+
+    before = listed_b(repo_a)
+    assert before[0] == "main"
+
+    # Hide instance B, as another container's mount namespace does
+    hidden = repo_b.path + "-hidden"
+    os.rename(repo_b.path, hidden)
+    try:
+        repo_c = repo_a.clone(use_shared_store=True)
+
+        output = repo_c.run(["repository", "instance", "list"], json=True)
+        instances = parse_jsonl(output, "repositoryInstance")
+        paths = [to_posix(i["path"]) for i in instances]
+        assert to_posix(repo_a.path) in paths
+        assert to_posix(repo_c.path) in paths
+        stale = [i for i in instances if i["stale"] != 0]
+        assert [to_posix(i["path"]) for i in stale] == [to_posix(repo_b.path)], (
+            "the clone must leave the instance it can't see registered"
+        )
+        assert listed_b(repo_c) == before, "the instance keeps its branch and revision"
+    finally:
+        os.rename(hidden, repo_b.path)
+
+    repo_b.status()
+    assert listed_b(repo_b) == before
+    output = repo_a.run(["repository", "instance", "list"], json=True)
+    instances = parse_jsonl(output, "repositoryInstance")
+    assert all(i["stale"] == 0 for i in instances), instances
+
+
 @pytest.mark.own_vfs("deletes an instance's directory to leave it stale, which a virtual clone's mount holds")
 @pytest.mark.smoke
-def test_background_prune_during_clone(new_lore_repo):
-    """Cloning with --use-shared-store should automatically prune stale
-    instances in the background."""
+def test_instance_prune_dry_run_reports_and_removes_nothing(new_lore_repo):
+    """`repository instance prune --dry-run` names the stale instance it would
+    prune, says so in those words, and leaves it registered for a prune to
+    remove."""
     repo_a, repo_b = create_shared_instances(new_lore_repo)
-
-    # Delete instance B to make it stale
     shutil.rmtree(repo_b.path)
 
-    # Verify stale instance exists
+    output = repo_a.run(["repository", "instance", "prune"], json=True, dry_run=True)
+    reported = parse_jsonl(output, "repositoryInstance")
+    assert [to_posix(i["path"]) for i in reported] == [to_posix(repo_b.path)]
+
+    text = repo_a.run(["repository", "instance", "prune"], dry_run=True)
+    assert "Would prune 1 stale instance(s)" in text, text
+    assert "  Would prune " in text, text
+    assert "Pruned" not in text, text
+
     output = repo_a.run(["repository", "instance", "list"], json=True)
     instances = parse_jsonl(output, "repositoryInstance")
     stale = [i for i in instances if i["stale"] != 0]
-    assert len(stale) == 1
-
-    # Clone a new instance — background prune should clean up stale entry
-    repo_c = repo_a.clone(use_shared_store=True)
-
-    # After clone (which awaits the prune task), stale instance should be gone
-    output = repo_c.run(["repository", "instance", "list"], json=True)
-    instances = parse_jsonl(output, "repositoryInstance")
-    stale = [i for i in instances if i["stale"] != 0]
-    assert len(stale) == 0, (
-        f"Expected no stale instances after clone with background prune, got {len(stale)}"
+    assert [to_posix(i["path"]) for i in stale] == [to_posix(repo_b.path)], (
+        "a dry run must leave the stale instance registered"
     )
-    # Should have repo_a and repo_c (B was pruned)
-    paths = [to_posix(i["path"]) for i in instances]
-    assert to_posix(repo_a.path) in paths
-    assert to_posix(repo_c.path) in paths
+
+    text = repo_a.run(["repository", "instance", "prune"])
+    assert "Pruned 1 stale instance(s)" in text, text
+    output = repo_a.run(["repository", "instance", "list"], json=True)
+    instances = parse_jsonl(output, "repositoryInstance")
+    assert [to_posix(i["path"]) for i in instances] == [to_posix(repo_a.path)]
 
 
 @pytest.mark.smoke
@@ -1594,21 +1936,22 @@ def test_clone_dry_run_creates_no_shared_store(new_lore_repo, scratch_dir):
     store_path = per_url_store_path(str(containing_path), repo.remote)
     clone_path = scratch_dir("dry-run-clone")
 
-    output = repo.run(
-        [
-            "repository",
-            "clone",
-            repo.remote_path,
-            str(clone_path),
-            "--use-shared-store",
-            "--shared-store-path",
-            str(containing_path),
-        ],
-        dry_run=True,
-        check=False,
-    )
+    with pytest.raises(LoreException) as refused:
+        repo.run(
+            [
+                "repository",
+                "clone",
+                repo.remote_path,
+                str(clone_path),
+                "--use-shared-store",
+                "--shared-store-path",
+                str(containing_path),
+            ],
+            dry_run=True,
+        )
 
-    assert "--dry-run would create a shared store" in output, output
+    assert refused.value.returncode == 255, refused.value
+    assert "--dry-run would create a shared store" in str(refused.value), refused.value
     assert not os.path.exists(store_path), "clone --dry-run created the shared store"
     assert not clone_path.exists(), "clone --dry-run created the destination"
 
@@ -1650,3 +1993,95 @@ def test_set_use_automatically_dry_run_changes_nothing(new_lore_repo):
     assert repo.shared_store_info().is_automatic is False, (
         "a dry run turned on automatic shared store use"
     )
+
+
+@pytest.mark.smoke
+def test_shared_store_limits_apply_to_its_instances(new_lore_repo, scratch_dir):
+    """An instance over a shared store collects to the limits the store was created with, over
+    the defaults in its own config, and to limits changed in the store's config from the next
+    command."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("First", {"a.txt": b"a\n"})
+    base = str(scratch_dir("limited_store"))
+    repo.shared_store_create(
+        repo.remote, base, make_default=False, max_size=100, max_capacity=1
+    )
+    clone = repo.clone(use_shared_store=True, shared_store_path=base)
+    clone.write_files({"local.bin": os.urandom(8192)})
+    clone.stage("local.bin")
+    clone.commit("Unpushed, so never evicted")
+
+    out = clone.repository_gc(json=True)
+
+    assert parse_jsonl(out, "compactionBegin")[0]["targetBytes"] == 100, out
+    assert parse_jsonl(out, "evictionBegin"), out
+
+    config_path = os.path.join(per_url_store_path(base, repo.remote), CONFIG_TOML)
+    with open(config_path, encoding="utf-8") as f:
+        config = f.read()
+    with open(config_path, "w", encoding="utf-8") as f:
+        f.write(config.replace("max_size = 100\n", "max_size = 200\n"))
+
+    out = clone.repository_gc(json=True)
+
+    assert parse_jsonl(out, "compactionBegin")[0]["targetBytes"] == 200, out
+
+
+@pytest.mark.own_vfs(
+    "moves an instance's directory aside, which a virtual clone's mount holds"
+)
+@pytest.mark.smoke
+def test_instances_at_one_path_in_two_namespaces_keep_their_state(
+    new_lore_repo, scratch_dir
+):
+    """Two containers over one shared store can each hold a checkout at the same path. Neither
+    one's registration, branch, revision or staged state is removed by the other's clone, by
+    its branch switches or by its reading of the instance list."""
+    first: Lore = new_lore_repo(create_repo=False)
+    first.shared_store_create(first.remote)
+    first.repository_create(use_shared_store=True)
+    first.write_commit_push("First", {"init.txt": b"initial"})
+    first.run(["branch", "create", "first-work"])
+    first.write_files({"staged.txt": b"staged"})
+    first.stage("staged.txt")
+    first_id = get_instance_id(first.repository_info())
+    first_status = first.status()
+
+    def hide_checkout(path: str) -> str:
+        """Move the checkout at `path` aside, as the path reads in a mount namespace that
+        holds another directory there, and return where it went."""
+        aside = str(scratch_dir("aside"))
+        os.rename(path, aside)
+        return aside
+
+    # The second namespace: the path holds no checkout until its own clone.
+    first_dir = hide_checkout(first.path)
+    second: Lore = first.clone(path=first.path, use_shared_store=True)
+    second_id = get_instance_id(second.repository_info())
+    assert first_id is not None and second_id is not None and second_id != first_id
+
+    def listed_ids(repo: Lore) -> set[str]:
+        lines = repo.repository_instance_list().splitlines()
+        return {line.split()[0] for line in lines if line.strip()}
+
+    assert listed_ids(second) == {first_id, second_id}, "the clone removed an instance"
+    second.run(["branch", "create", "second-work"])
+    second.run(["branch", "switch", "main"])
+    second.run(["branch", "switch", "second-work"])
+    assert listed_ids(second) == {first_id, second_id}, "a switch removed an instance"
+    second_status = second.status()
+
+    # Back in the first namespace.
+    second_dir = hide_checkout(second.path)
+    os.rename(first_dir, first.path)
+    assert first.status() == first_status, "the first instance lost its state"
+    assert listed_ids(first) == {first_id, second_id}
+    first.commit("Staged in the first namespace")
+    first.run(["branch", "switch", "main"])
+    first.run(["branch", "switch", "first-work"])
+
+    # And in the second again.
+    hide_checkout(first.path)
+    os.rename(second_dir, second.path)
+    assert second.status() == second_status, "the second instance lost its state"
+    assert listed_ids(second) == {first_id, second_id}

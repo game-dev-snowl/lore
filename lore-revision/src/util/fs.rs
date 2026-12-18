@@ -9,8 +9,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use lore_base::lore_spawn;
-use rand::distr::Alphanumeric;
-use rand::distr::SampleString;
 use tokio::task::JoinSet;
 
 use super::path::DepthPath;
@@ -20,13 +18,12 @@ use super::path::path_depth;
 use crate::MAX_CONCURRENT_TREE_TASKS;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::lore_debug;
 use crate::lore_trace;
 use crate::lore_warn;
 use crate::node::NodeFileMode;
 use crate::repository::DOT_LORE;
-use crate::repository::TEMP_FILE_EXTENSION;
 use crate::repository::is_reserved_node_name;
 use crate::util::time::Retry;
 use crate::util::time::RetryPolicy;
@@ -50,7 +47,8 @@ pub async fn metadata_set_executable(
     }
 }
 
-/// Does nothing: Windows has no executable bit.
+/// Does nothing: Windows has no executable bit. Async to match the other platforms' signature.
+#[allow(clippy::unused_async)]
 #[cfg(target_family = "windows")]
 pub async fn set_executable(
     _path: impl AsRef<Path>,
@@ -107,21 +105,28 @@ fn executable_permissions(metadata: &Metadata, executable: bool) -> Option<std::
 
 /// The mode to store on a node whose mode is `previous`: the observed executable bit
 /// where the platform gave one, `previous`'s where it did not, and none for a path that
-/// is not a file.
+/// is not a file. The disk holds no unmergeability decision, so the file keeps `previous`'s.
 pub fn mode_from_observed(is_file: bool, executable: Option<bool>, previous: u16) -> u16 {
     if !is_file {
         return 0;
     }
+    let kept = previous & NodeFileMode::UNMERGEABLE;
     match executable {
-        Some(true) => NodeFileMode::Executable.bits(),
-        Some(false) => 0,
-        None => previous & NodeFileMode::Executable.bits(),
+        Some(true) => kept | NodeFileMode::Executable.bits(),
+        Some(false) => kept,
+        None => previous & NodeFileMode::SUPPORTED,
     }
 }
 
+/// Whether a node's mode `to` differs from `from` in a flag of [`NodeFileMode::SUPPORTED`],
+/// which is a change of the file in a revision.
 pub fn mode_changed(from: u16, to: u16) -> bool {
-    // Only care about the executable bit
-    (from & NodeFileMode::Executable.bits()) != (to & NodeFileMode::Executable.bits())
+    (from ^ to) & NodeFileMode::SUPPORTED != 0
+}
+
+/// Whether the modes `from` and `to` differ in the executable bit, the only flag the disk holds.
+pub fn executable_changed(from: u16, to: u16) -> bool {
+    (from ^ to) & NodeFileMode::Executable.bits() != 0
 }
 
 pub fn file_mtime(metadata: &Metadata) -> u64 {
@@ -167,9 +172,59 @@ pub fn file_is_executable(metadata: &Metadata) -> bool {
 /// layer or a link mount. A prefix [`spelling_to_take`] cannot settle, or that is
 /// not there, is left out, so paths under it resolve as they would have without
 /// this.
+///
+/// It also records, for the stage it is built for, the spelling on disk of each directory on the
+/// way to a path the stage resolves one component at a time, by its path from the instance root
+/// as the tree spells it ([`DirectorySpelling`]), and, for each directory read, the directories it
+/// holds once the stage's merges are made ([`Self::record_settled`]). A parent's
+/// listing is read once and then served from the record to every walk that reaches the parent
+/// later; walks that reach it at the same time before it is recorded read it at most once each.
+/// Each directory is settled under the case option once per stage, by a walk holding the record's
+/// merge lock ([`Self::merging`]), or by the staging of a path whose descent unified the directory
+/// with the tree's spelling, which records it without that lock
+/// ([`Self::record_settled_directory`]). Its own lock is held only to look an entry up or record
+/// it.
 #[derive(Default)]
 pub struct ResolvedPrefixes {
     prefixes: std::collections::HashMap<String, String>,
+    respellings: parking_lot::Mutex<Respellings>,
+    merging: tokio::sync::Mutex<()>,
+}
+
+/// The spellings a stage's record holds ([`ResolvedPrefixes`]).
+#[derive(Default)]
+struct Respellings {
+    /// Each directory resolved, by its path as the tree spells it.
+    directories: std::collections::HashMap<String, DirectorySpelling>,
+    /// For each directory read, by its path on disk, the names of the directories it holds with
+    /// their folds, in the order of the folds, less the spellings the stage merged away.
+    listings: std::collections::HashMap<String, Vec<(u64, String)>>,
+}
+
+impl Respellings {
+    /// [`ResolvedPrefixes::record_settled`], under the lock the caller holds.
+    fn settle_listing(&mut self, parent: &str, fold: u64, settled: &str) {
+        let Some(listing) = self.listings.get_mut(parent) else {
+            return;
+        };
+        listing.retain(|(listed, name)| *listed != fold || name == settled);
+        let at = listing.partition_point(|(listed, _)| *listed < fold);
+        if listing.get(at).is_none_or(|(listed, _)| *listed != fold) {
+            listing.insert(at, (fold, settled.to_owned()));
+        }
+    }
+}
+
+/// What a directory on the way to a missing tracked path resolved to on disk.
+#[lore_macro::test_pub]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DirectorySpelling {
+    /// Held under the spelling the tree gives it, and under no other.
+    Tree,
+    /// Held under no spelling, or under two or more and not the tree's.
+    Missing,
+    /// Held, after the case option settled it, at this path on disk.
+    Settled(String),
 }
 
 impl ResolvedPrefixes {
@@ -198,9 +253,120 @@ impl ResolvedPrefixes {
         }
     }
 
+    /// Takes the resolved prefixes of `resolved`, in place of those this record holds.
+    pub(crate) fn adopt_prefixes(&mut self, resolved: ResolvedPrefixes) {
+        self.prefixes = resolved.prefixes;
+    }
+
     #[lore_macro::test_pub]
     pub(crate) fn insert(&mut self, path: String, resolved: String) {
         self.prefixes.insert(path, resolved);
+    }
+
+    /// What the directory at `path`, as the tree spells it, resolved to on disk, where the stage
+    /// has resolved it ([`Self::record_directory_spelling`]).
+    #[lore_macro::test_pub]
+    pub(crate) fn directory_spelling(&self, path: &str) -> Option<DirectorySpelling> {
+        self.respellings.lock().directories.get(path).cloned()
+    }
+
+    /// Records what the directory at `path`, as the tree spells it, was read to resolve to on disk
+    /// without the case option, unless the stage settled it meanwhile
+    /// ([`Self::record_settled_directory`]): a listing read after the settling holds the one
+    /// spelling the settling left, which is no reason to undo it. Answers what is then recorded.
+    #[lore_macro::test_pub]
+    pub(crate) fn record_directory_spelling(
+        &self,
+        path: &str,
+        spelling: DirectorySpelling,
+    ) -> DirectorySpelling {
+        let mut respellings = self.respellings.lock();
+        if let Some(settled @ DirectorySpelling::Settled(_)) = respellings.directories.get(path) {
+            return settled.clone();
+        }
+        respellings
+            .directories
+            .insert(path.to_owned(), spelling.clone());
+        spelling
+    }
+
+    /// Records that the directory at `directory`, as the tree spells it, settled under the case
+    /// option at `settled`, its path on disk ([`DirectorySpelling::Settled`]), every other spelling
+    /// of its name dropped from the listing recorded for its parent ([`Self::record_settled`]).
+    /// Both are recorded under one lock, so no walk reads the recorded listing the settling left
+    /// without the settling. Answers what it recorded.
+    #[lore_macro::test_pub]
+    pub(crate) fn record_settled_directory(
+        &self,
+        directory: &str,
+        settled: &str,
+    ) -> DirectorySpelling {
+        let (parent, name) = settled.rsplit_once('/').unwrap_or(("", settled));
+        let spelling = DirectorySpelling::Settled(settled.to_owned());
+        let mut respellings = self.respellings.lock();
+        respellings.settle_listing(parent, crate::hash::hash_string(name), name);
+        respellings
+            .directories
+            .insert(directory.to_owned(), spelling.clone());
+        spelling
+    }
+
+    /// The spellings of the directory name folding to `fold` the directory at `parent` on disk
+    /// holds, where the stage has read it ([`Self::record_listing`]).
+    #[lore_macro::test_pub]
+    pub(crate) fn listed_spellings(&self, parent: &str, fold: u64) -> Option<Vec<String>> {
+        let respellings = self.respellings.lock();
+        let listing = respellings.listings.get(parent)?;
+        let start = listing.partition_point(|(listed, _)| *listed < fold);
+        Some(
+            listing[start..]
+                .iter()
+                .take_while(|(listed, _)| *listed == fold)
+                .map(|(_, name)| name.clone())
+                .collect(),
+        )
+    }
+
+    /// Records `listing`, the names of the directories the directory at `parent` on disk holds,
+    /// with their folds, where no listing of `parent` is recorded yet; a listing recorded first is
+    /// kept.
+    #[lore_macro::test_pub]
+    pub(crate) fn record_listing(&self, parent: &str, mut listing: Vec<(u64, String)>) {
+        listing.sort_unstable_by_key(|(fold, _)| *fold);
+        self.respellings
+            .lock()
+            .listings
+            .entry(parent.to_owned())
+            .or_insert(listing);
+    }
+
+    /// Leaves `settled` the one spelling of the directory name folding to `fold` in the listing
+    /// recorded for `parent`, once every other was merged into it or renamed to it.
+    pub(crate) fn record_settled(&self, parent: &str, fold: u64, settled: &str) {
+        self.respellings
+            .lock()
+            .settle_listing(parent, fold, settled);
+    }
+
+    /// Whether the stage has settled every directory on the way to `path` that a lookup for
+    /// another spelling would read: each resolved to the spelling the tree gives it, up to one held
+    /// under no spelling, below which nothing is held.
+    pub(crate) fn spelled_once(&self, path: &str) -> bool {
+        let respellings = self.respellings.lock();
+        for (end, _) in path.match_indices('/') {
+            match respellings.directories.get(&path[..end]) {
+                Some(DirectorySpelling::Tree) => {}
+                Some(DirectorySpelling::Missing) => return true,
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Waits until no other walk of the stage settles the spellings of a directory under the case
+    /// option, and holds that off until the guard is dropped.
+    pub(crate) async fn merging(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.merging.lock().await
     }
 }
 
@@ -217,7 +383,7 @@ impl ResolvedPrefixes {
 /// the syscall pool per path.
 #[lore_macro::test_pub]
 pub(crate) async fn resolve_prefixes(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     base_path: impl AsRef<Path>,
     paths: &[DepthPath],
 ) -> ResolvedPrefixes {
@@ -353,6 +519,33 @@ fn spelling_to_take<'a>(held: &'a [String], name: &str) -> Option<&'a str> {
     }
 }
 
+/// The error [`filesystem_path`] answers for a path the file system holds a component of under two
+/// or more spellings, none of them the one given, so that no one spelling can be taken for it.
+/// An ambiguity found below one spelling of a directory fails the whole path, even where another
+/// spelling of that directory holds the rest of it once.
+#[derive(Debug)]
+pub struct AmbiguousSpelling(pub RelativePath);
+
+impl std::fmt::Display for AmbiguousSpelling {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Ambiguous case variations for path {}", self.0)
+    }
+}
+
+impl std::error::Error for AmbiguousSpelling {}
+
+/// Whether `err` is the [`AmbiguousSpelling`] [`filesystem_path`] answers.
+pub fn is_ambiguous_spelling(err: &std::io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<AmbiguousSpelling>())
+}
+
+/// The [`AmbiguousSpelling`] error for `find_path`.
+fn ambiguous_spelling(find_path: &RelativePath) -> tokio::io::Error {
+    lore_debug!("Found ambiguous path case variations for {find_path}");
+    tokio::io::Error::other(AmbiguousSpelling(find_path.clone()))
+}
+
 // TODO(mjansson): We could pass around a hashmap cache of directory to file list mappings
 // while executing an operation, to reduce the number of iterations on the file system to
 // find files and their existing names - used by the resolver here and by the name lookups
@@ -366,7 +559,7 @@ fn spelling_to_take<'a>(held: &'a [String], name: &str) -> Option<&'a str> {
 ///
 /// A path the file system does not hold is an error rather than a case.
 pub async fn filesystem_path(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     base: &str,
     find_path: &RelativePath,
     prefixes: Option<&ResolvedPrefixes>,
@@ -386,7 +579,7 @@ pub async fn filesystem_path(
 /// `base` and the base is taken off the answer at the end -- a view moving rather than a path
 /// being built.
 pub async fn filesystem_path_and_info(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     base: &str,
     find_path: &RelativePath,
     prefixes: Option<&ResolvedPrefixes>,
@@ -396,7 +589,7 @@ pub async fn filesystem_path_and_info(
     #[cfg(target_os = "linux")]
     {
         let initial_path = candidate_path(base, find_path.as_str());
-        if let Ok(info) = operation.file_info(&initial_path).await
+        if let Ok(info) = operation.file_info_as_spelled(&initial_path).await
             && info.exists()
         {
             return Ok((find_path.clone(), Some(info)));
@@ -447,10 +640,7 @@ pub async fn filesystem_path_and_info(
             continue;
         }
         if remain_path.is_empty() {
-            lore_debug!("Found ambiguous path case variations for {find_path}");
-            return Err(tokio::io::Error::other(
-                "Ambiguous case variations for path {find_path}",
-            ));
+            return Err(ambiguous_spelling(find_path));
         }
 
         // Find the match in either or many of the potential variations
@@ -462,29 +652,27 @@ pub async fn filesystem_path_and_info(
                 "Fork case variation check for {remain_path} in {}",
                 next_full_path
             );
-            if let Ok(sub_path) =
-                filesystem_path_fork(operation, next_full_path.as_str(), &remain_path).await
-            {
-                if found_variation {
-                    lore_debug!("Found ambiguous path case variations for {find_path}");
-                    return Err(tokio::io::Error::other(
-                        "Ambiguous case variations found for path {find_path}",
-                    ));
+            match filesystem_path_fork(operation, next_full_path.as_str(), &remain_path).await {
+                Ok(_) if found_variation => return Err(ambiguous_spelling(find_path)),
+                Ok(sub_path) => {
+                    found_path.push(entry);
+                    found_path.push(sub_path.as_str());
+
+                    lore_debug!(
+                        "Fork found case variation {sub_path} for {remain_path} in {}",
+                        next_full_path
+                    );
+                    found_variation = true;
                 }
-
-                found_path.push(entry);
-                found_path.push(sub_path.as_str());
-
-                lore_debug!(
-                    "Fork found case variation {sub_path} for {remain_path} in {}",
-                    next_full_path
-                );
-                found_variation = true;
-            } else {
-                lore_debug!(
-                    "Fork found NO case variation for {remain_path} in {}",
-                    next_full_path
-                );
+                Err(err) if is_ambiguous_spelling(&err) => {
+                    return Err(ambiguous_spelling(find_path));
+                }
+                Err(_) => {
+                    lore_debug!(
+                        "Fork found NO case variation for {remain_path} in {}",
+                        next_full_path
+                    );
+                }
             }
         }
 
@@ -516,7 +704,7 @@ fn log_resolved_case(found: &str, requested: &str, base: &str) {
 }
 
 pub fn filesystem_path_fork<'a>(
-    operation: &'a InstanceOperationImpl,
+    operation: &'a InstanceReadOperation,
     base: &str,
     find_path: &RelativePath,
 ) -> Pin<Box<dyn Future<Output = tokio::io::Result<RelativePath>> + Send + 'a>> {
@@ -722,14 +910,4 @@ pub fn file_unlink_retry() -> Retry {
         .with_limit(10)
         .build()
         .retry()
-}
-
-pub fn generate_temppath(prefix: &str) -> std::path::PathBuf {
-    let name = format!(
-        "{prefix}-{}{TEMP_FILE_EXTENSION}",
-        Alphanumeric.sample_string(&mut rand::rng(), 16).as_str()
-    );
-    let mut path = std::env::temp_dir();
-    path.push(name);
-    path
 }

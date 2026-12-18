@@ -18,6 +18,7 @@ use jsonwebtoken::EncodingKey;
 use jsonwebtoken::Header;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
+use lore_base::test_util::closed_port_url;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
@@ -31,6 +32,7 @@ use lore_server::auth::jwt::AuthorizationToken;
 use lore_server::auth::jwt::JwtVerifier;
 use lore_server::auth::jwt::ResourcePermission;
 use lore_server::authnz::repository_authorizer::AuthClientAuthorizer;
+use lore_server::hooks::HookDispatcher;
 use lore_server::settings::UdsSettings;
 use lore_server::uds::bind_sockets;
 use lore_server::uds::launch_uds_server;
@@ -342,9 +344,10 @@ async fn serve(
             exchange_issuer: None,
         },
         Arc::new(AuthClientAuthorizer::new(
-            "https://auth.invalid".to_string(),
+            crate::util::test_support::auth_channel("https://auth.invalid"),
         )),
         Arc::new(UserAgentFilter::default()),
+        Arc::new(HookDispatcher::empty()),
         shutdown,
     )
     .await
@@ -750,6 +753,10 @@ impl MutableStore for MutableDouble {
         self.store.clone().hold_for_command().await
     }
 
+    fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+        self.store.stored_typed_key(key, key_type)
+    }
+
     fn hold_correlation(&self, _correlation_id: &str) -> Option<CorrelationHold> {
         self.holds.fetch_add(1, Ordering::SeqCst);
         Some(Box::new(CountedHold(self.holds.clone())))
@@ -798,8 +805,12 @@ impl MutableStore for MutableDouble {
         self: Arc<Self>,
         partition: Partition,
         key_type: KeyType,
+        consistency: lore_storage::ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
-        self.store.clone().list(partition, key_type).await
+        self.store
+            .clone()
+            .list(partition, key_type, consistency)
+            .await
     }
 
     async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
@@ -1583,11 +1594,8 @@ async fn reads_past_the_byte_credit_wait_for_room() {
 async fn grpc_to_a_forwarded_host_that_is_down_is_unavailable() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let target = format!("http://{}", closed.local_addr().unwrap());
-            drop(closed);
             let server = TestServer::start(Setup {
-                forward: vec![("down.test", target)],
+                forward: vec![("down.test", closed_port_url("http"))],
                 ..Default::default()
             })
             .await;

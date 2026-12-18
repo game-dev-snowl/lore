@@ -4,14 +4,19 @@ use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
+use lore_base::types::Hash;
 use lore_revision::change::FileAction;
 use lore_revision::change::Flags;
 use lore_revision::change::NodeChange;
 use lore_revision::change::NodeChangeState;
+use lore_revision::lore::BranchId;
+use lore_revision::metadata;
+use lore_revision::metadata::Metadata;
 use lore_revision::node::NodeFlags;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::NodeMapping;
 use lore_revision::state::State;
+use lore_revision::state::allow_all_repositories;
 use lore_revision::state::stream::ChangeStream;
 use lore_revision::util::path::RelativePath;
 
@@ -19,17 +24,38 @@ use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
 
 mod case_rename;
+mod deletion_walk;
 mod diff;
-mod instance;
+mod diff3_sides;
+mod diff_patches;
+mod fast_forward_merge;
+mod file_id_churn;
+mod file_unmergeable;
+mod held_before_replacement;
+mod history;
+mod info;
+pub(crate) mod instance;
+mod interrupted_commit;
+mod interrupted_push;
 mod last_merged;
+mod merge_base;
+mod merge_deletions;
+mod merge_file_ids;
 mod merge_local_work;
 #[cfg(unix)]
 mod merge_modes;
 mod merge_moves;
+mod mode_flags;
+mod moved_out;
+mod out_of_view;
 mod remote_comparison;
+mod replaced_mounts;
 mod resolve;
+mod specifier_tests;
+mod stale_directory;
 mod sync;
 mod sync_hold;
+mod sync_links;
 mod tree_walk;
 
 use lore_revision::revision::*;
@@ -109,6 +135,90 @@ fn push_unique_path_holds_one_entry_per_path() {
     assert_eq!(paths.len(), 2);
 }
 
+#[test]
+fn every_reserved_key_is_read_from_the_value_its_writer_stored() {
+    let mut metadata = Metadata::new();
+    metadata.set_string(metadata::MESSAGE, "a message").unwrap();
+    metadata.set_timestamp(1_758_585_600_000).unwrap();
+    metadata.set_branch(BranchId::from([9; 16])).unwrap();
+    metadata.set_string(metadata::CREATED_BY, "ada").unwrap();
+    metadata
+        .set_string(metadata::COMMITTED_BY, "committer")
+        .unwrap();
+    metadata
+        .set_string(metadata::REVIEWED_BY, "reviewer")
+        .unwrap();
+    metadata.set_string(metadata::MERGED_BY, "merger").unwrap();
+    metadata
+        .set_string(metadata::P4_CHANGELIST, "12345")
+        .unwrap();
+    metadata
+        .set_hash(metadata::CHERRY_PICKED_FROM, Hash::from([1; 32]))
+        .unwrap();
+    metadata
+        .set_hash(metadata::REVERTED_FROM, Hash::from([2; 32]))
+        .unwrap();
+    metadata
+        .set_string(metadata::CHANGE_REQUEST, "CR-4242")
+        .unwrap();
+
+    let read = RevisionMetadata::from_metadata(metadata);
+
+    assert_eq!(read.message, "a message");
+    assert_eq!(read.timestamp, 1_758_585_600_000);
+    assert_eq!(read.branch, BranchId::from([9; 16]));
+    assert_eq!(read.created_by.as_deref(), Some("ada"));
+    assert_eq!(read.committed_by.as_deref(), Some("committer"));
+    assert_eq!(read.reviewed_by.as_deref(), Some("reviewer"));
+    assert_eq!(read.merged_by.as_deref(), Some("merger"));
+    assert_eq!(read.p4_changelist.as_deref(), Some("12345"));
+    assert_eq!(read.cherry_picked_from, Some(Hash::from([1; 32])));
+    assert_eq!(read.reverted_from, Some(Hash::from([2; 32])));
+    assert_eq!(read.change_request.as_deref(), Some("CR-4242"));
+}
+
+/// A value is read for what the entry says it is, not for how wide it
+/// happens to be. Eight bytes of text is not a timestamp, thirty-two bytes
+/// of text is not an origin hash, and reading either as one would report a
+/// number or a revision nobody wrote.
+#[test]
+fn a_reserved_key_stored_under_another_type_is_not_read() {
+    let mut metadata = Metadata::new();
+    metadata
+        .set_string(metadata::TIMESTAMP, "12345678")
+        .unwrap();
+    metadata
+        .set_string(metadata::CHERRY_PICKED_FROM, &"c".repeat(32))
+        .unwrap();
+    metadata
+        .set_binary(metadata::CREATED_BY, &[0xff, 0xfe, 0x00])
+        .unwrap();
+
+    let read = RevisionMetadata::from_metadata(metadata);
+
+    assert_eq!(read.timestamp, 0);
+    assert_eq!(read.cherry_picked_from, None);
+    assert_eq!(read.created_by, None);
+}
+
+/// The zero hash names no revision, so an origin holding it is absent rather
+/// than a revision a restart could read.
+#[test]
+fn a_zero_origin_is_absent() {
+    let mut metadata = Metadata::new();
+    metadata
+        .set_hash(metadata::CHERRY_PICKED_FROM, Hash::default())
+        .unwrap();
+    metadata
+        .set_hash(metadata::REVERTED_FROM, Hash::default())
+        .unwrap();
+
+    let read = RevisionMetadata::from_metadata(metadata);
+
+    assert_eq!(read.cherry_picked_from, None);
+    assert_eq!(read.reverted_from, None);
+}
+
 /// The target's walk holds each change only until the join takes it, so while it joins a change
 /// it holds less than another change beside the join and what the join builds.
 #[tokio::test]
@@ -120,6 +230,7 @@ async fn the_target_walk_holds_no_change_beside_the_join() {
             let repository = Arc::new(RepositoryContext::new_null_context(
                 immutable_store,
                 mutable_store,
+                allow_all_repositories(),
             ));
             let state = State::new();
             let side = NodeChangeState {
@@ -145,8 +256,9 @@ async fn the_target_walk_holds_no_change_beside_the_join() {
                 &mut conflicting_mounts,
                 (&state, &state),
                 false,
+                LinkSettlement::Tree,
             );
-            let mut joined = Joined::new(0);
+            let mut joined = Joined::new(0, LinkSettlement::Tree);
             let join = joined.join(&[], change, Err(0), false);
 
             assert!(
@@ -191,6 +303,7 @@ async fn a_file_replaced_by_a_directory_conflicts_only_with_a_change_there_or_be
             let repository = Arc::new(RepositoryContext::new_null_context(
                 immutable_store,
                 mutable_store,
+                allow_all_repositories(),
             ));
             let state = State::new();
             let at = |text: &str| change_at(&repository, &state, text);
@@ -249,6 +362,7 @@ async fn nodes_of_different_types_added_at_one_path_conflict_there() {
             let repository = Arc::new(RepositoryContext::new_null_context(
                 immutable_store,
                 mutable_store,
+                allow_all_repositories(),
             ));
             let state = State::new();
             let added = |flags: NodeFlags| {

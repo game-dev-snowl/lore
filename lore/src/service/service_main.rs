@@ -9,10 +9,10 @@ use lore_base::lore_spawn;
 use lore_base::lore_spawn_blocking;
 use lore_error_set::ForwardStrict;
 use lore_error_set::error_set;
-use lore_revision::event::EventError;
 use lore_revision::fs::mount_manager_state::MountManagerState;
 use lore_revision::global::DEFAULT_IDLE_CONNECTION_TIMEOUT;
 use lore_revision::global::GlobalConfig;
+use lore_revision::global::SwfsSettings;
 use lore_revision::lore_warn;
 use lore_revision::service_state::ServiceStateImpl;
 use lore_revision::util::config::SaveableConfig;
@@ -32,14 +32,13 @@ use crate::remote::service_process::register_service_process;
 use crate::remote::service_process::service_executable_in;
 use crate::remote::service_process::wait_until_a_service_is_listening;
 use crate::remote::service_socket_name;
+use crate::service::initialization::background_recovery;
 use crate::service::initialization::initialize_service;
 
 #[error_set]
 pub enum ServiceMainError {
     InvalidPath,
 }
-
-impl EventError for ServiceMainError {}
 
 /// Bounds how long shutdown waits for the accept loop to unwind, so that a
 /// wake-up connection that never lands cannot keep the process alive. Anything
@@ -55,6 +54,24 @@ const STOP_REPLY_DRAIN: Duration = Duration::from_millis(500);
 /// Printed once the socket is bound, so that whoever started the service can
 /// tell when it began accepting connections.
 const LISTENING_MESSAGE: &str = "Lore service listening";
+
+/// Stops a service start, once armed, after it listens on its socket and before it serves
+/// connections.
+#[cfg(feature = "test-util")]
+pub static LISTENED: std::sync::LazyLock<lore_revision::test_util::ArmedPause> =
+    std::sync::LazyLock::new(lore_revision::test_util::ArmedPause::default);
+
+/// Stops a service start, once armed, after it claims its socket and records that it runs in this
+/// process, and before it initializes and listens.
+#[cfg(feature = "test-util")]
+pub static CLAIMED: std::sync::LazyLock<lore_revision::test_util::ArmedPause> =
+    std::sync::LazyLock::new(lore_revision::test_util::ArmedPause::default);
+
+/// Stops a service start, once armed, whose socket claim another holder refused, before it waits
+/// for that holder to answer.
+#[cfg(feature = "test-util")]
+pub static REFUSED: std::sync::LazyLock<lore_revision::test_util::ArmedPause> =
+    std::sync::LazyLock::new(lore_revision::test_util::ArmedPause::default);
 
 /// Reported by a service that exits because another one has claimed the socket.
 const CLAIM_REFUSED_MESSAGE: &str = "Another Lore service has claimed the socket";
@@ -94,16 +111,36 @@ pub async fn service_main(
     else {
         return Err(refuse_claimed_socket(&start).await);
     };
+    // Before the listen, so that a command in this process acts on this service here.
+    register_service_process(&start);
+    #[cfg(feature = "test-util")]
+    CLAIMED.pass().await;
 
     // Taken before the mounts are made, so that every way out of the service from here closes
-    // them, dropping this future at an await among them.
+    // them, dropping this future at an await among them, once the background recovery has ended.
     let mounts = CloseOnExit::new({
         let service_state = Arc::clone(&service_state);
-        move || async move { close_swfs_mounts(&service_state).await }
+        move || async move {
+            service_state.end_background_recovery().await;
+            close_swfs_mounts(&service_state).await;
+        }
     });
 
+    // What the service takes from the global config, so that the config itself is not held for
+    // as long as the service runs.
+    let (swfs_settings, idle_connection_timeout, configured_executable) = {
+        let config = service_config().await;
+        (
+            swfs_settings(config.as_ref()),
+            config.as_ref().map_or(
+                DEFAULT_IDLE_CONNECTION_TIMEOUT,
+                GlobalConfig::service_idle_connection_timeout,
+            ),
+            service_executable_in(config.as_ref()).ok(),
+        )
+    };
     // Brings up the mount manager and routes its events into the service state.
-    initialize_service(globals, Arc::clone(&service_state))
+    let recovers = initialize_service(globals, Arc::clone(&service_state), swfs_settings)
         .await
         .forward::<ServiceMainError>("Failed initializing service")?;
 
@@ -115,18 +152,16 @@ pub async fn service_main(
         }
     };
     println!("{LISTENING_MESSAGE}");
-    let idle_connection_timeout = {
-        let config = service_config().await;
-        report_build_that_is_not_the_configured_one(config.as_ref());
-        config.as_ref().map_or(
-            DEFAULT_IDLE_CONNECTION_TIMEOUT,
-            GlobalConfig::service_idle_connection_timeout,
-        )
-    };
+    #[cfg(feature = "test-util")]
+    LISTENED.pass().await;
+    if recovers {
+        service_state.hold_background_recovery(lore_spawn!(
+            "external root recovery",
+            background_recovery(Arc::clone(&service_state))
+        ));
+    }
+    report_build_that_is_not_the_configured_one(configured_executable);
 
-    // Recorded once the socket is bound, so that a process which lost it never
-    // claims to be the service for the moments before it exits.
-    register_service_process(&start);
     let stop_request = start.stop_request();
 
     let _idle_connections = close_idle_connections(idle_connection_timeout);
@@ -205,6 +240,22 @@ async fn service_config() -> Option<GlobalConfig> {
             None
         }
     }
+}
+
+/// The `[service.swfs]` settings of `config`, or none where the config could not be read, which
+/// leaves the registered SWFS instances unmounted. A value outside its range is brought to the
+/// nearest end of it, and its key is logged.
+fn swfs_settings(config: Option<&GlobalConfig>) -> Option<SwfsSettings> {
+    let config = config?;
+    let (settings, out_of_range) = SwfsSettings::from_config(&config.service.swfs);
+    if !out_of_range.is_empty() {
+        lore_warn!(
+            "[service.swfs] sets {} outside its range in the global config; the service uses \
+             {settings:?}",
+            out_of_range.join(", ")
+        );
+    }
+    Some(settings)
 }
 
 /// Runs `close` when the service ends, however it ends: the service closes its SWFS mounts with it.
@@ -310,6 +361,8 @@ impl Drop for AcceptShutdown {
 /// started this process gives it a short grace once it exits, which a winner still mounting its
 /// instances can outlast, so exiting at once would fail that command. A quit ends the wait.
 async fn refuse_claimed_socket(start: &ServiceStartGuard) -> ServiceMainError {
+    #[cfg(feature = "test-util")]
+    REFUSED.pass().await;
     let stop_request = start.stop_request();
     let outcome = match tokio::select! {
         outcome = wait_until_a_service_is_listening() => Some(outcome),
@@ -331,14 +384,14 @@ async fn refuse_claimed_socket(start: &ServiceStartGuard) -> ServiceMainError {
     ))
 }
 
-/// Reports serving from a build other than the one that would be started
-/// automatically, which is the one `config` names when it names any.
+/// Reports serving from a build other than `configured`, the one that would be started
+/// automatically, which is the one the global config names when it names any.
 ///
 /// Running a service from a chosen build is allowed: whoever ran this command
 /// picked it. What is not wanted is silence about it afterwards, when a service
 /// started long ago from a stale path is serving a machine and nothing says so.
-fn report_build_that_is_not_the_configured_one(config: Option<&GlobalConfig>) {
-    let Ok(configured) = service_executable_in(config) else {
+fn report_build_that_is_not_the_configured_one(configured: Option<std::path::PathBuf>) {
+    let Some(configured) = configured else {
         return;
     };
     let Ok(running) = std::env::current_exe() else {

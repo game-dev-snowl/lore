@@ -15,14 +15,6 @@ use crate::fs::fuse::fuse_test_util;
 
 const MAX_READ: u32 = 1 << 17;
 
-struct DisableCountingOnDrop;
-
-impl Drop for DisableCountingOnDrop {
-    fn drop(&mut self) {
-        lore_base::allocator::set_allocation_counting(false);
-    }
-}
-
 /// A provider over `files` under `repository`, not mounted, with `dir`'s listing built and the
 /// name `attached`, longer than a name held inline, attached to `dir` since and looked up once.
 async fn provider_with_an_attached_name(
@@ -81,8 +73,7 @@ async fn provider_with_an_attached_name(
 async fn lookup_allocations(fs: &FuseFilesystem, dir: u64, name: &str) -> u64 {
     use lore_fuse::filesystem::Filesystem as _;
     let request = fuse_test_util::req();
-    lore_base::allocator::set_allocation_counting(true);
-    let _restore = DisableCountingOnDrop;
+    let _counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     let reply = fs
         .lookup(&request, dir, name.as_bytes())
@@ -99,20 +90,14 @@ async fn lookup_allocations_and_runtime_reads(
     dir: u64,
     name: &str,
 ) -> (u64, u64) {
-    use lore_revision::state::lock_counting;
-    struct StopRuntimeReadCounting;
-    impl Drop for StopRuntimeReadCounting {
-        fn drop(&mut self) {
-            lock_counting::set_runtime_read_counting(false);
-        }
-    }
-    lock_counting::set_runtime_read_counting(true);
-    let _stop = StopRuntimeReadCounting;
-    let reads = lock_counting::thread_runtime_read_count();
+    use lore_revision::state::read_counting;
+    use lore_revision::state::read_counting::CountedRead;
+    let _counting = read_counting::count(CountedRead::RuntimeLock);
+    let reads = read_counting::thread_count(CountedRead::RuntimeLock);
     let allocations = lookup_allocations(fs, dir, name).await;
     (
         allocations,
-        lock_counting::thread_runtime_read_count() - reads,
+        read_counting::thread_count(CountedRead::RuntimeLock) - reads,
     )
 }
 

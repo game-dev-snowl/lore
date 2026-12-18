@@ -11,8 +11,11 @@ use lore_revision::branch;
 use lore_revision::lore::RepositoryId;
 use lore_revision::lore::execution_context;
 use lore_revision::repository;
+use lore_revision::repository::NameBind;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryMetadata;
+use lore_revision::state::no_link_traversal;
+use lore_storage::Hash;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::RepositoryData;
 use tonic::Request;
@@ -22,16 +25,17 @@ use tracing::Span;
 use tracing::info;
 use tracing::warn;
 
-use super::repository_query::repository_query_id;
 use super::repository_query::repository_query_name;
 use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::ServerResultExt;
+use crate::grpc::check_request_cancelled;
 use crate::grpc::extract_authorization_header;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
 use crate::grpc::hook_error_to_status;
+use crate::grpc::hook_user_agent;
 use crate::grpc::none_or_status;
 use crate::grpc::requested_repository_id;
 use crate::grpc::warn_error_to_status;
@@ -51,6 +55,7 @@ pub async fn handler(
 ) -> Result<Response<RepositoryCreateResponse>, Status> {
     let user_id = get_user_id(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
+    let user_agent = hook_user_agent(&request, hook_dispatcher, HookPoint::RepositoryCreate);
     let authorization = extract_authorization_header(&request);
     let req = request.into_inner();
 
@@ -62,6 +67,7 @@ pub async fn handler(
         immutable_store,
         mutable_store,
         id,
+        no_link_traversal(),
     ));
     Span::current().record("requested_repo_id", id.to_string());
 
@@ -72,6 +78,7 @@ pub async fn handler(
                 .hook_point(HookPoint::RepositoryCreate)
                 .repository(id)
                 .user(user_id)
+                .user_agent(user_agent)
                 .build();
 
             hook_dispatcher
@@ -172,51 +179,12 @@ async fn repository_create(
         return Err(Status::invalid_argument("Invalid repository name"));
     }
 
-    // Check if a repository already exist. Skip authz check to also check repositories registered by others
-    if let Ok(data) = repository_query_id(
-        repository.clone(),
-        repository.id,
-        None, /* skip authz */
-        None, /* token */
-    )
-    .await
-    .filter_slow_down()?
-    {
-        return if data.name == name {
-            info!(
-                "Repository {} already exist with name {}, early out create successful",
-                repository.id, data.name
-            );
-
-            // Make sure name -> ID mapping exist
-            if repository_query_name(
-                repository.clone(),
-                name,
-                None, /* skip authz */
-                None, /* token */
-            )
-            .await
-            .filter_slow_down()?
-            .is_err()
-            {
-                info!(
-                    "Recreating repository name {} -> ID {} mapping",
-                    name, repository.id
-                );
-                // no filter_slow_down()? usage here: the create has already
-                // succeeded, so this mapping repair must not fail it.
-                let _ = repository::store_name_to_id(repository.clone(), name, repository.id)
-                    .await
-                    .inspect_err(|err| info!("Recreate name -> ID mapping failed: {err}"));
-            }
-
-            Ok(data)
-        } else {
-            Err(Status::already_exists(format!(
-                "Repository {} already exist with name {} which does not match {}",
-                repository.id, data.name, name
-            )))
-        };
+    if let Some((metadata, held)) = existing_repository_metadata(repository.clone(), name).await? {
+        return Ok(RepositoryData {
+            id: repository.id,
+            name: metadata.name,
+            metadata: held,
+        });
     }
     // Name-collision guard: its absent path lets the create below rebind the
     // name, so an unreadable answer must not be read as absence.
@@ -244,6 +212,7 @@ async fn repository_create(
         };
     }
 
+    check_request_cancelled()?;
     registry.add(authorization, repository.id, name).await?;
 
     // Set up the repository metadata
@@ -296,25 +265,11 @@ async fn repository_create(
         }
     }
 
-    repository::metadata_store_hash(repository.clone(), metadata)
-        .await
-        .filter_slow_down()?
-        .warn_map_err(|err| {
-            Status::internal(format!(
-                "Failed to store metadata hash for {name}/{}: {err}",
-                repository.id
-            ))
-        })?;
+    let metadata = store_created_metadata(repository.clone(), name, metadata)
+        .await?
+        .map_or(metadata, |(_, held)| held);
 
-    repository::store_name_to_id(repository.clone(), name, repository.id)
-        .await
-        .filter_slow_down()?
-        .warn_map_err(|err| {
-            Status::internal(format!(
-                "Failed to store name to ID lookup for {name} -> {}: {err}",
-                repository.id
-            ))
-        })?;
+    bind_created_name(repository.clone(), name).await?;
 
     info!("Created repository {} with ID {}", name, repository.id);
 
@@ -323,4 +278,130 @@ async fn repository_create(
         name: name.to_string(),
         metadata,
     })
+}
+
+/// The metadata of the repository a create stores, with its hash, when it is of `name`, with
+/// `name` bound to the repository. A name bound to an id without metadata, or to a repository of
+/// another name, is stale: it is removed and the name bound to the repository, as a create binds
+/// a free name. Metadata of another name, or a name bound to another repository of that name,
+/// answers `ALREADY_EXISTS`, and a pointer or blob that can't be read `INTERNAL`. `None` is a
+/// repository without metadata.
+///
+/// The pointer alone tells whether the id is taken: on a server, a blob that can't be read answers
+/// as absent, which would let a create of a held id go on.
+pub(crate) async fn existing_repository_metadata(
+    repository: Arc<RepositoryContext>,
+    name: &str,
+) -> Result<Option<(RepositoryMetadata, Hash)>, Status> {
+    let held = match repository::metadata_hash(repository.clone())
+        .await
+        .filter_slow_down()?
+    {
+        Err(err) if err.is_address_not_found() => return Ok(None),
+        Ok(held) if held.is_zero() => return Ok(None),
+        held => held.warn_map_err(|err| {
+            Status::internal(format!(
+                "Failed to read the metadata hash of {}: {err}",
+                repository.id
+            ))
+        })?,
+    };
+    let (metadata, held) = held_metadata_named(repository.clone(), name, held).await?;
+    match none_or_status(
+        repository_query_name(
+            repository.clone(),
+            name,
+            None, /* skip authz */
+            None, /* token */
+        )
+        .await,
+        |err| err.is_address_not_found() || err.is_repository_not_found(),
+    )? {
+        Some(bound) if bound.id == repository.id => {}
+        Some(_) => return Err(name_held_by_other(name, repository.id)),
+        None => bind_created_name(repository.clone(), name).await?,
+    }
+    info!(
+        "Repository {} already exist with name {name}, early out create successful",
+        repository.id
+    );
+    Ok(Some((metadata, held)))
+}
+
+/// Points the metadata pointer of the repository a create stores at the blob `metadata`, only
+/// when the repository has no metadata, and answers `None`. A pointer at another blob is kept: one
+/// of a repository named `name` answers that blob's metadata and hash, one of another name answers
+/// `ALREADY_EXISTS`, and one that can't be read `INTERNAL`.
+pub(crate) async fn store_created_metadata(
+    repository: Arc<RepositoryContext>,
+    name: &str,
+    metadata: Hash,
+) -> Result<Option<(RepositoryMetadata, Hash)>, Status> {
+    let held = repository::metadata_swap_hash(repository.clone(), Hash::default(), metadata)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            Status::internal(format!(
+                "Failed to store metadata hash for {name}/{}: {err}",
+                repository.id
+            ))
+        })?;
+    if held.is_zero() {
+        return Ok(None);
+    }
+    held_metadata_named(repository, name, held).await.map(Some)
+}
+
+/// The metadata of the blob `held`, with `held`, when it names the repository `name`. A blob of
+/// another name answers `ALREADY_EXISTS`, and a blob that can't be read `INTERNAL`.
+async fn held_metadata_named(
+    repository: Arc<RepositoryContext>,
+    name: &str,
+    held: Hash,
+) -> Result<(RepositoryMetadata, Hash), Status> {
+    let metadata = repository::metadata(repository.clone(), held)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            Status::internal(format!(
+                "Failed to read the metadata of {}: {err}",
+                repository.id
+            ))
+        })?;
+    if metadata.name == name {
+        Ok((metadata, held))
+    } else {
+        Err(Status::already_exists(format!(
+            "Repository {} already exist with name {} which does not match {name}",
+            repository.id, metadata.name
+        )))
+    }
+}
+
+/// Binds `name` to the repository a create stores, as the create's last write. A name that another
+/// repository bound since the create checked it answers `ALREADY_EXISTS`, and the mapping is kept.
+pub(crate) async fn bind_created_name(
+    repository: Arc<RepositoryContext>,
+    name: &str,
+) -> Result<(), Status> {
+    let bind = repository::bind_name_to_id(repository.clone(), name, repository.id)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            Status::internal(format!(
+                "Failed to store name to ID lookup for {name} -> {}: {err}",
+                repository.id
+            ))
+        })?;
+    match bind {
+        NameBind::Bound | NameBind::AlreadyBound => Ok(()),
+        NameBind::HeldByOther(_) => Err(name_held_by_other(name, repository.id)),
+    }
+}
+
+/// The answer to a create of `id` under `name` where another repository holds the name.
+fn name_held_by_other(name: &str, id: RepositoryId) -> Status {
+    Status::already_exists(format!(
+        "Repository name {name} maps to a repository other than {id}"
+    ))
 }

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::future::Future;
+use std::hash::BuildHasherDefault;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -18,6 +19,7 @@ use lore_base::types::KeyType;
 use lore_error_set::prelude::*;
 use lore_transport::StorageSession;
 use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zerocopy::FromZeros;
@@ -40,6 +42,7 @@ use crate::mutable_store::MutableStore;
 use crate::options::ReadOptions;
 use crate::options::WriteOptions;
 use crate::read::load_fragment;
+use crate::read_flight::leading_word;
 use crate::store_types::StoreGetData;
 use crate::store_types::StoreMatch;
 use crate::store_types::StoreMatchResult;
@@ -50,6 +53,7 @@ use crate::types::Fragment;
 use crate::types::FragmentReference;
 use crate::types::Hash;
 use crate::types::Partition;
+use crate::types::PassThroughHasher;
 use crate::write_stats::FragmentWriteStats;
 use crate::write_tracker::WriteContext;
 use crate::write_tracker::WriteTracker;
@@ -104,8 +108,17 @@ impl FlightStore {
     /// The identity of `store`.
     #[lore_macro::test_pub]
     pub(crate) fn of(store: &dyn ImmutableStore) -> Self {
-        Self(std::ptr::NonNull::from(store).cast::<()>().addr())
+        Self(object_address(store))
     }
+}
+
+/// The session a single-flight uploads through, by the address of the session object.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct FlightSession(std::num::NonZeroUsize);
+
+/// The address of `object`, which identifies it among the objects alive at once.
+fn object_address<T: ?Sized>(object: &T) -> std::num::NonZeroUsize {
+    std::ptr::NonNull::from(object).cast::<()>().addr()
 }
 
 /// A store object, partition and address: the key of a write in flight, and the association a
@@ -180,6 +193,8 @@ pub async fn stored_in_flight(
     match try_acquire_in_flight(store, partition, address) {
         Ok(guard) => Some(guard),
         Err(token) => {
+            #[cfg(feature = "test-util")]
+            crate::test_util::count_write_follower(address);
             token.cancelled().await;
             None
         }
@@ -230,6 +245,295 @@ pub fn wait_if_in_flight(
         .and_then(|in_flight| in_flight.get(&key).map(|entry| entry.value().token.clone()));
     futures::future::OptionFuture::from(token.map(CancellationToken::cancelled_owned))
         .map(|waited| waited.is_some())
+}
+
+/// Uploads in flight, keyed by the session, store object, partition and content hash. The peer
+/// stores a payload once per hash whatever the context, so writes of the same content under other
+/// contexts wait for the upload in flight and duplicate the association it leaves, sending no
+/// payload. An entry holds the channel the upload's outcome goes out on, which the first write to
+/// wait on it creates.
+static UPLOADS_IN_FLIGHT: OnceLock<
+    DashMap<UploadKey, Option<watch::Sender<UploadEnd>>, BuildHasherDefault<PassThroughHasher>>,
+> = OnceLock::new();
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct UploadKey {
+    /// What one peer throttled says nothing about another.
+    session: Option<FlightSession>,
+    store: FlightStore,
+    partition: Partition,
+    hash: Hash,
+}
+
+/// Writes one word, which [`PassThroughHasher`] takes as the hash: the first eight bytes of the
+/// content hash, which is uniform already, folded with the partition's and the object addresses.
+impl std::hash::Hash for UploadKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(
+            leading_word(self.hash.as_ref())
+                ^ leading_word(self.partition.as_ref())
+                ^ self.session.map_or(0, |session| session.0.get() as u64)
+                ^ self.store.0.get() as u64,
+        );
+    }
+}
+
+/// How an upload that writes waited on ended: `None` while it is in flight. A channel closed with
+/// none sent means the upload failed or was dropped.
+#[lore_macro::test_pub]
+type UploadEnd = Option<UploadOutcome>;
+
+#[lore_macro::test_pub]
+#[derive(Clone, Copy)]
+pub(crate) enum UploadOutcome {
+    /// The peer holds the uploaded address durably.
+    Landed {
+        address: Address,
+        /// Whether the local store holds the uploaded address's payload.
+        held_local: bool,
+    },
+    /// The peer still answered `SlowDown` once the upload's retries ran out.
+    Throttled,
+}
+
+/// The store, partition and address targeted by a write, and the optional session used to make the
+/// address durable.
+#[lore_macro::test_pub]
+pub(crate) struct WriteTarget {
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    session: Option<Arc<StorageSession>>,
+}
+
+impl WriteTarget {
+    #[lore_macro::test_pub]
+    pub(crate) fn new(
+        store: Arc<dyn ImmutableStore>,
+        partition: Partition,
+        address: Address,
+        session: Option<Arc<StorageSession>>,
+    ) -> Self {
+        Self {
+            store,
+            partition,
+            address,
+            session,
+        }
+    }
+
+    fn upload_key(&self) -> UploadKey {
+        UploadKey::of(
+            self.session.as_deref(),
+            &self.store,
+            self.partition,
+            self.address.hash,
+        )
+    }
+}
+
+/// A guard for an in-flight upload that other writes of the same content wait on. It borrows the
+/// write's target, preventing another session or store from taking the object addresses held by
+/// its key while the entry exists. The guard is held until the write's terminal entry is in the
+/// store. When dropped, it notifies waiting writes of the outcome marked on it, however the write
+/// ends.
+#[lore_macro::test_pub]
+pub(crate) struct UploadGuard<'a> {
+    target: &'a WriteTarget,
+    landed: bool,
+    held_local: bool,
+    throttled: bool,
+}
+
+impl UploadGuard<'_> {
+    /// Tells the writes waiting on this upload that the peer throttled it, so they keep the content
+    /// local rather than send it again.
+    #[lore_macro::test_pub]
+    pub(crate) fn mark_throttled(&mut self) {
+        self.throttled = true;
+    }
+
+    /// Tells the writes waiting on this upload that the peer holds the uploaded address durably,
+    /// so they copy it.
+    #[lore_macro::test_pub]
+    pub(crate) fn mark_landed(&mut self) {
+        self.landed = true;
+    }
+
+    /// Tells the writes waiting on this upload that the local store holds the uploaded address's
+    /// payload.
+    #[lore_macro::test_pub]
+    pub(crate) fn mark_held_local(&mut self) {
+        self.held_local = true;
+    }
+
+    /// The writes waiting on this upload.
+    #[cfg(feature = "test-util")]
+    #[lore_macro::test_pub]
+    pub(crate) fn waiters(&self) -> usize {
+        UPLOADS_IN_FLIGHT
+            .get()
+            .and_then(|uploads| {
+                let entry = uploads.get(&self.target.upload_key())?;
+                entry.as_ref().map(watch::Sender::receiver_count)
+            })
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for UploadGuard<'_> {
+    fn drop(&mut self) {
+        let Some(uploads) = UPLOADS_IN_FLIGHT.get() else {
+            return;
+        };
+        let key = self.target.upload_key();
+        // Before the outcome goes out: every write that joined the upload is subscribed to it, and
+        // a write arriving later finds no upload in flight rather than a channel nothing is sent on.
+        let channel = uploads.remove(&key).and_then(|(_, sender)| sender);
+        #[cfg(feature = "test-util")]
+        crate::test_util::upload_midpoint(|| uploads.contains_key(&key));
+        let Some(sender) = channel else {
+            return;
+        };
+        let outcome = if self.landed {
+            UploadOutcome::Landed {
+                address: self.target.address,
+                held_local: self.held_local,
+            }
+        } else if self.throttled {
+            UploadOutcome::Throttled
+        } else {
+            return;
+        };
+        sender.send_replace(Some(outcome));
+    }
+}
+
+impl UploadKey {
+    fn of(
+        session: Option<&StorageSession>,
+        store: &Arc<dyn ImmutableStore>,
+        partition: Partition,
+        hash: Hash,
+    ) -> Self {
+        Self {
+            session: session.map(|session| FlightSession(object_address(session))),
+            store: FlightStore::of(store.as_ref()),
+            partition,
+            hash,
+        }
+    }
+}
+
+/// A guard for uploading `target`'s content, or a receiver for an existing upload's outcome. The
+/// guard is returned only when no upload of the same content is in flight through the same session
+/// into the same partition of the store.
+///
+/// One shard lock serves a write that takes the upload, held only to insert the entry. The first
+/// write to wait on an upload creates its channel outside the lock, and takes the lock again to
+/// install it.
+#[lore_macro::test_pub]
+pub(crate) fn try_acquire_upload(
+    target: &WriteTarget,
+) -> Result<UploadGuard<'_>, watch::Receiver<UploadEnd>> {
+    let key = target.upload_key();
+    let uploads =
+        UPLOADS_IN_FLIGHT.get_or_init(|| DashMap::with_hasher(BuildHasherDefault::default()));
+    let mut channel = None;
+    loop {
+        // `DashMap::entry` is safe here as it is not held across any awaits and no other locks are acquired while held
+        #[allow(clippy::disallowed_methods)]
+        match uploads.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(None);
+                return Ok(UploadGuard {
+                    target,
+                    landed: false,
+                    held_local: false,
+                    throttled: false,
+                });
+            }
+            Entry::Occupied(mut entry) => {
+                if let Some(sender) = entry.get() {
+                    return Err(sender.subscribe());
+                }
+                if let Some((sender, receiver)) = channel.take() {
+                    *entry.get_mut() = Some(sender);
+                    return Err(receiver);
+                }
+            }
+        }
+        channel = Some(watch::channel(None));
+    }
+}
+
+/// The writes waiting on the upload of `hash` in `partition` of `store` through `session`.
+#[cfg(feature = "test-util")]
+#[lore_macro::test_pub]
+pub(crate) fn upload_waiters(
+    session: &StorageSession,
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    hash: Hash,
+) -> usize {
+    UPLOADS_IN_FLIGHT
+        .get()
+        .and_then(|uploads| {
+            let entry = uploads.get(&UploadKey::of(Some(session), store, partition, hash))?;
+            entry.as_ref().map(watch::Sender::receiver_count)
+        })
+        .unwrap_or(0)
+}
+
+/// How the upload `receiver` listens to ended: `None` where it failed or was dropped.
+#[lore_macro::test_pub]
+pub(crate) async fn upload_outcome(
+    mut receiver: watch::Receiver<UploadEnd>,
+) -> Option<UploadOutcome> {
+    if let Some(outcome) = *receiver.borrow_and_update() {
+        return Some(outcome);
+    }
+    receiver.changed().await.ok()?;
+    *receiver.borrow()
+}
+
+enum UploadTurn<'a> {
+    /// The write uploads. It holds the guard where no other upload of the content was in flight,
+    /// and holds none where the upload it waited on failed.
+    Upload(Option<UploadGuard<'a>>),
+    /// An upload of the content left this association durable, for the write to copy.
+    Landed {
+        source: CopySource,
+        /// Whether the local store holds the payload of the uploaded address.
+        stored_local: bool,
+    },
+    /// An upload of the content ran out of retries while the peer answered `SlowDown`.
+    Throttled,
+}
+
+/// Takes the one upload of `target`'s content, or waits for the upload in flight.
+async fn upload_turn(target: &WriteTarget) -> UploadTurn<'_> {
+    let receiver = match try_acquire_upload(target) {
+        Ok(guard) => return UploadTurn::Upload(Some(guard)),
+        Err(receiver) => receiver,
+    };
+    match upload_outcome(receiver).await {
+        Some(UploadOutcome::Landed {
+            address: uploaded,
+            held_local,
+        }) => UploadTurn::Landed {
+            source: CopySource {
+                partition: target.partition,
+                address: uploaded,
+            },
+            stored_local: held_local,
+        },
+        Some(UploadOutcome::Throttled) => UploadTurn::Throttled,
+        // The upload failed or was dropped. Every write that waited on it sends its own upload at
+        // once, as it would have with no upload in flight: the failure costs the waiters only the
+        // time they waited.
+        None => UploadTurn::Upload(None),
+    }
 }
 
 /// Result of a [`store_fragment`] operation.
@@ -570,6 +874,9 @@ async fn remote_put_retry(
 /// leader is spawned, the permit moves into the leader task; if the call
 /// becomes a follower or short-circuits, the permit is dropped immediately.
 ///
+/// The remote is not asked first whether it holds the address ([`WriteOptions::remote_query`]):
+/// the content writes, such as [`write_content`], are what ask it.
+///
 /// Returns `store_fragment_publishing`'s future itself: a future of its own would hold the
 /// arguments again beside it.
 #[allow(clippy::too_many_arguments)]
@@ -590,12 +897,45 @@ pub fn store_fragment(
         address,
         fragment,
         Payload::Shared(buffer),
-        cache_local,
+        FragmentOptions::new(cache_local, false),
         remote_session,
         writes,
         permit,
         None,
     )
+}
+
+/// What [`WriteOptions`] asks of each fragment a write stores, in one byte: keeping its payload
+/// locally ([`WriteOptions::cache_local`]), and asking the remote first
+/// ([`WriteOptions::remote_query`]). One byte rather than a `bool` each, since every future that
+/// stores a fragment holds it for its whole life.
+#[derive(Clone, Copy)]
+pub(crate) struct FragmentOptions(u8);
+
+impl FragmentOptions {
+    const CACHE_LOCAL: u8 = 1;
+    const REMOTE_QUERY: u8 = 2;
+
+    /// Keep the payload locally where `cache_local`, and ask the remote first where
+    /// `remote_query`.
+    pub(crate) fn new(cache_local: bool, remote_query: bool) -> Self {
+        let cache_local = if cache_local { Self::CACHE_LOCAL } else { 0 };
+        let remote_query = if remote_query { Self::REMOTE_QUERY } else { 0 };
+        Self(cache_local | remote_query)
+    }
+
+    /// What `flags` asks of each fragment.
+    pub(crate) fn of(flags: WriteOptions) -> Self {
+        Self::new(flags.cache_local(), flags.remote_query)
+    }
+
+    fn cache_local(self) -> bool {
+        self.0 & Self::CACHE_LOCAL != 0
+    }
+
+    fn remote_query(self) -> bool {
+        self.0 & Self::REMOTE_QUERY != 0
+    }
 }
 
 /// The payload a store writes: a buffer the stores and transports can keep, or content its caller
@@ -703,6 +1043,10 @@ impl FusedPublish {
 ///
 /// A lent payload is stored inline too, as the dispatched leader outlives the call.
 ///
+/// `options` asks for the payload to be kept locally, and for the remote to be asked whether it
+/// holds the address before the payload is prepared, as [`WriteOptions::remote_query`] describes;
+/// see [`leader_body`].
+///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 pub(crate) fn store_fragment_publishing(
@@ -711,7 +1055,7 @@ pub(crate) fn store_fragment_publishing(
     address: Address,
     fragment: Fragment,
     buffer: Payload<'_>,
-    cache_local: bool,
+    options: FragmentOptions,
     remote_session: Option<Arc<StorageSession>>,
     writes: WriteContext,
     permit: Option<OwnedSemaphorePermit>,
@@ -752,7 +1096,7 @@ pub(crate) fn store_fragment_publishing(
                 address,
                 fragment,
                 buffer,
-                cache_local,
+                options,
                 remote_session,
                 &tracker,
                 &writes,
@@ -766,7 +1110,7 @@ pub(crate) fn store_fragment_publishing(
                 address,
                 fragment,
                 buffer,
-                cache_local,
+                options,
                 remote_session,
                 &writes,
                 permit,
@@ -817,7 +1161,7 @@ fn store_fragment_inline(
     address: Address,
     fragment: Fragment,
     buffer: Payload<'_>,
-    cache_local: bool,
+    options: FragmentOptions,
     remote_session: Option<Arc<StorageSession>>,
     writes: &WriteContext,
     permit: Option<OwnedSemaphorePermit>,
@@ -830,7 +1174,7 @@ fn store_fragment_inline(
 
         if is_fully_satisfied(
             &query,
-            cache_local,
+            options.cache_local(),
             stored_local,
             &remote_session,
             stored_durable,
@@ -850,13 +1194,10 @@ fn store_fragment_inline(
         // no leader-token rendezvous — just compress+write inline.
         if remote_session.is_none() {
             let placement = leader_body(
-                store,
-                partition,
-                address,
+                WriteTarget::new(store, partition, address, remote_session),
                 fragment,
                 buffer,
-                cache_local,
-                remote_session,
+                options,
                 query,
                 None,
                 writes.stats(),
@@ -894,13 +1235,10 @@ fn store_fragment_inline(
         }
 
         let placement = leader_body(
-            store,
-            partition,
-            address,
+            WriteTarget::new(store, partition, address, remote_session),
             fragment,
             buffer,
-            cache_local,
-            remote_session,
+            options,
             query,
             guard,
             writes.stats(),
@@ -946,7 +1284,7 @@ async fn store_fragment_dispatched(
     address: Address,
     fragment: Fragment,
     buffer: Bytes,
-    cache_local: bool,
+    options: FragmentOptions,
     remote_session: Option<Arc<StorageSession>>,
     tracker: &WriteTracker,
     writes: &WriteContext,
@@ -977,7 +1315,7 @@ async fn store_fragment_dispatched(
 
     if is_fully_satisfied(
         &query,
-        cache_local,
+        options.cache_local(),
         stored_local,
         &remote_session,
         stored_durable,
@@ -1001,13 +1339,10 @@ async fn store_fragment_dispatched(
     // awaits this task, and `await_all` requires its handle to be the only one.
     let stats = writes.stats();
     tracker.spawn_leader(leader_body(
-        store,
-        partition,
-        address,
+        WriteTarget::new(store, partition, address, remote_session),
         fragment,
         Payload::Shared(buffer),
-        cache_local,
-        remote_session,
+        options,
         query,
         Some(guard),
         stats,
@@ -1143,6 +1478,101 @@ pub fn remote_copy_retry(
     }
 }
 
+/// Asks the session's peer to duplicate the association `source` names into `context`, and counts
+/// a copy it made.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn remote_copy_counted<'a>(
+    session: &'a StorageSession,
+    source: CopySource,
+    context: Context,
+    stats: Option<&'a FragmentWriteStats>,
+) -> impl Future<Output = CopyOutcome> + 'a {
+    async move {
+        let outcome = remote_copy_retry(session, source.partition, source.address, context).await;
+        if outcome == CopyOutcome::Copied {
+            REMOTE_COPIES.fetch_add(1, Ordering::Relaxed);
+            if let Some(stats) = stats {
+                stats.remote_copy();
+            }
+        }
+        outcome
+    }
+}
+
+/// Where a write's content stands while the write makes it durable on the peer.
+#[derive(Clone, Copy)]
+struct Standing {
+    /// The local store holds the payload.
+    local: bool,
+    /// The peer holds the address durably, whoever had it take the address.
+    durable: bool,
+    /// This write had the peer take the address, by a copy or an upload.
+    registered_remotely: bool,
+    /// The peer was still asking for back-off when a copy or the shared upload gave up.
+    throttled: bool,
+}
+
+impl Standing {
+    /// Records what a copy did.
+    fn settle_copy(&mut self, outcome: CopyOutcome) {
+        match outcome {
+            CopyOutcome::Copied => {
+                self.durable = true;
+                self.registered_remotely = true;
+            }
+            CopyOutcome::Refused => {}
+            CopyOutcome::Throttled => self.throttled = true,
+        }
+    }
+}
+
+/// Coordinates the write to `target` with other writes uploading the same content through
+/// `session`. Copies the association left by an upload and records the outcome in `standing`.
+/// Returns an upload guard if this write is responsible for sending the content.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn share_upload<'a, 's>(
+    target: &'a WriteTarget,
+    session: &'a Arc<StorageSession>,
+    stats: Option<&'a FragmentWriteStats>,
+    standing: &'s mut Standing,
+) -> impl Future<Output = Option<UploadGuard<'a>>> + use<'a, 's> {
+    async move {
+        let address = target.address;
+        let source = match upload_turn(target).await {
+            UploadTurn::Upload(guard) => return guard,
+            // Where a write of this address runs without the address's in-flight guard, two
+            // writes of one address can share an upload, which leaves nothing to copy.
+            UploadTurn::Landed {
+                source,
+                stored_local,
+            } if source.address == address => {
+                standing.durable = true;
+                standing.local = stored_local;
+                return None;
+            }
+            UploadTurn::Landed { source, .. } => source,
+            // The peer was still asking for back-off when that upload gave up. Keep the content
+            // local, as after a throttled copy, rather than send the same payload again.
+            UploadTurn::Throttled => {
+                lore_base::lore_debug!(
+                    "Keeping {} in context {} local: its upload was throttled",
+                    address.hash,
+                    address.context
+                );
+                standing.throttled = true;
+                return None;
+            }
+        };
+        let outcome = remote_copy_counted(session, source, address.context, stats).await;
+        standing.settle_copy(outcome);
+        None
+    }
+}
+
 /// Durability only counts for this address when this address is what matched. The same content
 /// under another partition is durable without our association being, and an upload skipped on that
 /// basis would leave the address registered nowhere.
@@ -1173,10 +1603,15 @@ struct Placement {
     published: bool,
 }
 
-/// Performs the work for [`store_fragment`]. Optionally duplicates an association the peer already
-/// holds. Otherwise, prepares a payload by loading an existing local payload whose sizes pass
-/// [`crate::read::check_payload_sizes`], or by compressing the content. Uploads the payload unless
-/// the peer throttled the copy, then writes the terminal entry.
+/// Performs the work for [`store_fragment`]: makes the fragment durable on the peer where a session
+/// is given, sending its payload only where no association the peer holds can be copied and, where
+/// `options` asks, the peer does not hold the address. Writes of the same content through the same
+/// session into the same partition of the store share that upload. Then writes the terminal entry.
+///
+/// A hit on a write that does not keep its payload locally records the peer's fragment as a
+/// header-only entry through the terminal write every durable fragment without a local payload
+/// takes, having loaded, compressed and sent nothing. One that keeps it still prepares and keeps
+/// the payload, and only the upload is spared.
 ///
 /// Returns where the payload ended up.
 ///
@@ -1188,13 +1623,10 @@ struct Placement {
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn leader_body(
-    store: Arc<dyn ImmutableStore>,
-    partition: Partition,
-    address: Address,
+    target: WriteTarget,
     mut fragment: Fragment,
     mut buffer: Payload<'_>,
-    cache_local: bool,
-    remote_session: Option<Arc<StorageSession>>,
+    options: FragmentOptions,
     query: StoreMatchResult,
     guard: Option<StoreInFlightGuard>,
     stats: Option<Arc<FragmentWriteStats>>,
@@ -1202,11 +1634,16 @@ fn leader_body(
     publish: Option<Hash>,
 ) -> impl Future<Output = Result<Placement, StorageError>> {
     async move {
-        let (mut stored_local, mut stored_durable) = stored_flags(&query);
+        let (local, durable) = stored_flags(&query);
+        let mut standing = Standing {
+            local,
+            durable,
+            registered_remotely: false,
+            throttled: false,
+        };
         let mut published = false;
         let stats = stats.as_deref();
-        let mut registered_remotely = false;
-        let mut copy_throttled = false;
+        let mut upload = None;
 
         if let Some(stats) = stats {
             stats.fragment_processed(&fragment);
@@ -1214,33 +1651,54 @@ fn leader_body(
 
         // Before the payload is prepared: succeeding means neither the load nor the compression below
         // is work this fragment has to pay for.
-        if !stored_durable
-            && let Some(session) = remote_session.as_ref()
-            && let Some(source) = copy_source(&query, address)
+        if !standing.durable
+            && let Some(session) = target.session.as_ref()
+            && let Some(source) = copy_source(&query, target.address)
         {
-            match remote_copy_retry(session, source.partition, source.address, address.context)
-                .await
-            {
-                CopyOutcome::Copied => {
-                    REMOTE_COPIES.fetch_add(1, Ordering::Relaxed);
-                    stored_durable = true;
-                    registered_remotely = true;
-                    if let Some(stats) = stats {
-                        stats.remote_copy();
-                    }
+            let outcome = remote_copy_counted(session, source, target.address.context, stats).await;
+            standing.settle_copy(outcome);
+        }
+
+        // After the copy, which sends no payload either: a fragment it made durable costs no round
+        // trip, and one it refused is still asked about. A peer that throttled the copy is not
+        // asked, and the fragment stays local as below. Before the payload: a hit leaves none to
+        // prepare.
+        if options.remote_query()
+            && !standing.durable
+            && !standing.throttled
+            && let Some(session) = target.session.as_deref()
+        {
+            let held = remote_fragment(session, &target.address, &fragment).await;
+            if let Some(stats) = stats {
+                stats.remote_query(held.map(|held| u64::from(held.size_payload)));
+            }
+            if let Some(held) = held {
+                standing.durable = true;
+                if !options.cache_local() {
+                    fragment = held;
                 }
-                CopyOutcome::Refused => {}
-                CopyOutcome::Throttled => copy_throttled = true,
             }
         }
 
-        let payload_wanted = !stored_durable || cache_local;
+        // After the copy and the query, so only a write that still has to upload takes the turn,
+        // and one whose copy the peer refused shares the upload too. A write waiting on the upload
+        // holds its own address's in-flight guard, so the write sending it must wait on no other
+        // address's guard until it lets the upload go.
+        if !standing.durable
+            && !standing.throttled
+            && let Some(session) = target.session.as_ref()
+        {
+            upload = share_upload(&target, session, stats, &mut standing).await;
+        }
+
+        let payload_wanted = !standing.durable || options.cache_local();
 
         // For a partial match try loading the payload from local store instead of recompressing
-        if payload_wanted && stored_local {
-            if let Ok((stored_fragment, stored_buffer)) = store
+        if payload_wanted && standing.local {
+            if let Ok((stored_fragment, stored_buffer)) = target
+                .store
                 .clone()
-                .get(partition, address)
+                .get(target.partition, target.address)
                 .await
                 .and_then(StoreGetData::into_payload)
                 && crate::read::check_payload_sizes(&stored_fragment, stored_buffer.len()).is_ok()
@@ -1248,7 +1706,7 @@ fn leader_body(
                 fragment = stored_fragment;
                 buffer = Payload::Shared(stored_buffer);
             } else {
-                stored_local = false;
+                standing.local = false;
             }
         }
 
@@ -1256,7 +1714,7 @@ fn leader_body(
         let mode =
             crate::compress::CompressionMode::from_u32(COMPRESSION_MODE.load(Ordering::Relaxed));
         if payload_wanted
-            && !stored_local
+            && !standing.local
             && mode != crate::compress::CompressionMode::NoCompression
         {
             let _compress_permit = crate::concurrency::compress_limit_acquire().await;
@@ -1283,31 +1741,39 @@ fn leader_body(
             }
         }
 
-        // The peer was still asking for back-off when the copy gave up, and an upload would send
-        // it the whole payload. Keep it local and not durable, as after a failed upload.
-        if !stored_durable
-            && !copy_throttled
-            && let Some(session) = remote_session.clone()
+        // The peer was still asking for back-off when the copy, or the upload of the same content,
+        // gave up, and an upload would send it the whole payload. Keep it local and not durable, as
+        // after a failed upload.
+        if !standing.durable
+            && !standing.throttled
+            && let Some(session) = target.session.clone()
         {
-            stored_durable = match publish {
+            let uploaded = match publish {
                 Some(key) => {
-                    published = remote_put_resolved_retry(
+                    remote_put_resolved_retry(
                         session,
                         key,
-                        address,
+                        target.address,
                         fragment,
                         Some(buffer.share()),
                     )
                     .await
-                    .is_ok();
-                    published
                 }
-                None => remote_put_retry(session, address, fragment, Some(buffer.share()))
-                    .await
-                    .is_ok(),
+                None => {
+                    remote_put_retry(session, target.address, fragment, Some(buffer.share())).await
+                }
             };
-            if stored_durable {
-                registered_remotely = true;
+            if let Some(upload) = &mut upload {
+                match &uploaded {
+                    Ok(_) => upload.mark_landed(),
+                    Err(StorageError::SlowDown(_)) => upload.mark_throttled(),
+                    Err(_) => {}
+                }
+            }
+            standing.durable = uploaded.is_ok();
+            published = standing.durable && publish.is_some();
+            if standing.durable {
+                standing.registered_remotely = true;
                 if let Some(stats) = stats {
                     stats.remote_put(u64::from(fragment.size_payload));
                 }
@@ -1315,46 +1781,108 @@ fn leader_body(
         }
 
         if let Some(stats) = stats
-            && !registered_remotely
+            && !standing.registered_remotely
         {
-            if remote_session.is_none() {
+            if target.session.is_none() {
                 stats.local_only_write();
-            } else if stored_durable {
+            } else if standing.durable {
                 stats.remote_already_durable();
             } else {
                 stats.remote_upload_failed();
             }
         }
 
-        if stored_durable {
+        if standing.durable {
             fragment.flags |= FragmentFlags::PayloadStoredDurable;
         } else {
             fragment.flags &= !FragmentFlags::PayloadStoredDurable;
         }
 
-        let (payload, permit) = if !stored_durable || cache_local {
+        let (payload, permit) = if !standing.durable || options.cache_local() {
             (Some(buffer.into_shared()), permit)
         } else {
             drop(buffer);
             drop(permit);
             (None, None)
         };
-        stored_local |= payload.is_some();
+        standing.local |= payload.is_some();
 
         let payload_bytes = payload.as_ref().map(|payload| payload.len() as u64);
-        write_raw(store, partition, address, fragment, payload).await?;
+        // A clone: the upload's guard borrows the target until it drops.
+        write_raw(
+            target.store.clone(),
+            target.partition,
+            target.address,
+            fragment,
+            payload,
+        )
+        .await?;
         if let Some(stats) = stats {
             stats.local_write(payload_bytes);
+        }
+        if standing.local
+            && let Some(upload) = &mut upload
+        {
+            upload.mark_held_local();
         }
 
         drop(permit);
         drop(guard);
+        drop(upload);
         Ok(Placement {
-            local: stored_local,
-            durable: stored_durable,
+            local: standing.local,
+            durable: standing.durable,
             published,
         })
     }
+}
+
+/// The fragment the peer holds for `address`, marked stored durable, where it describes the same
+/// content as `fragment`: the same content size, the same kind of payload, and a header a local
+/// store takes. `None` for a miss, a query that failed, or a header that does not describe the
+/// content, each of which leaves the write to make the fragment durable itself. Logs a failed query
+/// and a header that does not describe the content, but not a miss, the expected answer for content
+/// the peer lacks.
+///
+/// Asks for the exact address. A peer serves its own read scope, which for a server is the exact
+/// association.
+///
+/// Asks [`StorageSession::get_metadata`] directly. [`crate::read::fetch_metadata`] maps each miss
+/// into a [`StorageError`], an allocation per fragment the peer lacks on the write's hot path, and,
+/// unless `no_local_write` is set, records the answer before the write checks it. The write records
+/// a hit only after the check, through its terminal write, which fails the write where the local
+/// store refuses the entry.
+async fn remote_fragment(
+    session: &StorageSession,
+    address: &Address,
+    fragment: &Fragment,
+) -> Option<Fragment> {
+    let mut held = match session.get_metadata(address).await {
+        Ok(held) => held,
+        Err(err) => {
+            if !err.is_not_found() {
+                lore_base::lore_debug!(
+                    "Query for {} in context {} failed ({err:?})",
+                    address.hash,
+                    address.context
+                );
+            }
+            return None;
+        }
+    };
+    held.flags |= FragmentFlags::PayloadStoredDurable;
+    let describes = held.size_content == fragment.size_content
+        && (held.flags ^ fragment.flags) & FragmentFlags::PayloadFragmented == 0
+        && crate::immutable_store::put_is_valid(&held, None);
+    if !describes {
+        lore_base::lore_debug!(
+            "Remote holds {} in context {} as {held:?}, which does not describe content of {} bytes",
+            address.hash,
+            address.context,
+            fragment.size_content
+        );
+    }
+    describes.then_some(held)
 }
 
 /// Store a raw fragment locally (no remote, no event emission).
@@ -1475,7 +2003,7 @@ pub(crate) async fn write_content_publishing(
         address,
         fragment,
         Payload::Shared(buffer),
-        flags.cache_local(),
+        FragmentOptions::of(flags),
         remote_session,
         writes,
         permit,
@@ -1591,7 +2119,7 @@ fn write_single_fragment(
             address,
             fragment,
             buffer,
-            flags.cache_local(),
+            FragmentOptions::of(flags),
             remote_session,
             writes,
             permit,
@@ -2094,7 +2622,7 @@ impl<'a> ContentHashMemo<'a> {
     /// the content could not be read.
     ///
     /// The whole content is resident while it is hashed, so the budget for it comes from the
-    /// fragment limiter that bounds every other buffer of a fragment's size.
+    /// fragment limiter.
     async fn whole_content_hash(&self, file_size: usize) -> Option<Hash> {
         if let Some(hash) = self.established.whole.get() {
             return Some(*hash);
@@ -2339,10 +2867,10 @@ struct SublistSource<'a> {
 /// each allocating and filling its own buffer.
 ///
 /// A chunk that no longer matches returns [`FileMatch::Differs`] immediately, and a walk
-/// that cannot proceed at all — a sublist that fails to load or is not a list — returns
-/// [`FileMatch::Indeterminate`]. A list that merely misdescribes the content reads as a
-/// difference rather than as indeterminate, since the list is what defines the ranges being
-/// hashed: wrong offsets simply hash the wrong bytes.
+/// that cannot proceed at all — a sublist that fails to load or is not a list, or a hole,
+/// which this walk does not compare — returns [`FileMatch::Indeterminate`]. A list that
+/// merely misdescribes the content reads as a difference rather than as indeterminate, since
+/// the list is what defines the ranges being hashed: wrong offsets simply hash the wrong bytes.
 ///
 /// The walk stops having read at most one window more than it compared, where reading per
 /// chunk stopped exactly at the mismatch — the cost of not paying a round trip per chunk on
@@ -2377,6 +2905,10 @@ async fn compare_previous_chunks(
 
     while index < chunks.len() {
         let current = chunks[index];
+        if current.is_hole() {
+            lore_base::lore_trace!("Previous chunk {index} is a hole, cannot compare {source}");
+            return Ok(FileMatch::Indeterminate);
+        }
         let start = current.offset_content;
         let Some(end) = chunk_end(&chunks, index, file_size) else {
             lore_base::lore_trace!(

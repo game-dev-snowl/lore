@@ -27,7 +27,8 @@ pub(crate) struct Seen {
 pub(crate) type SeenLog = Arc<parking_lot::Mutex<Vec<Seen>>>;
 
 struct RecordingHook {
-    reject: bool,
+    /// The status the hook rejects every operation with, if it rejects them.
+    reject: Option<StatusCode>,
     seen: SeenLog,
 }
 
@@ -52,12 +53,8 @@ impl Hook for RecordingHook {
                 .get_metadata(METADATA_IS_SERVICE_ACCOUNT)
                 .map(str::to_string),
         });
-        if self.reject {
-            return Err(HookError::rejected(
-                self.name(),
-                "rejected by test",
-                StatusCode::PermissionDenied,
-            ));
+        if let Some(status) = self.reject {
+            return Err(HookError::rejected(self.name(), "rejected by test", status));
         }
         Ok(())
     }
@@ -66,6 +63,12 @@ impl Hook for RecordingHook {
 /// A dispatcher with one recording pre-hook on the branch hook points, which
 /// rejects every operation when `reject` is set, and the log it records to.
 pub(crate) fn recording_dispatcher(reject: bool) -> (Arc<HookDispatcher>, SeenLog) {
+    rejecting_dispatcher(reject.then_some(StatusCode::PermissionDenied))
+}
+
+/// A dispatcher with one recording pre-hook on the branch hook points, which rejects every
+/// operation with `reject` where it is set, and the log it records to.
+pub(crate) fn rejecting_dispatcher(reject: Option<StatusCode>) -> (Arc<HookDispatcher>, SeenLog) {
     let seen = SeenLog::default();
     let hook = RecordingHook {
         reject,
@@ -115,4 +118,64 @@ fn dispatcher_with(hook: impl Hook + 'static) -> Arc<HookDispatcher> {
         Duration::from_secs(60),
         Duration::from_secs(60),
     ))
+}
+
+/// A post-hook on `points` that sends each call's whole context.
+struct ContextRecordingHook {
+    points: &'static [HookPoint],
+    sent: UnboundedSender<HookContext>,
+}
+
+#[async_trait]
+impl Hook for ContextRecordingHook {
+    fn name(&self) -> &'static str {
+        "context-recording"
+    }
+
+    fn hook_points(&self) -> &'static [HookPoint] {
+        self.points
+    }
+
+    async fn post_handler(&self, ctx: &HookContext) -> Result<(), HookError> {
+        // A test that stopped listening has nothing left to check.
+        let _ = self.sent.send(ctx.clone());
+        Ok(())
+    }
+}
+
+/// A dispatcher with one post-hook on `points` that sends each call's context, and the receiver
+/// of those contexts.
+pub(crate) fn context_recording_dispatcher(
+    points: &'static [HookPoint],
+) -> (Arc<HookDispatcher>, UnboundedReceiver<HookContext>) {
+    let (sent, received) = tokio::sync::mpsc::unbounded_channel();
+    let hook = ContextRecordingHook { points, sent };
+    (dispatcher_with(hook), received)
+}
+
+/// A dispatcher with one post-hook on `StorageUsage` that sends each call's context, whose usage
+/// windows report every `interval`, and the receiver of those contexts.
+pub(crate) fn usage_recording_dispatcher(
+    interval: Duration,
+) -> (Arc<HookDispatcher>, UnboundedReceiver<HookContext>) {
+    let (sent, received) = tokio::sync::mpsc::unbounded_channel();
+    let hook = ContextRecordingHook {
+        points: &[HookPoint::StorageUsage],
+        sent,
+    };
+    let dispatcher = HookDispatcher::new(
+        vec![(hook.name().to_string(), Box::new(hook))],
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+    )
+    .with_storage_usage_report_interval(interval);
+    (Arc::new(dispatcher), received)
+}
+
+/// The next context the post-hook sends, failing the test when none arrives within a minute.
+pub(crate) async fn next_context(received: &mut UnboundedReceiver<HookContext>) -> HookContext {
+    tokio::time::timeout(Duration::from_secs(60), received.recv())
+        .await
+        .expect("the post-hook should run")
+        .expect("the dispatcher should hold the hook")
 }

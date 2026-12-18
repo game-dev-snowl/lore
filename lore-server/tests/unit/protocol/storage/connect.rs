@@ -289,7 +289,7 @@ mod authorized_connect {
 
     fn legacy_authorizer() -> Arc<dyn RepositoryAuthorizer> {
         Arc::new(AuthClientAuthorizer::new(
-            "https://auth.invalid".to_string(),
+            crate::util::test_support::auth_channel("https://auth.invalid"),
         ))
     }
 
@@ -336,5 +336,34 @@ mod authorized_connect {
         assert!(matches!(err, MessageHandleError::AuthorizationFailure(_)));
         assert!(context.get::<RepositoryId>().is_none());
         assert!(context.get::<PartitionGrants>().is_none());
+        assert!(!connection_authorized(&verifier(), &context));
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_authorized_once_connect_verifies_its_token() {
+        let repository = random::<RepositoryId>();
+        let message = Connect {
+            repository,
+            auth_token: Some(signed_token(&format!("urc-{repository}"), &["read"])),
+        };
+        let context = Arc::new(AttributeMap::default());
+        assert!(!connection_authorized(&verifier(), &context));
+
+        message
+            .handle_auth(context.clone(), verifier(), legacy_authorizer())
+            .await
+            .unwrap();
+
+        assert!(connection_authorized(&verifier(), &context));
+    }
+
+    #[test]
+    fn every_connection_is_authorized_without_a_token_verifier() {
+        for token_verification in [TokenVerification::Ignore, TokenVerification::TrustUnsigned] {
+            assert!(connection_authorized(
+                &token_verification,
+                &AttributeMap::default()
+            ));
+        }
     }
 }

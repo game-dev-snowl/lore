@@ -37,10 +37,10 @@ fn http_settings(extra_keys: &str) -> HttpSettings {
 const TEN_GIB: u64 = 10 * 1024 * 1024 * 1024;
 
 #[test]
-fn local_store_monitor_checks_every_thirty_seconds_below_ten_gibibytes() {
+fn local_store_monitor_checks_every_ten_seconds_below_ten_gibibytes() {
     let settings = LocalStoreMonitorSettings::default();
 
-    assert_eq!(settings.check_interval_seconds, 30);
+    assert_eq!(settings.check_interval_seconds, 10);
     assert_eq!(settings.low_space_threshold_bytes, TEN_GIB);
 }
 
@@ -51,7 +51,7 @@ fn server_settings_default_the_local_store_monitor_table() {
     let server: ServerSettings =
         toml::from_str("").expect("[server] with no tables should deserialize");
 
-    assert_eq!(server.local_store_monitor.check_interval_seconds, 30);
+    assert_eq!(server.local_store_monitor.check_interval_seconds, 10);
     assert_eq!(
         server.local_store_monitor.low_space_threshold_bytes,
         TEN_GIB
@@ -2277,11 +2277,15 @@ mod deserialize_quic_internal {
 
     const ENDPOINT_KEYS: &str = "host = \"0.0.0.0\"\nport = 41337\nnum_listeners = 10";
 
-    fn parse(extra_keys: &str) -> ServerSettings {
+    /// `[server]` with both QUIC endpoints, each with `extra_keys`.
+    pub(super) fn try_parse(extra_keys: &str) -> Result<ServerSettings, toml::de::Error> {
         toml::from_str(&format!(
-            "[quic]\n{ENDPOINT_KEYS}\n[quic_internal]\n{ENDPOINT_KEYS}\n{extra_keys}"
+            "[quic]\n{ENDPOINT_KEYS}\n{extra_keys}\n[quic_internal]\n{ENDPOINT_KEYS}\n{extra_keys}"
         ))
-        .expect("[server] should deserialize")
+    }
+
+    pub(super) fn parse(extra_keys: &str) -> ServerSettings {
+        try_parse(extra_keys).expect("[server] should deserialize")
     }
 
     #[test]
@@ -2441,5 +2445,772 @@ mod quic_settings_initial_cwnd_bytes {
                 .expect("[server.quic] should deserialize");
 
         assert_eq!(quic.initial_cwnd_bytes, None);
+    }
+}
+
+mod quic_settings_congestion_algorithm {
+    use lore_server::quic::StreamHandlerFactory;
+    use lore_server::quic::quinn::QuinnConfigBuilder;
+    use lore_server::quic::quinn::service_store::StreamDataHandlerBuilder;
+    use lore_transport::quic::client::CongestionAlgorithm;
+
+    use super::deserialize_quic_internal::parse;
+    use super::deserialize_quic_internal::try_parse;
+    use super::*;
+
+    /// Offers one protocol and serves none, which is all building a configuration asks of it.
+    pub(super) struct NoServices;
+
+    impl StreamHandlerFactory for NoServices {
+        fn supported_protocols(&self) -> Vec<String> {
+            vec!["none/0.1".to_string()]
+        }
+
+        fn get_stream_handler_builder(
+            &self,
+            _protocol: &str,
+        ) -> Option<(&&'static str, &StreamDataHandlerBuilder)> {
+            None
+        }
+    }
+
+    /// The congestion controller of the connections an endpoint configured by `settings` accepts.
+    fn endpoint_algorithm(settings: QuicSettings) -> CongestionAlgorithm {
+        QuinnConfigBuilder::from(settings)
+            .address("127.0.0.1:0".parse().expect("loopback address"))
+            .stream_handler_factory(Box::new(NoServices))
+            .build()
+            .expect("quinn configuration")
+            .congestion_algorithm
+    }
+
+    #[test]
+    fn unset_is_bbr_on_the_public_endpoint_and_cubic_on_the_internal_one() {
+        let server = parse("");
+
+        assert_eq!(
+            endpoint_algorithm(server.quic.expect("[server.quic] present")),
+            CongestionAlgorithm::Bbr
+        );
+        assert_eq!(
+            endpoint_algorithm(
+                server
+                    .quic_internal
+                    .expect("[server.quic_internal] present")
+            ),
+            CongestionAlgorithm::Cubic
+        );
+    }
+
+    #[test]
+    fn a_configured_algorithm_reaches_the_quinn_configuration_of_either_endpoint() {
+        for (name, algorithm) in [
+            ("bbr", CongestionAlgorithm::Bbr),
+            ("cubic", CongestionAlgorithm::Cubic),
+        ] {
+            let server = parse(&format!("congestion_algorithm = \"{name}\""));
+
+            assert_eq!(
+                endpoint_algorithm(server.quic.expect("[server.quic] present")),
+                algorithm
+            );
+            assert_eq!(
+                endpoint_algorithm(
+                    server
+                        .quic_internal
+                        .expect("[server.quic_internal] present")
+                ),
+                algorithm
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_algorithm_is_refused() {
+        assert!(try_parse("congestion_algorithm = \"reno\"").is_err());
+    }
+}
+
+mod transport_windows {
+    use lore_server::quic::quinn::QuinnConfigBuilder;
+    use lore_server::quic::quinn::TransportWindows;
+    use lore_server::quic::quinn::TransportWindowsError;
+    use quinn::VarInt;
+
+    use super::deserialize_quic_internal::parse;
+    use super::quic_settings_congestion_algorithm::NoServices;
+    use super::*;
+
+    /// The windows of the connections an endpoint configured by `settings` accepts.
+    fn windows(settings: QuicSettings) -> Result<TransportWindows, TransportWindowsError> {
+        QuinnConfigBuilder::from(settings)
+            .address("127.0.0.1:0".parse().expect("loopback address"))
+            .stream_handler_factory(Box::new(NoServices))
+            .build()
+            .expect("quinn configuration")
+            .transport_windows()
+    }
+
+    /// The `[server.quic]` and `[server.quic_internal]` settings of the shipped `default.toml`.
+    fn shipped_endpoints() -> (QuicSettings, QuicSettings) {
+        let server = load_merged_config(&find_config_dir().join("default.toml"))
+            .expect("default.toml should load")
+            .server;
+        (
+            server.quic.expect("[server.quic] present"),
+            server
+                .quic_internal
+                .expect("[server.quic_internal] present"),
+        )
+    }
+
+    fn expected(receive: u32, stream_receive: u32) -> TransportWindows {
+        TransportWindows {
+            receive: VarInt::from_u32(receive),
+            stream_receive: VarInt::from_u32(stream_receive),
+            send: u64::from(receive),
+        }
+    }
+
+    #[test]
+    fn shipped_defaults_give_each_of_eight_streams_an_eighth_of_the_window() {
+        let (quic, quic_internal) = shipped_endpoints();
+
+        assert_eq!(
+            windows(quic).expect("public windows"),
+            expected(20_132_600, 2_516_575)
+        );
+        assert_eq!(
+            windows(quic_internal).expect("internal windows"),
+            expected(442_918_300, 55_364_787)
+        );
+    }
+
+    #[test]
+    fn unset_bandwidth_and_rtt_give_the_shipped_public_windows() {
+        let quic = parse("").quic.expect("[server.quic] present");
+
+        assert_eq!(
+            windows(quic).expect("public windows"),
+            expected(20_132_600, 2_516_575)
+        );
+    }
+
+    #[test]
+    fn six_streams_of_the_shipped_defaults_cover_the_window_of_two_thirds_their_bandwidth() {
+        let (quic, quic_internal) = shipped_endpoints();
+
+        for (settings, bulk_floor) in [(quic, 13_421_700), (quic_internal, 295_278_940)] {
+            let windows = windows(settings).expect("windows");
+            assert!(
+                6 * windows.stream_receive.into_inner() >= bulk_floor,
+                "{windows:?} gives six streams less than {bulk_floor} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn each_stream_gets_the_window_divided_by_max_bidi_streams() {
+        for (streams, stream_receive) in [(8, 2_516_575), (5, 4_026_520)] {
+            let quic = parse(&format!("max_bidi_streams = {streams}"))
+                .quic
+                .expect("[server.quic] present");
+
+            assert_eq!(
+                windows(quic).expect("public windows"),
+                expected(20_132_600, stream_receive)
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_beyond_32_bits_keeps_its_full_size() {
+        // 8,000,000,000 bit/s over 10,000 ms is a 10,000,000,000-byte receive window.
+        let quic = parse(
+            "transport_bits_per_second = 8000000000\ntransport_rtt = 10000\nmax_bidi_streams = 2",
+        )
+        .quic
+        .expect("[server.quic] present");
+
+        assert_eq!(
+            windows(quic).expect("windows above 4 GiB"),
+            TransportWindows {
+                receive: VarInt::from_u64(10_000_000_000).expect("receive window fits a varint"),
+                stream_receive: VarInt::from_u64(5_000_000_000)
+                    .expect("stream window fits a varint"),
+                send: 10_000_000_000,
+            }
+        );
+    }
+
+    #[test]
+    fn a_window_beyond_a_quic_varint_is_refused() {
+        let bits = 8_000_000_000_000_000_000_usize;
+        // At 5,000 ms, the connection window exceeds the largest QUIC variable-length integer.
+        // With one stream, its share also exceeds that limit; with eight streams, each share fits.
+        // At 20,000 ms, the multiplication overflows.
+        for (rtt, streams) in [(5_000, 1), (5_000, 8), (20_000, 8)] {
+            let quic = parse(&format!(
+                "transport_bits_per_second = {bits}\ntransport_rtt = {rtt}\nmax_bidi_streams = {streams}"
+            ))
+            .quic
+            .expect("[server.quic] present");
+
+            assert_eq!(
+                windows(quic).expect_err("window too large"),
+                TransportWindowsError::WindowTooLarge {
+                    transport_bits_per_second: bits,
+                    transport_rtt: rtt,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_too_small_to_give_each_stream_a_byte_is_refused() {
+        // 80,000 bit/s over 100 ms is a 1,000-byte receive window.
+        let quic = parse(
+            "transport_bits_per_second = 80000\ntransport_rtt = 100\nmax_bidi_streams = 2000",
+        )
+        .quic
+        .expect("[server.quic] present");
+
+        assert_eq!(
+            windows(quic).expect_err("window too small"),
+            TransportWindowsError::WindowTooSmall {
+                transport_bits_per_second: 80_000,
+                transport_rtt: 100,
+                max_bidi_streams: 2_000,
+            }
+        );
+    }
+
+    #[test]
+    fn zero_max_bidi_streams_is_refused() {
+        let quic = parse("max_bidi_streams = 0")
+            .quic
+            .expect("[server.quic] present");
+
+        assert_eq!(
+            windows(quic).expect_err("no streams"),
+            TransportWindowsError::NoStreams
+        );
+    }
+}
+
+mod remote_store_settings_congestion_algorithm {
+    use lore_transport::quic::client::CongestionAlgorithm;
+
+    use super::*;
+
+    fn parse(extra_keys: &str) -> Result<RemoteStoreSettings, toml::de::Error> {
+        toml::from_str(&format!(
+            "remote_url = \"lore://127.0.0.1:41340\"\n{extra_keys}"
+        ))
+    }
+
+    #[test]
+    fn omitted_congestion_algorithm_is_bbr() {
+        let settings = parse("").expect("valid settings");
+
+        assert_eq!(settings.congestion_algorithm, CongestionAlgorithm::Bbr);
+    }
+
+    #[test]
+    fn configured_congestion_algorithm_is_kept() {
+        for (name, algorithm) in [
+            ("bbr", CongestionAlgorithm::Bbr),
+            ("cubic", CongestionAlgorithm::Cubic),
+        ] {
+            let settings =
+                parse(&format!("congestion_algorithm = \"{name}\"")).expect("valid settings");
+
+            assert_eq!(settings.congestion_algorithm, algorithm);
+        }
+    }
+
+    #[test]
+    fn unknown_congestion_algorithm_is_rejected() {
+        assert!(parse("congestion_algorithm = \"reno\"").is_err());
+    }
+}
+
+mod replicated_store_settings_congestion_algorithm {
+    use lore_transport::quic::client::CongestionAlgorithm;
+
+    use super::*;
+
+    fn parse(extra_keys: &str) -> Result<ReplicatedStoreSettings, toml::de::Error> {
+        toml::from_str(&format!(
+            "{extra_keys}\n{}",
+            super::replicated_store_settings_num_clients::REQUIRED_KEYS
+        ))
+    }
+
+    #[test]
+    fn omitted_congestion_algorithm_is_cubic() {
+        let settings = parse("").expect("valid settings");
+
+        assert_eq!(settings.congestion_algorithm, CongestionAlgorithm::Cubic);
+    }
+
+    #[test]
+    fn configured_congestion_algorithm_is_kept() {
+        for (name, algorithm) in [
+            ("bbr", CongestionAlgorithm::Bbr),
+            ("cubic", CongestionAlgorithm::Cubic),
+        ] {
+            let settings =
+                parse(&format!("congestion_algorithm = \"{name}\"")).expect("valid settings");
+
+            assert_eq!(settings.congestion_algorithm, algorithm);
+        }
+    }
+
+    #[test]
+    fn unknown_congestion_algorithm_is_rejected() {
+        assert!(parse("congestion_algorithm = \"reno\"").is_err());
+    }
+}
+
+mod quic_settings_slow_send_threshold {
+    use super::deserialize_quic_internal::parse;
+
+    #[test]
+    fn unset_neither_endpoint_logs() {
+        let server = parse("");
+
+        assert_eq!(
+            server
+                .quic_internal
+                .expect("[server.quic_internal] present")
+                .slow_send_threshold_ms,
+            None
+        );
+        assert_eq!(
+            server
+                .quic
+                .expect("[server.quic] present")
+                .slow_send_threshold_ms,
+            None
+        );
+    }
+
+    #[test]
+    fn a_configured_threshold_is_kept_on_either_endpoint() {
+        let server = parse("slow_send_threshold_ms = 50");
+
+        assert_eq!(
+            server
+                .quic
+                .expect("[server.quic] present")
+                .slow_send_threshold_ms,
+            Some(50)
+        );
+        assert_eq!(
+            server
+                .quic_internal
+                .expect("[server.quic_internal] present")
+                .slow_send_threshold_ms,
+            Some(50)
+        );
+    }
+}
+
+mod auth_service_client_settings {
+    use super::*;
+
+    fn seconds(value: u64) -> NonZeroU64 {
+        NonZeroU64::new(value).expect("non-zero")
+    }
+
+    #[test]
+    fn an_absent_table_takes_the_defaults() {
+        let server: ServerSettings = toml::from_str("").expect("[server] with no tables");
+
+        assert_eq!(
+            server.auth_service_client,
+            AuthServiceClientSettings {
+                connect_timeout_seconds: seconds(5),
+                tcp_keepalive_seconds: seconds(30),
+                http2_keepalive_interval_seconds: seconds(20),
+                http2_keepalive_timeout_seconds: seconds(10),
+                http2_keepalive_while_idle: false,
+            }
+        );
+    }
+
+    #[test]
+    fn each_key_the_table_leaves_out_takes_its_default() {
+        let server: ServerSettings = toml::from_str(
+            "[auth_service_client]\nhttp2_keepalive_interval_seconds = 45\nhttp2_keepalive_while_idle = true",
+        )
+        .expect("[server.auth_service_client] naming two keys");
+
+        assert_eq!(
+            server.auth_service_client,
+            AuthServiceClientSettings {
+                http2_keepalive_interval_seconds: seconds(45),
+                http2_keepalive_while_idle: true,
+                ..AuthServiceClientSettings::DEFAULT
+            }
+        );
+    }
+
+    /// A zero would fail every dial, PING without pause, drop a connection at
+    /// its first PING, or fail to set TCP keep-alive, so each duration
+    /// refuses it.
+    #[test]
+    fn a_zero_duration_is_refused() {
+        for key in [
+            "connect_timeout_seconds",
+            "tcp_keepalive_seconds",
+            "http2_keepalive_interval_seconds",
+            "http2_keepalive_timeout_seconds",
+        ] {
+            let err =
+                toml::from_str::<ServerSettings>(&format!("[auth_service_client]\n{key} = 0"))
+                    .expect_err("a zero duration");
+            assert!(err.message().contains("nonzero"), "{key}: {err}");
+        }
+    }
+
+    /// The HTTP/2 client adds each duration to the current instant, so one
+    /// past a day is refused rather than overflowing the clock.
+    #[test]
+    fn a_duration_over_a_day_is_refused() {
+        for key in [
+            "connect_timeout_seconds",
+            "tcp_keepalive_seconds",
+            "http2_keepalive_interval_seconds",
+            "http2_keepalive_timeout_seconds",
+        ] {
+            let err =
+                toml::from_str::<ServerSettings>(&format!("[auth_service_client]\n{key} = 86401"))
+                    .expect_err("a duration over a day");
+            assert!(
+                err.message()
+                    .contains("86401 seconds is more than the 86400 allowed"),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_duration_of_a_day_is_taken() {
+        let server: ServerSettings =
+            toml::from_str("[auth_service_client]\nhttp2_keepalive_interval_seconds = 86400")
+                .expect("a duration of a day");
+
+        assert_eq!(
+            server.auth_service_client.http2_keepalive_interval_seconds,
+            seconds(86400)
+        );
+    }
+}
+
+/// Settings with the given `[feature]` keys.
+fn settings_with_feature_keys(feature_keys: &str) -> Settings {
+    let config = format!(
+        r#"
+            [server]
+            runtime_shutdown_timeout_seconds = 0
+
+            [immutable_store]
+            mode = "local"
+
+            [mutable_store]
+            mode = "local"
+
+            [feature]
+            {feature_keys}
+        "#
+    );
+    toml::from_str(Box::leak(config.into_boxed_str())).expect("the settings parse")
+}
+
+#[test]
+fn a_branch_list_share_window_up_to_its_maximum_passes_validation() {
+    for keys in [
+        "",
+        "branch_list_share_window_millis = 0",
+        "branch_list_share_window_millis = 60000",
+    ] {
+        validate_feature_config(&settings_with_feature_keys(keys))
+            .unwrap_or_else(|error| panic!("{keys} must validate: {error}"));
+    }
+}
+
+#[test]
+fn a_branch_list_share_window_above_its_maximum_fails_validation() {
+    for keys in [
+        "branch_list_share_window_millis = 60001",
+        "branch_list_share_window_millis = 9223372036854775807",
+    ] {
+        assert!(
+            validate_feature_config(&settings_with_feature_keys(keys)).is_err(),
+            "{keys}"
+        );
+    }
+}
+
+mod branch_push_max_fragment_lookups_in_flight {
+    use lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT;
+
+    use super::*;
+
+    /// Loads the server's settings with `feature_keys` in a `local.toml` beside the built-in
+    /// defaults, as a deployment's configuration directory supplies them, with no environment
+    /// variable that overrides the setting.
+    fn load_with_feature_keys(feature_keys: &str) -> Result<Settings, config::ConfigError> {
+        let config = lore_base::test_util::TempDir::new("lore-server-push-lookups-");
+        fs::write(
+            config.path().join("local.toml"),
+            format!("[feature]\n{feature_keys}\n"),
+        )
+        .expect("the local config is written");
+        temp_env::with_vars_unset(
+            [
+                "LORE__FEATURE__BRANCH_PUSH_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT",
+                "LORE_PLATFORM_REGION",
+            ],
+            || Settings::load(config.path().to_str(), None).map(|(settings, _)| settings),
+        )
+    }
+
+    fn limit(settings: &Settings) -> NonZeroUsize {
+        settings
+            .feature
+            .as_ref()
+            .expect("the built-in settings have a [feature] table")
+            .branch_push_max_fragment_lookups_in_flight()
+    }
+
+    #[test]
+    fn defaults_when_unset() {
+        let settings = load_with_feature_keys("").expect("the settings load");
+        assert_eq!(limit(&settings), DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT);
+    }
+
+    #[test]
+    fn takes_the_configured_value() {
+        let settings = load_with_feature_keys("branch_push_max_fragment_lookups_in_flight = 512")
+            .expect("the settings load");
+        assert_eq!(limit(&settings).get(), 512);
+    }
+
+    #[test]
+    fn refuses_zero() {
+        let Err(error) = load_with_feature_keys("branch_push_max_fragment_lookups_in_flight = 0")
+        else {
+            panic!("a limit of 0 must be refused");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("branch_push_max_fragment_lookups_in_flight")
+                && error.to_string().contains("nonzero"),
+            "the error names the setting and the zero: {error}"
+        );
+    }
+
+    #[test]
+    fn refuses_more_than_a_semaphore_holds() {
+        let keys = format!(
+            "branch_push_max_fragment_lookups_in_flight = {}",
+            tokio::sync::Semaphore::MAX_PERMITS + 1
+        );
+        let Err(error) = load_with_feature_keys(&keys) else {
+            panic!("a limit above the semaphore maximum must be refused");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("branch_push_max_fragment_lookups_in_flight")
+                && error.to_string().contains("must be at most"),
+            "the error names the setting and its maximum: {error}"
+        );
+    }
+}
+
+mod quic_settings_stream_held_limits {
+    use super::*;
+
+    #[test]
+    fn the_caps_default_to_their_documented_values() {
+        let quic: QuicSettings = toml::from_str("host = \"0.0.0.0\"\nport = 41337")
+            .expect("[server.quic] should deserialize");
+
+        assert_eq!(quic.unauthorized_stream_held_bytes_limit, 10 << 20);
+        assert_eq!(quic.authorized_stream_held_bytes_limit, 50 << 20);
+        assert_eq!(quic.unauthorized_stream_held_chunks_limit, 1024);
+        assert_eq!(quic.authorized_stream_held_chunks_limit, 16384);
+    }
+}
+
+mod load {
+    use super::*;
+
+    /// Several entries in each map of the settings, so that two loads iterating a map in
+    /// different orders would give different hashes.
+    const SETTINGS_WITH_MAPS: &str = r#"
+        [server.uds.forward]
+        lore = "https://lore.example.com"
+        auth = "https://auth.example.com"
+        notify = "https://notify.example.com"
+
+        [telemetry.additional_labels]
+        region = "eu"
+        cluster = "c1"
+        tier = "prod"
+
+        [plugins.aws]
+        region = "us-east-1"
+
+        [plugins.consul]
+        address = "localhost:8500"
+
+        [plugins.nexus]
+        url = "https://example.com"
+
+        [plugins.fixed]
+        peers = []
+
+        [hooks.compliance]
+        enabled = true
+
+        [hooks.change_request_message]
+        enabled = true
+
+        [hooks.audit]
+        enabled = true
+    "#;
+
+    /// Computes the settings hash using the built-in defaults, `local` as `local.toml`, and `vars`
+    /// as the only `LORE__` and `RUST_LOG` variables in the environment. No region file is
+    /// selected.
+    fn settings_hash(local: &str, vars: &[(&str, &str)]) -> String {
+        let config = lore_base::test_util::TempDir::new("lore-server-settings-hash-");
+        fs::write(config.path().join("local.toml"), local).expect("the local config is written");
+        // Reading the environment while holding the same lock other tests use to change it
+        // prevents those tests from changing it during the read.
+        temp_env::with_vars(Vec::<(String, Option<&str>)>::new(), || {
+            let unset = std::env::vars()
+                .map(|(name, _)| name)
+                .filter(|name| name.starts_with("LORE__"))
+                .chain(["RUST_LOG".to_string(), "LORE_PLATFORM_REGION".to_string()])
+                .filter(|name| !vars.iter().any(|(set, _)| set == name))
+                .map(|name| (name, None));
+            let vars: Vec<(String, Option<&str>)> = vars
+                .iter()
+                .map(|(name, value)| (name.to_string(), Some(*value)))
+                .chain(unset)
+                .collect();
+            temp_env::with_vars(vars, || {
+                Settings::load(config.path().to_str(), None)
+                    .map(|(_, hash)| hash.to_string())
+                    .expect("the settings load")
+            })
+        })
+    }
+
+    #[test]
+    fn the_same_configuration_has_the_same_settings_hash_on_every_load() {
+        let hashes: Vec<_> = (0..16)
+            .map(|_| settings_hash(SETTINGS_WITH_MAPS, &[]))
+            .collect();
+
+        for hash in &hashes {
+            assert_eq!(*hash, hashes[0], "every load hashes alike");
+        }
+    }
+
+    #[test]
+    fn a_plugin_value_counts_toward_the_settings_hash() {
+        let before = settings_hash("[plugins.consul]\naddress = \"localhost:8500\"\n", &[]);
+        let after = settings_hash("[plugins.consul]\naddress = \"localhost:8501\"\n", &[]);
+
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn an_environment_override_counts_toward_the_settings_hash() {
+        let without = settings_hash(SETTINGS_WITH_MAPS, &[]);
+        let with = settings_hash(
+            SETTINGS_WITH_MAPS,
+            &[("LORE__PLUGINS__CONSUL__ADDRESS", "localhost:8501")],
+        );
+
+        assert_ne!(without, with);
+    }
+
+    #[test]
+    fn a_change_of_case_counts_toward_the_settings_hash() {
+        let lower = settings_hash("[plugins.nexus]\nurl = \"https://example.com/repo\"\n", &[]);
+        let upper = settings_hash("[plugins.nexus]\nurl = \"https://example.com/Repo\"\n", &[]);
+
+        assert_ne!(lower, upper);
+    }
+
+    #[test]
+    fn the_log_filter_counts_toward_the_settings_hash() {
+        let info = settings_hash(SETTINGS_WITH_MAPS, &[("RUST_LOG", "info")]);
+        let debug = settings_hash(SETTINGS_WITH_MAPS, &[("RUST_LOG", "debug")]);
+
+        assert_ne!(info, debug);
+    }
+
+    #[test]
+    fn a_key_the_server_does_not_read_counts_toward_the_settings_hash() {
+        let without = settings_hash(SETTINGS_WITH_MAPS, &[]);
+        let with = settings_hash(&format!("{SETTINGS_WITH_MAPS}\n[unread]\nkey = 1\n"), &[]);
+
+        assert_ne!(without, with);
+    }
+}
+
+mod storage_usage_report_interval_seconds {
+    use super::*;
+
+    /// Loads the settings from the built-in defaults and `local` as `local.toml`, with no
+    /// `LORE__` variable in the environment.
+    fn load(local: &str) -> Result<Settings, config::ConfigError> {
+        let config = lore_base::test_util::TempDir::new("lore-server-usage-interval-");
+        fs::write(config.path().join("local.toml"), local).expect("the local config is written");
+        temp_env::with_vars(Vec::<(String, Option<&str>)>::new(), || {
+            let unset: Vec<(String, Option<&str>)> = std::env::vars()
+                .map(|(name, _)| name)
+                .filter(|name| name.starts_with("LORE__"))
+                .chain(["LORE_PLATFORM_REGION".to_string()])
+                .map(|name| (name, None))
+                .collect();
+            temp_env::with_vars(unset, || {
+                Settings::load(config.path().to_str(), None).map(|(settings, _)| settings)
+            })
+        })
+    }
+
+    #[test]
+    fn defaults_to_an_hour() {
+        let settings = load("").expect("the settings load");
+
+        assert_eq!(settings.server.storage_usage_report_interval_seconds, 3600);
+        assert_eq!(
+            settings.server.storage_usage_report_interval(),
+            std::time::Duration::from_secs(3600)
+        );
+    }
+
+    #[test]
+    fn keeps_a_configured_interval() {
+        let settings =
+            load("[server]\nstorage_usage_report_interval_seconds = 1").expect("the settings load");
+
+        assert_eq!(settings.server.storage_usage_report_interval_seconds, 1);
+    }
+
+    #[test]
+    fn refuses_zero() {
+        assert!(load("[server]\nstorage_usage_report_interval_seconds = 0").is_err());
     }
 }

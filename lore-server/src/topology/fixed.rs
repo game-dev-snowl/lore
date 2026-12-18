@@ -24,12 +24,16 @@
 //!     { address = "192.168.1.11", port = 9090, locality = "OtherRegion" },
 //! ]
 //! ```
+//!
+//! The required `[topology] self_address`, as `address:port`, leaves this server's own entry
+//! out, so every server can share one peer list.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use lore_revision::cluster::peer::PeerInfo;
+use lore_revision::cluster::self_address::SelfAddress;
 use lore_revision::cluster::topology::RefreshLoopError;
 use lore_revision::cluster::topology::Topology;
 use tokio::sync::broadcast;
@@ -64,15 +68,16 @@ pub struct FixedTopology {
 
 impl FixedTopology {
     /// Creates a new fixed topology from configuration.
-    pub fn from_settings(config: &FixedTopologySettings) -> Arc<Self> {
-        info!(peer_count = config.peers.len(), "Creating fixed topology");
-
+    ///
+    /// The peer at `self_address` is left out.
+    pub fn from_settings(config: &FixedTopologySettings, self_address: &SelfAddress) -> Arc<Self> {
         let (peers_updated_broadcaster, _) =
             broadcast::channel::<HashSet<PeerInfo>>(PEERS_UPDATED_NOTIFICATION_BUFFER_CAPACITY);
 
         let peers: HashSet<PeerInfo> = config
             .peers
             .iter()
+            .filter(|peer| !self_address.matches(&peer.address, peer.port))
             .map(|peer| PeerInfo {
                 id: format!(
                     "FixedPeer ({}) {}:{}",
@@ -85,6 +90,12 @@ impl FixedTopology {
                 metric_id: peer.address.clone(),
             })
             .collect();
+
+        info!(
+            peer_count = peers.len(),
+            self_address = %self_address,
+            "Creating fixed topology"
+        );
 
         Arc::new(FixedTopology {
             peers,

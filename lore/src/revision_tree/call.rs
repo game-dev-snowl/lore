@@ -14,6 +14,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Instant;
 
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::SlowDown;
 use lore_base::runtime::LORE_CONTEXT;
@@ -21,12 +22,11 @@ use lore_error_set::FfiError;
 use lore_error_set::HasTrace;
 use lore_error_set::internal::SupportsInternalError;
 use lore_error_set::prelude::*;
-use lore_revision::event::EventError;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreErrorDetail;
-use lore_revision::interface::LoreError;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::lore::execution_context;
+use lore_revision::stage::StageError;
 use lore_revision::state::StateError;
 
 use crate::call::setup_execution;
@@ -42,19 +42,6 @@ use crate::util::log_command_info;
 #[error_set]
 enum DispatchError {
     InvalidArguments,
-}
-
-impl EventError for DispatchError {
-    fn translated(&self) -> LoreError {
-        match self {
-            DispatchError::InvalidArguments(_) => LoreError::InvalidArguments,
-            DispatchError::Internal(_) => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 /// Run a revision-tree verb behind the in-flight counter protocol.
@@ -109,7 +96,7 @@ pub(crate) async fn revision_tree_call<Arg, T, F, Fut, ResT, ErrT, M>(
     command: F,
 ) -> i32
 where
-    ErrT: EventError + FfiError + HasTrace,
+    ErrT: FfiError + HasTrace + std::fmt::Display,
     Arg: std::fmt::Debug,
     M: FnOnce(&Arg),
     F: FnOnce(Arc<RevisionTreeInternal>, Arg) -> Fut,
@@ -134,7 +121,7 @@ where
             let time_start = Instant::now();
 
             let internal = guard.internal_clone();
-            let detail = LoreErrorDetail::from_result(command(internal, args).await);
+            let detail = LoreErrorDetail::from_result(&command(internal, args).await);
 
             log_command_done(&caller, time_start);
             let status = execution_context().dispatcher.complete(detail).await;
@@ -144,65 +131,145 @@ where
         .await
 }
 
-/// How an entry of a revision-tree verb failed, weakest first: a failure of ours outranks the
-/// State giving up under load, which a caller can retry, so an entry that failed both ways reports
-/// `Internal`. One byte, so a verb keeping one per entry keeps a byte per entry.
+/// How an entry of a revision-tree verb failed: the code of its strongest failure, kept as the
+/// `u8` exit status the CLI reports it as, `Internal` as 255. Failures rank weakest first: none, a
+/// cancel that kept the entry from starting, the State answering `SlowDown`, which a caller can
+/// retry, then any other; of two of one rank the first is kept. One byte, so a verb keeping one per
+/// entry keeps a byte per entry.
 #[lore_macro::test_pub]
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum EntryFailure {
-    /// The entry has not failed.
-    None,
-    /// The State answered `SlowDown`: it gave up under concurrent changes, or its store asked it
-    /// to slow down.
-    SlowedDown,
-    /// Any other failure.
-    Internal,
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EntryFailure(u8);
 
 impl EntryFailure {
+    /// The entry has not failed.
+    #[lore_macro::test_pub]
+    pub(crate) const NONE: Self = Self::from_code(0);
+    /// The State answered `SlowDown`: it gave up under concurrent changes, or its store asked it
+    /// to slow down.
+    #[lore_macro::test_pub]
+    pub(crate) const SLOWED_DOWN: Self = Self::from_code(SlowDown::FFI_CODE);
+    /// A cancel of the call kept the entry from starting.
+    #[lore_macro::test_pub]
+    pub(crate) const CANCELLED: Self = Self::from_code(Cancelled::FFI_CODE);
+    /// A failure whose error is not known, such as that of a task that died.
+    #[lore_macro::test_pub]
+    pub(crate) const INTERNAL: Self = Self::from_code(lore_error_set::Internal::FFI_CODE);
+
+    /// The failure with the code `code`, which every code fits as its exit status.
+    const fn from_code(code: i32) -> Self {
+        Self(code as u8)
+    }
+
     /// How `error`, a State failure, fails the entry it met.
     #[lore_macro::test_pub]
     pub(crate) fn of(error: &StateError) -> Self {
-        if error.is_slow_down() {
-            Self::SlowedDown
-        } else {
-            Self::Internal
+        Self::from_code(error.ffi_code())
+    }
+
+    /// The failure's rank: 0 for none, 1 for a cancel, 2 for a `SlowDown` and 3 for any other.
+    const fn rank(self) -> u8 {
+        match self {
+            Self::NONE => 0,
+            Self::CANCELLED => 1,
+            Self::SLOWED_DOWN => 2,
+            _ => 3,
         }
+    }
+
+    /// Whether this failure ranks above `other`.
+    #[lore_macro::test_pub]
+    pub(crate) fn outranks(self, other: Self) -> bool {
+        self.rank() > other.rank()
     }
 
     /// Takes in another failure of the same entry, keeping the stronger.
     #[lore_macro::test_pub]
     pub(crate) fn merge(&mut self, other: Self) {
-        *self = (*self).max(other);
+        if other.outranks(*self) {
+            *self = other;
+        }
     }
 
     /// Whether the entry failed.
     #[lore_macro::test_pub]
     pub(crate) fn failed(self) -> bool {
-        self != Self::None
+        self != Self::NONE
     }
 
-    /// The code the entry's terminal event reports.
+    /// The code the entry's terminal event reports. No type has the code 255, so
+    /// [`Self::INTERNAL`] reports `Internal`.
     #[lore_macro::test_pub]
     pub(crate) fn code(self) -> LoreErrorCode {
-        match self {
-            Self::None => LoreErrorCode::None,
-            Self::SlowedDown => LoreErrorCode::SlowDown,
-            Self::Internal => LoreErrorCode::Internal,
-        }
+        LoreErrorCode::from_ffi_code(i32::from(self.0))
     }
 
     /// The error of a call whose entries failed, the strongest of their failures `self`, with
-    /// `context`: `SlowDown` where each one slowed, `Internal` otherwise.
+    /// `context`: `Cancelled` where `self` is [`Self::CANCELLED`], which it is where no entry
+    /// failed other than by a cancel; `SlowDown` where `self` is [`Self::SLOWED_DOWN`], which it is
+    /// where every other failure slowed; `Internal` otherwise.
     #[lore_macro::test_pub]
     #[track_caller]
     pub(crate) fn call_error<E: ErrorSet + SupportsInternalError>(self, context: &str) -> E {
         match self {
-            Self::SlowedDown => state_failure(StateError::from(SlowDown), context),
-            Self::None | Self::Internal => E::internal(context),
+            Self::CANCELLED => {
+                let Err(error) =
+                    Err::<Infallible, _>(StateError::from(Cancelled)).forward_any(context);
+                error
+            }
+            Self::SLOWED_DOWN => state_failure(StateError::from(SlowDown), context),
+            _ => E::internal(context),
         }
     }
+
+    /// The outcome of a batch call of `total` entries, `applied` of which applied and the
+    /// strongest of whose failures is `self`, once its staging of the moves queued on its tree
+    /// answered `staged`: `staged` where every entry applied, the staging's error, as `Internal`,
+    /// where it failed and every failure was a cancel, and otherwise [`Self::call_error`] with the
+    /// count of `noun` that did not apply.
+    #[lore_macro::test_pub]
+    #[track_caller]
+    pub(crate) fn batch_outcome<E: ErrorSet + SupportsInternalError>(
+        self,
+        applied: usize,
+        total: usize,
+        staged: Result<(), StageError>,
+        noun: &str,
+    ) -> Result<(), E> {
+        let staged = match staged {
+            Ok(()) => Ok(()),
+            Err(error) => Err(E::internal_with_context(
+                error,
+                &format!("stage the moves of directories the {noun} were in"),
+            )),
+        };
+        if applied == total {
+            return staged;
+        }
+        let ended = if self == Self::CANCELLED {
+            staged?;
+            "stopped by a cancel"
+        } else {
+            "failed"
+        };
+        Err(self.call_error(&format!("{}/{total} {noun} {ended}", total - applied)))
+    }
+}
+
+/// Reports each of `entries` cancelled through `report`, for a cancel that came before any of them
+/// started, and returns the call's error, `Cancelled`, with the count of `noun` on its trace.
+#[track_caller]
+pub(crate) fn cancel_entries<Entry, E: ErrorSet + SupportsInternalError>(
+    entries: &[Entry],
+    report: impl Fn(&Entry, LoreErrorCode),
+    noun: &str,
+) -> E {
+    for entry in entries {
+        report(entry, EntryFailure::CANCELLED.code());
+    }
+    EntryFailure::CANCELLED.call_error(&format!(
+        "{} {noun} stopped by a cancel before any started",
+        entries.len()
+    ))
 }
 
 /// A verb's error for `error`, a State failure, with `context`: a `SlowDown` kept as one, for a

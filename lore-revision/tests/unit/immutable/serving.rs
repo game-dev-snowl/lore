@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use futures::FutureExt;
 use lore_base::error::NotFound;
 use lore_base::types::Address;
 use lore_base::types::Context;
@@ -19,6 +20,7 @@ use lore_base::types::HealResult;
 use lore_base::types::KeyType;
 use lore_base::types::Partition;
 use lore_base::types::VerifyResult;
+use lore_revision::protocol::RemoteFuture;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::test_util::context_with_state;
@@ -36,8 +38,13 @@ use super::session_tests::under_execution_context;
 /// `NotSupported`, as a remote that does not support the request; whether it fails every get on
 /// the first session it started, as a server that lost its sessions; the gate it holds each get at
 /// until as many as the gate takes are in; the content whose first get it holds for a
-/// notification; and the refusal of the credentials it answers every get, verify and mutable load
-/// with.
+/// notification; the content it serves alone, where set, answering every get of any other
+/// `NotFound`; the refusal of the credentials it answers every get, verify and mutable load
+/// with; the switch that, while on, has it answer every get with an error, as a remote that
+/// stopped or fails; the error it answers the first get of each content with; the delay it
+/// answers each get after, counted as in flight; the permits each get takes one of before it is
+/// answered, counted as in flight while it waits; and the log of requests that records each get
+/// while it is in flight.
 #[derive(Default)]
 pub(crate) struct Serving {
     pub(super) tampered: Option<Address>,
@@ -50,15 +57,101 @@ pub(crate) struct Serving {
     pub(super) gate: Option<Arc<tokio::sync::Barrier>>,
     pub(super) hold: Option<(Hash, Arc<tokio::sync::Notify>)>,
     pub(super) refusal: Option<ProtocolError>,
+    pub(super) stopped: Option<(Arc<AtomicBool>, ProtocolError)>,
+    pub(super) alone: Option<Hash>,
+    pub(super) fails_first: Option<ProtocolError>,
+    pub(super) delay: Option<std::time::Duration>,
+    pub(super) permits: Option<Arc<tokio::sync::Semaphore>>,
+    pub(super) requests: Option<Arc<crate::paged_remote::Requests>>,
+}
+
+impl Serving {
+    /// Serving everything, each get after `delay`, as a remote that far away answers.
+    pub(crate) fn delaying(delay: std::time::Duration) -> Self {
+        Self {
+            delay: Some(delay),
+            ..Self::default()
+        }
+    }
+
+    /// Answering every get, verify and mutable load with `refusal`.
+    pub(crate) fn refusing(refusal: ProtocolError) -> Self {
+        Self {
+            refusal: Some(refusal),
+            ..Self::default()
+        }
+    }
+
+    /// Serving everything, each get after [`crate::paged_remote::REQUEST_DELAY`] and recorded in
+    /// `requests`.
+    pub(crate) fn recording(requests: Arc<crate::paged_remote::Requests>) -> Self {
+        Self {
+            delay: Some(crate::paged_remote::REQUEST_DELAY),
+            requests: Some(requests),
+            ..Self::default()
+        }
+    }
+
+    /// Serving everything, holding each get until it takes one of `permits`, which it keeps.
+    pub(crate) fn permitting(permits: Arc<tokio::sync::Semaphore>) -> Self {
+        Self {
+            permits: Some(permits),
+            ..Self::default()
+        }
+    }
+
+    /// Serving everything while `stopped` is off, and answering every get `error` while it is on.
+    pub(crate) fn stopping(stopped: Arc<AtomicBool>, error: ProtocolError) -> Self {
+        Self {
+            stopped: Some((stopped, error)),
+            ..Self::default()
+        }
+    }
+
+    /// Answering the first get of each content with `error`, and serving each get after it.
+    pub(crate) fn failing_first_gets(error: ProtocolError) -> Self {
+        Self {
+            fails_first: Some(error),
+            ..Self::default()
+        }
+    }
+
+    /// Serving the content `hash` alone, and answering every get of any other `NotFound`.
+    pub(crate) fn alone(hash: Hash) -> Self {
+        Self {
+            alone: Some(hash),
+            ..Self::default()
+        }
+    }
+
+    /// Serving everything, holding the first get of the content `hash` until `released` is
+    /// notified.
+    pub(crate) fn holding(hash: Hash, released: Arc<tokio::sync::Notify>) -> Self {
+        Self::default().held(hash, released)
+    }
+
+    /// `self`, holding the first get of the content `hash` until `released` is notified.
+    pub(crate) fn held(mut self, hash: Hash, released: Arc<tokio::sync::Notify>) -> Self {
+        self.hold = Some((hash, released));
+        self
+    }
+}
+
+/// Yields until `condition` holds.
+pub(crate) async fn until(condition: impl Fn() -> bool) {
+    while !condition() {
+        tokio::task::yield_now().await;
+    }
 }
 
 /// A remote serving what `source` stores as `serving` says, recording each address asked of it, the
-/// sessions started on it, numbered from 1, the sessions stopped, the verifies asked of it and the
-/// most gets it held at once.
+/// payload bytes of each get it served, the sessions started on it, numbered from 1, the sessions
+/// stopped, the verifies asked of it and the most gets it held at once.
 pub(crate) struct ServingStorage {
     source: Arc<RepositoryContext>,
     serving: Serving,
     asked: std::sync::Mutex<Vec<Address>>,
+    served: std::sync::Mutex<Vec<(Address, usize)>>,
     starts: AtomicU32,
     stops: AtomicU32,
     verifies: AtomicUsize,
@@ -91,6 +184,11 @@ impl lore_transport::Storage for ServingStorage {
         if let Some(refusal) = &self.serving.refusal {
             return Err(refusal.clone());
         }
+        if let Some((stopped, error)) = &self.serving.stopped
+            && stopped.load(Ordering::SeqCst)
+        {
+            return Err(error.clone());
+        }
         if self.serving.forgets_first_session && session_id == 1 {
             return Err(ProtocolError::internal(
                 "the serving remote no longer knows session 1",
@@ -105,11 +203,21 @@ impl lore_transport::Storage for ServingStorage {
                 .count()
                 == 1
         };
+        if first && let Some(error) = &self.serving.fails_first {
+            return Err(error.clone());
+        }
         if first
             && let Some((hash, hold)) = &self.serving.hold
             && *hash == address.hash
         {
             hold.notified().await;
+        }
+        if self
+            .serving
+            .alone
+            .is_some_and(|alone| alone != address.hash)
+        {
+            return Err(ProtocolError::from(NotFound));
         }
         if self.serving.slow_down == Some(*address) && !self.slowed.swap(true, Ordering::SeqCst) {
             return Err(ProtocolError::from(lore_base::error::SlowDown));
@@ -121,10 +229,31 @@ impl lore_transport::Storage for ServingStorage {
         }
         let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(in_flight, Ordering::SeqCst);
+        let _recorded = self
+            .serving
+            .requests
+            .as_deref()
+            .map(|requests| requests.start(crate::paged_remote::Request::Get(*address)));
         if let Some(gate) = &self.serving.gate {
             gate.wait().await;
         }
+        if let Some(delay) = self.serving.delay {
+            tokio::time::sleep(delay).await;
+        }
+        if let Some(permits) = &self.serving.permits {
+            permits
+                .acquire()
+                .await
+                .expect("the test keeps the permits open")
+                .forget();
+        }
         let served = self.serve(*address).await;
+        if let Ok((_, payload)) = &served {
+            self.served
+                .lock()
+                .expect("served")
+                .push((*address, payload.len()));
+        }
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         served
     }
@@ -226,19 +355,45 @@ impl ServingStorage {
         Ok((stored.fragment, payload))
     }
 
+    /// The gets the remote holds now.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
     /// The most gets the remote held at once.
-    pub(super) fn peak(&self) -> usize {
+    pub(crate) fn peak(&self) -> usize {
         self.peak.load(Ordering::SeqCst)
     }
 
     /// The distinct addresses asked of the remote.
-    pub(super) fn asked(&self) -> BTreeSet<Address> {
+    pub(crate) fn asked(&self) -> BTreeSet<Address> {
         self.asked.lock().expect("asked").iter().copied().collect()
     }
 
     /// How many gets the remote was asked.
-    pub(super) fn gets(&self) -> usize {
+    pub(crate) fn gets(&self) -> usize {
         self.asked.lock().expect("asked").len()
+    }
+
+    /// The payload bytes of every get the remote served.
+    pub(crate) fn bytes(&self) -> usize {
+        self.served
+            .lock()
+            .expect("served")
+            .iter()
+            .map(|(_, bytes)| bytes)
+            .sum()
+    }
+
+    /// The payload bytes of every get of `address` the remote served.
+    pub(crate) fn bytes_of(&self, address: Address) -> usize {
+        self.served
+            .lock()
+            .expect("served")
+            .iter()
+            .filter(|(served, _)| *served == address)
+            .map(|(_, bytes)| bytes)
+            .sum()
     }
 
     /// How many sessions were started on the remote.
@@ -257,7 +412,7 @@ impl ServingStorage {
     }
 
     /// How many gets the remote was asked for `address`.
-    pub(super) fn gets_of(&self, address: Address) -> usize {
+    pub(crate) fn gets_of(&self, address: Address) -> usize {
         self.asked
             .lock()
             .expect("asked")
@@ -265,6 +420,20 @@ impl ServingStorage {
             .filter(|asked| **asked == address)
             .count()
     }
+}
+
+/// A connect that counts in `connects` each time it runs, and answers `connected`.
+pub(crate) fn counted_connect(
+    connects: &Arc<AtomicUsize>,
+    connected: Result<Arc<Connection>, ProtocolError>,
+) -> RemoteFuture {
+    let connects = connects.clone();
+    async move {
+        connects.fetch_add(1, Ordering::SeqCst);
+        connected
+    }
+    .boxed()
+    .shared()
 }
 
 /// A remote serving what `source` stores as `serving` says.
@@ -276,6 +445,7 @@ pub(crate) fn serving_remote(
         source: source.clone(),
         serving,
         asked: std::sync::Mutex::default(),
+        served: std::sync::Mutex::default(),
         starts: AtomicU32::new(0),
         stops: AtomicU32::new(0),
         verifies: AtomicUsize::new(0),

@@ -11,6 +11,7 @@ use lore_revision::branch::DEFAULT_HISTORY_STEP_SIZE;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::allow_all_repositories;
 use lore_server::grpc::forwarded_requests::CallerContext;
 use lore_server::grpc::forwarded_revision::v1::branch_delete::*;
 use lore_server::grpc::get_write_token;
@@ -66,6 +67,7 @@ async fn create_test_branch(repository_context: Arc<RepositoryContext>, branch: 
 
     let latest = branch_push::push(
         repository_context.clone(),
+        None,
         main,
         state_hash,
         crate::util::test_support::PUSH_ANY,
@@ -73,7 +75,11 @@ async fn create_test_branch(repository_context: Arc<RepositoryContext>, branch: 
         false,
         DEFAULT_HISTORY_STEP_SIZE,
         lore_server::grpc::server::RevisionListAcceleration::default(),
-        &mut PushReport::new(PushHandler::Legacy, Default::default()),
+        &mut PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
     )
     .await
     .expect("Failed to push latest revision")
@@ -110,6 +116,7 @@ fn make_forwarded_request(
         is_service_account: false,
         correlation_id: String::new(),
         authorization: None,
+        user_agent: None,
     }
     .to_forwarded_request(BranchDeleteRequest {
         id: branch_id.into(),
@@ -178,6 +185,7 @@ mod base_branch_delete_handler {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 repository,
+                allow_all_repositories(),
             ));
             create_test_branch(repository_context, branch_id).await;
 
@@ -229,4 +237,60 @@ mod base_branch_delete_handler {
         }))
         .await;
     }
+}
+
+/// The peer's hooks see the user agent the original client sent, which the forwarding server
+/// passes on, not the forwarding server's own in the request's `user-agent` header.
+#[tokio::test]
+async fn the_hooks_see_the_original_client_user_agent() {
+    use lore_server::hooks::HookPoint;
+
+    use crate::util::hook_recorder::context_recording_dispatcher;
+    use crate::util::hook_recorder::next_context;
+
+    let repository = random::<RepositoryId>();
+    let branch_id = BranchId::from(uuid::Uuid::now_v7());
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_deleted()
+        .return_once(|_, _| ());
+    let notification_sender = Arc::new(notification_sender);
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        create_test_branch(repository_context, branch_id).await;
+        let (hook_dispatcher, mut contexts) =
+            context_recording_dispatcher(&[HookPoint::BranchDelete]);
+        let mut request = make_forwarded_request(repository, branch_id);
+        request.metadata_mut().insert(
+            "on-behalf-of-user-agent",
+            tonic::metadata::MetadataValue::from_static("lore-cli/1.2"),
+        );
+        request.metadata_mut().insert(
+            "user-agent",
+            tonic::metadata::MetadataValue::from_static("lore-server/9.9"),
+        );
+
+        handler(
+            request,
+            immutable_store,
+            mutable_store,
+            notification_sender,
+            &hook_dispatcher,
+            &TestInstrumentProvider {},
+        )
+        .await
+        .expect("forwarded delete should succeed");
+
+        let ctx = next_context(&mut contexts).await;
+        assert_eq!(ctx.user_agent(), Some("lore-cli/1.2"));
+    }))
+    .await;
 }

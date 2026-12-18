@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use chrono::DateTime;
 use clap::Args;
 use clap::Subcommand;
 use lore::auth::LoreAuthClearArgs;
@@ -114,6 +113,9 @@ pub struct AuthInfoCliArgs {
     /// Include the current repository's access token in the output
     #[clap(long = "with-access-token")]
     with_access_token: bool,
+    /// Include the claims of the current repository's access token in the output
+    #[clap(long = "with-claims")]
+    with_claims: bool,
 }
 
 #[derive(Subcommand)]
@@ -262,6 +264,7 @@ fn resolve_identity_names(
             ),
             with_identity_token: 0,
             with_access_token: 0,
+            with_claims: 0,
         };
 
         run_command(globals.clone(), args.into(), callback);
@@ -360,13 +363,12 @@ pub fn handle_list_command(globals: LoreGlobalArgs, cli_args: &AuthListArgs) -> 
             );
         }
         if data.expires > 0
-            && let Some(time) = DateTime::from_timestamp_millis(data.expires as i64)
+            && let Some(time) = util::rfc2822_display(data.expires)
         {
             println!(
-                "  {}Expires:{} {}",
+                "  {}Expires:{} {time}",
                 CommonStyles::HEADERS,
-                anstyle::Reset,
-                time.to_rfc2822()
+                anstyle::Reset
             );
         }
         if !data.token.is_empty() {
@@ -383,10 +385,20 @@ pub fn handle_list_command(globals: LoreGlobalArgs, cli_args: &AuthListArgs) -> 
 }
 
 pub fn handle_logout_command(globals: LoreGlobalArgs, args: &AuthLogoutCliArgs) -> u8 {
+    let dry_run = globals.dry_run();
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::Complete(data) if data.status == 0 => {
-                println!("{}Logged out{}", CommonStyles::SUCCESS, anstyle::Reset);
+                println!(
+                    "{}{}{}",
+                    CommonStyles::SUCCESS,
+                    if dry_run {
+                        "Would log out"
+                    } else {
+                        "Logged out"
+                    },
+                    anstyle::Reset
+                );
             }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -406,12 +418,18 @@ pub fn handle_logout_command(globals: LoreGlobalArgs, args: &AuthLogoutCliArgs) 
 }
 
 pub fn handle_clear_command(globals: LoreGlobalArgs) -> u8 {
+    let dry_run = globals.dry_run();
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::Complete(data) if data.status == 0 => {
                 println!(
-                    "{}Auth store cleared{}",
+                    "{}{}{}",
                     CommonStyles::SUCCESS,
+                    if dry_run {
+                        "Would clear the auth store"
+                    } else {
+                        "Auth store cleared"
+                    },
                     anstyle::Reset
                 );
             }
@@ -473,24 +491,17 @@ pub fn handle_info_command(globals: LoreGlobalArgs, args: &AuthInfoCliArgs) -> u
                     println!("Service account");
                 }
                 if user_token.expires > 0
-                    && let Some(time) = DateTime::from_timestamp_millis(user_token.expires as i64)
+                    && let Some(time) = util::rfc2822_display(user_token.expires)
                 {
-                    println!(
-                        "{}Expires:{} {}",
-                        CommonStyles::HEADERS,
-                        anstyle::Reset,
-                        time.to_rfc2822()
-                    );
+                    println!("{}Expires:{} {time}", CommonStyles::HEADERS, anstyle::Reset);
                 }
                 if user_token.refresh_expires > 0
-                    && let Some(time) =
-                        DateTime::from_timestamp_millis(user_token.refresh_expires as i64)
+                    && let Some(time) = util::rfc2822_display(user_token.refresh_expires)
                 {
                     println!(
-                        "{}Refreshable until:{} {}",
+                        "{}Refreshable until:{} {time}",
                         CommonStyles::HEADERS,
-                        anstyle::Reset,
-                        time.to_rfc2822()
+                        anstyle::Reset
                     );
                 } else if user_token.refreshable != 0 {
                     println!("Refreshable");
@@ -505,12 +516,22 @@ pub fn handle_info_command(globals: LoreGlobalArgs, args: &AuthInfoCliArgs) -> u
                 }
             }
             LoreEvent::AuthIdentity(data) => {
-                println!(
-                    "{}Access Token:{} {}",
-                    CommonStyles::HEADERS,
-                    anstyle::Reset,
-                    data.token.as_str()
-                );
+                if !data.token.is_empty() {
+                    println!(
+                        "{}Access Token:{} {}",
+                        CommonStyles::HEADERS,
+                        anstyle::Reset,
+                        data.token.as_str()
+                    );
+                }
+                if !data.claims.is_empty() {
+                    println!(
+                        "{}Access Token Claims:{}\n{}",
+                        CommonStyles::HEADERS,
+                        anstyle::Reset,
+                        pretty_json(data.claims.as_str())
+                    );
+                }
             }
             LoreEvent::Complete(_) => {}
             LoreEvent::Maintenance(data) => {
@@ -531,9 +552,17 @@ pub fn handle_info_command(globals: LoreGlobalArgs, args: &AuthInfoCliArgs) -> u
         ),
         with_identity_token: u8::from(args.with_identity_token),
         with_access_token: u8::from(args.with_access_token),
+        with_claims: u8::from(args.with_claims),
     };
 
     run_command(globals, api_args.into(), callback) as u8
+}
+
+/// `json` indented for reading, or as given when it does not parse.
+fn pretty_json(json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(json)
+        .and_then(|value| serde_json::to_string_pretty(&value))
+        .unwrap_or_else(|_| json.to_string())
 }
 
 pub fn handle_auth_commands(cmd: &AuthCommands, globals: LoreGlobalArgs) -> u8 {
@@ -548,10 +577,25 @@ pub fn handle_auth_commands(cmd: &AuthCommands, globals: LoreGlobalArgs) -> u8 {
 
 pub fn resolve_user_ids(
     globals: LoreGlobalArgs,
-    user_ids: &[LoreString],
+    user_ids: Vec<LoreString>,
 ) -> HashMap<String, String> {
+    resolve_user_ids_with(globals, user_ids, |globals, args, callback| {
+        run_command(globals, args.into(), callback)
+    })
+}
+
+#[lore_macro::test_pub]
+fn resolve_user_ids_with(
+    globals: LoreGlobalArgs,
+    user_ids: Vec<LoreString>,
+    run: impl FnOnce(LoreGlobalArgs, LoreAuthUserInfoArgs, lore::interface::LoreEventCallback) -> i32,
+) -> HashMap<String, String> {
+    // The library reads an empty list as a request for the current user.
+    if user_ids.is_empty() {
+        return HashMap::default();
+    }
     let auth_args = LoreAuthUserInfoArgs {
-        user_ids: LoreArray::from_vec(user_ids.to_vec()),
+        user_ids: LoreArray::from_vec(user_ids),
     };
 
     let auth_data: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::default()));
@@ -571,11 +615,8 @@ pub fn resolve_user_ids(
             _ => (),
         })));
 
-    let result = run_command(globals.clone(), auth_args.into(), callback) as u8;
-
-    if result != 0 {
-        return HashMap::default();
-    }
+    // A failed lookup still keeps the names the library resolved before it failed.
+    run(globals, auth_args, callback);
 
     match Arc::try_unwrap(auth_data) {
         Ok(auth_data) => auth_data.into_inner(),

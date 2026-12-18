@@ -8,7 +8,9 @@
 
 use std::sync::Arc;
 
+use lore_base::cancellation::check_cancelled;
 use lore_base::error::AddressNotFound;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::NotFound;
 use lore_base::error::PayloadNotFound;
@@ -17,12 +19,11 @@ use lore_base::types::Partition;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_revision::errors::StateErrors;
-use lore_revision::event::EventError;
 use lore_revision::event::LoreEvent;
 use lore_revision::event::revision_tree::LoreRevisionTreeLoadedEventData;
-use lore_revision::interface::LoreError;
 use lore_revision::state::State;
 
+use crate::call::armed;
 use crate::call::no_repository_call;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
@@ -36,7 +37,17 @@ use crate::storage::handle::LoreStore;
 
 /// Arguments for `lore_revision_tree_load`.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(load_impl)]
 pub struct LoreRevisionTreeLoadArgs {
     /// Open storage handle the revision tree is loaded against
@@ -54,22 +65,7 @@ enum LoadError {
     AddressNotFound,
     PayloadNotFound,
     NotFound,
-}
-
-impl EventError for LoadError {
-    fn translated(&self) -> LoreError {
-        match self {
-            LoadError::InvalidArguments(_) => LoreError::InvalidArguments,
-            LoadError::AddressNotFound(_) => LoreError::AddressNotFound,
-            LoadError::PayloadNotFound(_) => LoreError::PayloadNotFound,
-            LoadError::NotFound(_) => LoreError::NotFound,
-            LoadError::Internal(_) => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
+    Cancelled,
 }
 
 /// Map `State::deserialize` errors to the load verb's error surface. The
@@ -109,15 +105,19 @@ fn withdraw_if_parent_closed(store: LoreStore, revision_tree: LoreRevisionTree) 
 /// Open a memory-based revision tree handle on the given `(store, repository, revision_hash)`.
 ///
 /// On success the caller receives `LORE_EVENT_REVISION_TREE_LOADED` carrying
-/// the new handle id before `Complete {status: 0}`. On failure, one
-/// `LORE_EVENT_ERROR` fires followed by `Complete {status: 1}` and no
-/// handle is registered.
-pub async fn load(
+/// the new handle id before `Complete {status: 0}`. On failure, `Complete`
+/// carries the error code in `status` and the full detail in its `error` field,
+/// and no handle is registered.
+///
+/// A cancel stops the call while it waits for the connection to the storage handle's remote and
+/// right before it loads a nonzero revision. Stopped there, it fails with `Cancelled` and registers
+/// no handle. Once the load has started, the call runs to its end and reports its own status.
+pub fn load(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeLoadArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, load_impl).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, load_impl)
 }
 
 fn load_impl(
@@ -125,36 +125,73 @@ fn load_impl(
     args: LoreRevisionTreeLoadArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    no_repository_call(globals, callback, args, load, async move |args| {
-        let store_internal = storage_handle::lookup(args.store).ok_or_else(|| {
-            LoadError::from(InvalidArguments {
-                reason: "storage handle is unknown or has been closed".into(),
+    armed(no_repository_call(
+        globals,
+        callback,
+        args,
+        load,
+        async move |args| {
+            let store_internal = storage_handle::lookup(args.store).ok_or_else(|| {
+                LoadError::from(InvalidArguments {
+                    reason: "storage handle is unknown or has been closed".into(),
+                })
+            })?;
+
+            let repository_context =
+                synth_repository_context(&store_internal, args.repository).await?;
+            if !args.revision_hash.is_zero() {
+                check_cancelled()?;
+            }
+
+            let state = State::deserialize(repository_context.clone(), args.revision_hash)
+                .await
+                .map_err(map_state_error)?;
+
+            let internal = Arc::new(RevisionTreeInternal::new(
+                store_internal,
+                args.repository,
+                repository_context,
+                state,
+            ));
+            let revision_tree_handle = handle::register(internal);
+            if withdraw_if_parent_closed(args.store, revision_tree_handle) {
+                return Err(LoadError::from(InvalidArguments {
+                    reason: "storage handle was closed while the revision tree was loading".into(),
+                }));
+            }
+            LoreEvent::RevisionTreeLoaded(LoreRevisionTreeLoadedEventData {
+                handle_id: revision_tree_handle.handle_id,
             })
-        })?;
+            .send();
+            Ok::<(), LoadError>(())
+        },
+    ))
+}
 
-        let repository_context = synth_repository_context(&store_internal, args.repository).await;
-
-        let state = State::deserialize(repository_context.clone(), args.revision_hash)
-            .await
-            .map_err(map_state_error)?;
-
-        let internal = Arc::new(RevisionTreeInternal::new(
-            store_internal,
-            args.store.handle_id,
-            args.repository,
-            repository_context,
-            state,
-        ));
-        let revision_tree_handle = handle::register(internal);
-        if withdraw_if_parent_closed(args.store, revision_tree_handle) {
-            return Err(LoadError::from(InvalidArguments {
-                reason: "storage handle was closed while the revision tree was loading".into(),
-            }));
+/// Loads an empty revision tree on `store` for `repository`, as a fixture for tests, and returns
+/// its handle. Panics if the load fails.
+#[cfg(feature = "test-util")]
+pub async fn load_empty_for_tests(store: LoreStore, repository: Partition) -> LoreRevisionTree {
+    let loaded: Arc<parking_lot::Mutex<Option<u64>>> = Arc::default();
+    let sink = loaded.clone();
+    let callback: LoreEventCallback = Some(Box::new(move |event: &LoreEvent| {
+        if let LoreEvent::RevisionTreeLoaded(data) = event {
+            *sink.lock() = Some(data.handle_id);
         }
-        LoreEvent::RevisionTreeLoaded(LoreRevisionTreeLoadedEventData {
-            handle_id: revision_tree_handle.handle_id,
-        })
-        .send();
-        Ok::<(), LoadError>(())
-    })
+    }));
+    let status = load(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeLoadArgs {
+            store,
+            repository,
+            revision_hash: Hash::default(),
+        },
+        callback,
+    )
+    .await;
+    assert_eq!(status, 0, "loading the revision tree fixture must succeed");
+    let reported = *loaded.lock();
+    LoreRevisionTree {
+        handle_id: reported.expect("load must report the revision tree it loaded"),
+    }
 }

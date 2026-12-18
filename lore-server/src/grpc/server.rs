@@ -20,7 +20,6 @@ use lore_proto::lore::storage::v1::storage_service_server as storage_service_v1_
 use lore_proto::lore::thin_client::v1::thin_client_service_server as thin_client_v1_server;
 use lore_revision::branch::DEFAULT_HISTORY_STEP_SIZE;
 use lore_revision::environment::EnvironmentConfig;
-use lore_revision::lock::LockStore;
 use lore_revision::notification::NotificationSender;
 use lore_storage::ImmutableStore;
 use lore_storage::MutableStore;
@@ -47,6 +46,7 @@ use crate::auth::jwt::TokenVerification;
 use crate::auth::jwt_interceptor::JWTInterceptor;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_catalog::RepositoryCatalog;
+use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::correlation::layer::CorrelationIdLayer;
 use crate::correlation::layer::CorrelationIdLayerBuilder;
 use crate::correlation::layer::TraceLayerConfig;
@@ -60,6 +60,7 @@ use crate::grpc::notification_service::NotificationService;
 use crate::grpc::repository::LoreRepositoryV1Service;
 use crate::grpc::repository_service::LoreRepositoryService;
 use crate::grpc::revision::LoreRevisionV1Service;
+use crate::grpc::revision::v1::branch_list::BranchListReads;
 use crate::grpc::revision_service::LoreRevisionService;
 use crate::grpc::storage_service::LoreStorageService;
 use crate::grpc::thinclient::LoreThinClientV1Service;
@@ -73,6 +74,7 @@ use crate::legacy::rpc::environment_service_server::EnvironmentServiceServer;
 use crate::legacy::rpc::repository_service_server::RepositoryServiceServer;
 use crate::legacy::rpc::revision_service_server::RevisionServiceServer;
 use crate::legacy::rpc::storage_service_server::StorageServiceServer;
+use crate::lock::LockStores;
 use crate::util::core_hop::CoreHopLayer;
 
 // Why Tower, why?
@@ -206,16 +208,26 @@ pub struct FeatureSettings {
     pub revision_diff_source_cap: Option<usize>,
     /// Permit count for the semaphore gating parallel
     /// `is_last_change_merged` history walks inside
-    /// `revision::diff3`. Defaults to
+    /// `revision::diff3`, and for the revision comparisons the walks
+    /// of the history lines for deleted paths keep in flight between
+    /// them. Defaults to
     /// `lore_revision::revision::DEFAULT_HISTORY_WALK_CONCURRENCY`
     /// (24, set empirically — see comments in `revision::diff3`).
     /// Higher values cost RSS per concurrent walk because each
-    /// holds an `Arc<State>` over a deserialised revision blob;
-    /// the wall-clock benefit saturates well below 64.
+    /// holds an `Arc<State>` over a deserialised revision blob, and
+    /// each comparison two; the wall-clock benefit saturates well
+    /// below 64. Each comparison keeps up to 64 path lookups in
+    /// flight, so the comparisons keep up to 64 times this many.
     pub revision_diff_history_walk_concurrency: Option<usize>,
     /// Number of branches the v1 `BranchList` handler loads at once.
     /// Defaults to 100.
     pub branch_list_concurrency: Option<NonZeroUsize>,
+    /// Milliseconds after it starts that a read of a repository's branch entries serves other v1
+    /// `BranchList` calls of the process. A running read always serves them. Defaults to 1,000.
+    pub branch_list_share_window_millis: Option<u64>,
+    /// Fragment lookups one branch push's verification keeps in flight at once. Each push has a
+    /// limit of its own. Defaults to 4,096.
+    pub branch_push_max_fragment_lookups_in_flight: Option<NonZeroUsize>,
 }
 
 impl FeatureSettings {
@@ -223,6 +235,20 @@ impl FeatureSettings {
     pub fn branch_list_concurrency(&self) -> NonZeroUsize {
         self.branch_list_concurrency
             .unwrap_or(crate::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_CONCURRENCY)
+    }
+
+    /// The configured `branch_push_max_fragment_lookups_in_flight`, or its default when unset.
+    pub fn branch_push_max_fragment_lookups_in_flight(&self) -> NonZeroUsize {
+        self.branch_push_max_fragment_lookups_in_flight
+            .unwrap_or(crate::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT)
+    }
+
+    /// The configured `branch_list_share_window_millis`, or its default when unset.
+    pub fn branch_list_share_window(&self) -> Duration {
+        self.branch_list_share_window_millis.map_or(
+            crate::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_SHARE_WINDOW,
+            Duration::from_millis,
+        )
     }
 }
 
@@ -313,10 +339,17 @@ pub struct WantsFeature {
 }
 
 impl GrpcServerBuilder<WantsFeature> {
-    pub fn with_feature(self, feature: FeatureSettings) -> GrpcServerBuilder<WantsImmutableStore> {
+    /// `branch_list_reads` serves the `BranchList` calls of this server, and of every other server
+    /// of the process given the same reads.
+    pub fn with_feature(
+        self,
+        feature: FeatureSettings,
+        branch_list_reads: Arc<BranchListReads>,
+    ) -> GrpcServerBuilder<WantsImmutableStore> {
         GrpcServerBuilder(WantsImmutableStore {
             environment: self.0.environment,
             feature,
+            branch_list_reads,
         })
     }
 }
@@ -324,19 +357,26 @@ impl GrpcServerBuilder<WantsFeature> {
 pub struct WantsImmutableStore {
     environment: EnvironmentConfig,
     feature: FeatureSettings,
+    branch_list_reads: Arc<BranchListReads>,
 }
 
 impl GrpcServerBuilder<WantsImmutableStore> {
+    /// `local_store` is the store this node holds its own copy of content in, or `immutable_store`
+    /// itself where it holds none. `local_tier` is the store that reads through `immutable_store`
+    /// fill with what they read, and `None` where they fill none.
     pub fn with_immutable_store(
         self,
         immutable_store: Arc<dyn ImmutableStore>,
         local_store: Arc<dyn ImmutableStore>,
+        local_tier: Option<Arc<dyn ImmutableStore>>,
     ) -> GrpcServerBuilder<WantsMutableStore> {
         GrpcServerBuilder(WantsMutableStore {
             environment: self.0.environment,
             feature: self.0.feature,
+            branch_list_reads: self.0.branch_list_reads,
             immutable_store,
             local_store,
+            local_tier,
         })
     }
 }
@@ -344,8 +384,10 @@ impl GrpcServerBuilder<WantsImmutableStore> {
 pub struct WantsMutableStore {
     environment: EnvironmentConfig,
     feature: FeatureSettings,
+    branch_list_reads: Arc<BranchListReads>,
     immutable_store: Arc<dyn ImmutableStore>,
     local_store: Arc<dyn ImmutableStore>,
+    local_tier: Option<Arc<dyn ImmutableStore>>,
 }
 
 impl GrpcServerBuilder<WantsMutableStore> {
@@ -356,8 +398,10 @@ impl GrpcServerBuilder<WantsMutableStore> {
         GrpcServerBuilder(MaybeLockStore {
             environment: self.0.environment,
             feature: self.0.feature,
+            branch_list_reads: self.0.branch_list_reads,
             immutable_store: self.0.immutable_store,
             local_store: self.0.local_store,
+            local_tier: self.0.local_tier,
             mutable_store,
         })
     }
@@ -366,23 +410,24 @@ impl GrpcServerBuilder<WantsMutableStore> {
 pub struct MaybeLockStore {
     environment: EnvironmentConfig,
     feature: FeatureSettings,
+    branch_list_reads: Arc<BranchListReads>,
     immutable_store: Arc<dyn ImmutableStore>,
     local_store: Arc<dyn ImmutableStore>,
+    local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
 }
 
 impl GrpcServerBuilder<MaybeLockStore> {
-    pub fn with_lock_store(
-        self,
-        lock_store: Option<Arc<dyn LockStore>>,
-    ) -> GrpcServerBuilder<WantsNotification> {
+    pub fn with_lock_stores(self, lock_stores: LockStores) -> GrpcServerBuilder<WantsNotification> {
         GrpcServerBuilder(WantsNotification {
             environment: self.0.environment,
             feature: self.0.feature,
+            branch_list_reads: self.0.branch_list_reads,
             immutable_store: self.0.immutable_store,
             local_store: self.0.local_store,
+            local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store,
+            lock_stores,
         })
     }
 }
@@ -390,10 +435,12 @@ impl GrpcServerBuilder<MaybeLockStore> {
 pub struct WantsNotification {
     environment: EnvironmentConfig,
     feature: FeatureSettings,
+    branch_list_reads: Arc<BranchListReads>,
     immutable_store: Arc<dyn ImmutableStore>,
     local_store: Arc<dyn ImmutableStore>,
+    local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
 }
 
 impl GrpcServerBuilder<WantsNotification> {
@@ -405,10 +452,12 @@ impl GrpcServerBuilder<WantsNotification> {
         GrpcServerBuilder(MaybeHookDispatcher {
             environment: self.0.environment,
             feature: self.0.feature,
+            branch_list_reads: self.0.branch_list_reads,
             immutable_store: self.0.immutable_store,
             local_store: self.0.local_store,
+            local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             notification_sender: sender,
             notification_service: service,
         })
@@ -418,10 +467,12 @@ impl GrpcServerBuilder<WantsNotification> {
 pub struct MaybeHookDispatcher {
     environment: EnvironmentConfig,
     feature: FeatureSettings,
+    branch_list_reads: Arc<BranchListReads>,
     immutable_store: Arc<dyn ImmutableStore>,
     local_store: Arc<dyn ImmutableStore>,
+    local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
 }
@@ -434,10 +485,12 @@ impl GrpcServerBuilder<MaybeHookDispatcher> {
         GrpcServerBuilder(WantsTlsConfig {
             environment: self.0.environment,
             feature: self.0.feature,
+            branch_list_reads: self.0.branch_list_reads,
             immutable_store: self.0.immutable_store,
             local_store: self.0.local_store,
+            local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             notification_sender: self.0.notification_sender,
             notification_service: self.0.notification_service,
             hook_dispatcher,
@@ -448,10 +501,12 @@ impl GrpcServerBuilder<MaybeHookDispatcher> {
 pub struct WantsTlsConfig {
     environment: EnvironmentConfig,
     feature: FeatureSettings,
+    branch_list_reads: Arc<BranchListReads>,
     immutable_store: Arc<dyn ImmutableStore>,
     local_store: Arc<dyn ImmutableStore>,
+    local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -481,10 +536,12 @@ impl GrpcServerBuilder<WantsTlsConfig> {
         Ok(GrpcServerBuilder(WantsAdminEndpoints {
             environment: self.0.environment,
             feature: self.0.feature,
+            branch_list_reads: self.0.branch_list_reads,
             immutable_store: self.0.immutable_store,
             local_store: self.0.local_store,
+            local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             hook_dispatcher: self.0.hook_dispatcher,
             notification_sender: self.0.notification_sender,
             notification_service: self.0.notification_service,
@@ -496,10 +553,12 @@ impl GrpcServerBuilder<WantsTlsConfig> {
 pub struct WantsAdminEndpoints {
     environment: EnvironmentConfig,
     feature: FeatureSettings,
+    branch_list_reads: Arc<BranchListReads>,
     immutable_store: Arc<dyn ImmutableStore>,
     local_store: Arc<dyn ImmutableStore>,
+    local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     hook_dispatcher: Arc<HookDispatcher>,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
@@ -523,10 +582,12 @@ impl GrpcServerBuilder<WantsAdminEndpoints> {
         GrpcServerBuilder(WantsHttp2Config {
             environment: self.0.environment,
             feature: self.0.feature,
+            branch_list_reads: self.0.branch_list_reads,
             immutable_store: self.0.immutable_store,
             local_store: self.0.local_store,
+            local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             notification_sender: self.0.notification_sender,
             notification_service: self.0.notification_service,
             hook_dispatcher: self.0.hook_dispatcher,
@@ -539,10 +600,12 @@ impl GrpcServerBuilder<WantsAdminEndpoints> {
 pub struct WantsHttp2Config {
     environment: EnvironmentConfig,
     feature: FeatureSettings,
+    branch_list_reads: Arc<BranchListReads>,
     immutable_store: Arc<dyn ImmutableStore>,
     local_store: Arc<dyn ImmutableStore>,
+    local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -579,10 +642,12 @@ impl GrpcServerBuilder<WantsHttp2Config> {
         GrpcServerBuilder(MaybeJwtVerifier {
             environment: self.0.environment,
             feature: self.0.feature,
+            branch_list_reads: self.0.branch_list_reads,
             immutable_store: self.0.immutable_store,
             local_store: self.0.local_store,
+            local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             notification_sender: self.0.notification_sender,
             notification_service: self.0.notification_service,
             hook_dispatcher: self.0.hook_dispatcher,
@@ -602,10 +667,12 @@ impl GrpcServerBuilder<WantsHttp2Config> {
 pub struct MaybeJwtVerifier {
     environment: EnvironmentConfig,
     feature: FeatureSettings,
+    branch_list_reads: Arc<BranchListReads>,
     immutable_store: Arc<dyn ImmutableStore>,
     local_store: Arc<dyn ImmutableStore>,
+    local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -671,6 +738,7 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
         token_verification: TokenVerification,
         repository_authorizer: Arc<dyn RepositoryAuthorizer>,
         repository_catalog: Arc<dyn RepositoryCatalog>,
+        repository_registry: RepositoryRegistry,
     ) -> Result<GrpcServerBuilder<WantsAddress>> {
         let rpc_timeout = self.0.request_handler_timeout;
         let authorization_timeout = self.0.authorization_timeout;
@@ -750,9 +818,11 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             self.0.local_store.clone(),
             self.0.mutable_store.clone(),
             repository_authorizer.clone(),
-        );
+        )
+        .with_hook_dispatcher(self.0.hook_dispatcher.clone());
         let revision_svc = ServiceBuilder::new().service(LoreRevisionService::new(
             self.0.immutable_store.clone(),
+            self.0.local_tier.clone(),
             self.0.mutable_store.clone(),
             self.0.notification_sender.clone(),
             self.0.hook_dispatcher.clone(),
@@ -760,9 +830,11 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             history_step_size,
             acceleration,
             rpc_timeout,
+            self.0.feature.branch_push_max_fragment_lookups_in_flight(),
         ));
         let revision_v1_svc = LoreRevisionV1Service::new(
             self.0.immutable_store.clone(),
+            self.0.local_tier.clone(),
             self.0.mutable_store.clone(),
             self.0.notification_sender.clone(),
             self.0.hook_dispatcher.clone(),
@@ -772,9 +844,11 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             self.0.forwarded_requests.clone(),
             rpc_timeout,
             self.0.feature.branch_list_concurrency(),
+            self.0.branch_list_reads,
+            self.0.feature.branch_push_max_fragment_lookups_in_flight(),
         );
         let repository_svc = LoreRepositoryService::new(
-            self.0.environment.clone(),
+            repository_registry.clone(),
             repository_authorizer.clone(),
             repository_catalog.clone(),
             self.0.immutable_store.clone(),
@@ -783,19 +857,21 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             rpc_timeout,
         );
         let repository_v1_svc = LoreRepositoryV1Service::new(
-            self.0.environment.clone(),
+            repository_registry,
             repository_authorizer.clone(),
             repository_catalog,
+            self.0.notification_sender.clone(),
             self.0.immutable_store.clone(),
             self.0.mutable_store.clone(),
             self.0.hook_dispatcher.clone(),
             self.0.forwarded_requests.clone(),
             rpc_timeout,
+            self.0.lock_stores.causal,
         );
 
         let environment_svc = LoreEnvironmentService::new(self.0.environment.clone());
         let environment_v1_svc = LoreEnvironmentV1Service::new(self.0.environment);
-        let lock_svc = self.0.lock_store.map(|lock_store| {
+        let lock_svc = self.0.lock_stores.legacy.map(|lock_store| {
             LoreLockService::new(
                 lock_store,
                 self.0.notification_sender.clone(),
@@ -803,6 +879,7 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
                 self.0.forwarded_requests.clone(),
                 rpc_timeout,
             )
+            .with_hook_dispatcher(self.0.hook_dispatcher.clone())
         });
 
         let notification_service = self.0.notification_service;

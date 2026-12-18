@@ -9,12 +9,14 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use lore_base::types::Hash;
+use lore_revision::node::Newest;
 use lore_revision::node::Node;
 use lore_revision::node::NodeBlock;
 use lore_revision::node::NodeExtFlags;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
 use lore_revision::node::NodeIDExt;
+use lore_revision::node::PatchKind;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::AttachOutcome;
@@ -28,6 +30,7 @@ use lore_revision::state::LinkPin;
 use lore_revision::state::Mark;
 use lore_revision::state::NameChange;
 use lore_revision::state::OwnFlags;
+use lore_revision::state::Removals;
 use lore_revision::state::Rewrite;
 use lore_revision::state::State;
 use lore_revision::state::StateNodeChildrenIterator;
@@ -57,7 +60,9 @@ use super::word_records;
 use super::words_of;
 use crate::current_thread;
 use crate::harness::catalogue::modelled::Labels;
+use crate::harness::catalogue::ops;
 use crate::harness::catalogue::ops::Settle;
+use crate::harness::catalogue::ops::directory;
 use crate::harness::catalogue::ops::file;
 use crate::harness::faults::FailingStore;
 use crate::harness::fixtures::Tree;
@@ -803,6 +808,7 @@ fn a_pending_discard_logs_its_detach_its_queue_and_its_marks() {
                         tree.id("d"),
                         ROOT_NODE,
                         hash_string("d"),
+                        &mut Vec::new(),
                     )
                     .await
                     .expect("'d' is discarded");
@@ -1561,6 +1567,117 @@ fn applied_discards_log_the_propagations_clear() {
     assert_eq!(cleared.section, Section::ClearPropagation);
 }
 
+/// A walk's settled removals applied once the walks drained: the committed node a dirty move took
+/// into a removed directory marked dirty as added goes back to its committed place before the
+/// directory's discard, and a removed dirty move goes back to its own after the discards, each
+/// marked deleted there.
+#[test]
+fn applied_settled_removals_log_the_moves_back_around_the_discard() {
+    let (records, tree) = logged(
+        || {
+            Box::pin(async {
+                let tree = Tree::new(&["d", "e"]).await;
+                tree.save().await.expect("the revision saves");
+                let repository = &tree.repository;
+                let n = tree
+                    .state
+                    .node_add(repository.clone(), ROOT_NODE, directory("n"), "n")
+                    .await
+                    .expect("'n' adds");
+                tree.state
+                    .node_mark(
+                        repository,
+                        n,
+                        Mark::dirty(NodeFlags::DirtyAdd, Ext::Keep, true),
+                    )
+                    .await
+                    .expect("'n' is marked");
+                let moved = Mark::dirty(NodeFlags::DirtyMove, Ext::Keep, true);
+                for (node, parent, name) in [
+                    (tree.id("d"), n, NameChange::Keep),
+                    (tree.id("e"), ROOT_NODE, NameChange::Rename("f")),
+                ] {
+                    tree.state
+                        .node_move(repository.clone(), node, parent, name, moved)
+                        .await
+                        .expect("the dirty move");
+                    tree.state
+                        .node_mark_destination(repository, parent, moved)
+                        .await
+                        .expect("the move's destination is marked");
+                }
+                tree
+            })
+        },
+        Box::new(|tree: Arc<Tree>| {
+            Box::pin(async move {
+                let current = tree.load(tree.state.revision()).await;
+                let n = tree
+                    .state
+                    .find_subnode(tree.repository.clone(), ROOT_NODE, hash_string("n"))
+                    .await
+                    .expect("'n' is found");
+                let discards = WalkDiscards::default();
+                discards.queue_settled(
+                    &tree.state,
+                    &tree.repository,
+                    &current,
+                    Removals {
+                        discards: Vec::new(),
+                        leaving: vec![n],
+                        returns: vec![tree.id("e")],
+                    },
+                );
+                discards.apply().await.expect("the removals apply");
+            })
+        }),
+    );
+    let records = of(&records, &tree.state);
+    let (d, e) = (tree.id("d"), tree.id("e"));
+    let back = one(
+        &records,
+        "the move of 'd' back",
+        |effect| matches!(effect, Effect::Move { node, to, .. } if *node == d && *to == ROOT_NODE),
+    );
+    let discard = one(
+        &records,
+        "the discard of 'n'",
+        |effect| matches!(effect, Effect::Detach { parent, how: How::Discard, .. } if *parent == ROOT_NODE),
+    );
+    let renamed = one(
+        &records,
+        "the rename of 'e' back",
+        |effect| matches!(effect, Effect::Rename { node, name_hash, .. } if *node == e && *name_hash == hash_string("e")),
+    );
+    assert!(
+        (back.seq, back.sub) < (discard.seq, discard.sub)
+            && (discard.seq, discard.sub) < (renamed.seq, renamed.sub),
+        "'d' goes back before the discard, and 'e' after it"
+    );
+    current_thread().block_on(in_context(async {
+        for (path, node) in [("d", d), ("e", e)] {
+            let record = tree
+                .state
+                .node(tree.repository.clone(), node)
+                .await
+                .expect("the node reads");
+            assert!(
+                record.is_dirty_delete() && !record.is_dirty_move() && !record.is_staged(),
+                "'{path}' is back, marked deleted: {:#x}",
+                record.flags
+            );
+            assert_eq!(record.parent, ROOT_NODE, "'{path}' stands under the root");
+        }
+        assert!(
+            tree.state
+                .find_subnode(tree.repository.clone(), ROOT_NODE, hash_string("n"))
+                .await
+                .is_err(),
+            "'n' is discarded"
+        );
+    }));
+}
+
 /// A settle that finds a child dirty drops its pending clear and leaves the directory as it was:
 /// the last phase's word changes the pending clear alone, the directory never handed out.
 #[test]
@@ -1719,7 +1836,7 @@ fn a_walked_discard_logs_its_frees_in_their_sections() {
                 lore_revision::state::node_discard_free(
                     &tree.state,
                     &tree.repository,
-                    &[tree.id("d")],
+                    &[(tree.id("d"), 0)],
                     collected,
                     |_, _| {},
                 )
@@ -2229,4 +2346,73 @@ fn a_readers_head_read_is_recorded_under_its_blocks_read_lock() {
     })));
     drop(installed);
     assert_eq!(*scheduler.held.lock().unwrap(), [1, 1, 1]);
+}
+
+/// A served claim of a clean directory logs its level's `Word` of it in `ServedMark`; a claim that
+/// finds it dirty logs none.
+#[test]
+fn a_served_claim_logs_its_level_only_where_it_turns_its_directory() {
+    let (records, tree) = logged(
+        || {
+            Box::pin(async {
+                let tree = Tree::new(&["d/e/"]).await;
+                tree.state.mark_served();
+                tree
+            })
+        },
+        Box::new(|tree: Arc<Tree>| {
+            Box::pin(async move {
+                let e = tree.id("d/e");
+                assert_eq!(ops::served_claim(&tree, e).await, Some(true));
+                assert_eq!(ops::served_claim(&tree, e).await, Some(false));
+            })
+        }),
+    );
+    let records = of(&records, &tree.state);
+    let e = tree.id("d/e");
+    let words = word_records(&records, e);
+    assert_eq!(words.len(), 1, "one level wrote 'd/e': {words:#?}");
+    assert_eq!(words[0].section, Section::ServedMark);
+    assert!(words_of(&records, e)[0].is_dirty());
+}
+
+/// A relist logs no record of the State, and its patch in the directory's chain log: an attach of
+/// the node, under its name.
+#[test]
+fn a_relist_logs_no_record_and_its_patch_in_the_chain_log() {
+    let (records, tree) = logged(
+        || {
+            Box::pin(async {
+                let tree = Tree::new(&["d/f"]).await;
+                tree.state.mark_served();
+                assert!(ops::served_mark_dir(&tree, tree.id("d")).await);
+                let d = tree.id("d");
+                let block = (tree.state.resident_block(NodeBlock::index(d))).expect("'d''s block");
+                let _ = block.watch_chain(Node::index(d), None);
+                tree
+            })
+        },
+        Box::new(|tree: Arc<Tree>| {
+            Box::pin(async move {
+                ops::served_relist(&tree, tree.id("d/f"), tree.id("d")).await;
+            })
+        }),
+    );
+    let records = of(&records, &tree.state);
+    assert!(
+        records
+            .iter()
+            .all(|record| matches!(record.effect, Effect::Arm(Arm::Contended { .. }))),
+        "the relist logged a record: {records:#?}"
+    );
+    let (d, f) = (tree.id("d"), tree.id("d/f"));
+    let block = (tree.state.resident_block(NodeBlock::index(d))).expect("'d''s block");
+    let reader = block.read();
+    let log = reader.chain_log(Node::index(d)).expect("'d''s chain log");
+    match log.newest(hash_string("f"), 0) {
+        Newest::Patch(patch) => {
+            assert_eq!((patch.node, patch.kind), (f, PatchKind::Attached));
+        }
+        newest => panic!("no patch of 'f' in 'd''s log: {newest:?}"),
+    }
 }

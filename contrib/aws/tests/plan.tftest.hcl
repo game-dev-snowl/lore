@@ -23,7 +23,7 @@ override_data {
 }
 
 variables {
-  container_image = "123456789012.dkr.ecr.us-west-2.amazonaws.com/loreserver:v0.8.7"
+  container_image = "123456789012.dkr.ecr.us-west-2.amazonaws.com/loreserver:v0.14.0"
   allowed_cidrs   = ["10.0.0.0/8"]
   region          = "us-west-2"
   name            = "lore"
@@ -84,6 +84,24 @@ run "storage_schemas_correct" {
   assert {
     condition     = aws_dynamodb_table.locks.range_key == "repositoryBranch"
     error_message = "Locks table range key must be 'repositoryBranch'"
+  }
+
+  assert {
+    condition     = aws_dynamodb_table.causal_locks.hash_key == "k"
+    error_message = "Causal locks table hash key must be 'k'"
+  }
+
+  assert {
+    condition     = aws_dynamodb_table.causal_locks.range_key == null
+    error_message = "Causal locks table must have no range key"
+  }
+
+  assert {
+    condition = toset([
+      for index in aws_dynamodb_table.causal_locks.global_secondary_index :
+      "${index.name}:${index.projection_type}"
+    ]) == toset(["held:KEYS_ONLY", "scope:KEYS_ONLY"])
+    error_message = "Causal locks table must have the KEYS_ONLY indexes 'held' and 'scope' only"
   }
 }
 

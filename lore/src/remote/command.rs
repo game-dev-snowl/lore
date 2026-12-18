@@ -5,7 +5,7 @@ use lore_macro::LoreCommand;
 // The LoreCommand derive generates `invoke_local`, which runs a variant's handler as a future,
 // `run_local`, which runs it to completion on the calling thread, `ValidateText`, which checks the
 // variant's arguments, and a `From` conversion from each variant's arguments.
-#[derive(Debug, Clone, LoreCommand, bitcode::Encode, bitcode::Decode)]
+#[derive(Debug, Clone, LoreCommand, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 pub enum LoreCommand {
     AuthUserInfo(crate::auth::LoreAuthUserInfoArgs),
     AuthLoginWithToken(crate::auth::LoreAuthLoginWithTokenArgs),
@@ -173,4 +173,67 @@ pub enum LoreCommand {
     RepositoryInstanceDelete(crate::repository::LoreRepositoryInstanceDeleteArgs),
     RepositoryInstanceMove(crate::repository::LoreRepositoryInstanceMoveArgs),
     RepositoryInstanceClone(crate::repository::LoreRepositoryInstanceCloneArgs),
+    RevisionGraphBranchList(crate::revision_graph::branch_list::LoreRevisionGraphBranchListArgs),
+    RevisionGraphRevisionResolve(
+        crate::revision_graph::revision_resolve::LoreRevisionGraphRevisionResolveArgs,
+    ),
+    RevisionGraphBranchResolve(
+        crate::revision_graph::branch_resolve::LoreRevisionGraphBranchResolveArgs,
+    ),
+    RevisionGraphBranchMetadataGet(
+        crate::revision_graph::branch_metadata_get::LoreRevisionGraphBranchMetadataGetArgs,
+    ),
+    RevisionGraphBranchMetadataSet(
+        crate::revision_graph::branch_metadata_set::LoreRevisionGraphBranchMetadataSetArgs,
+    ),
+    RevisionGraphBranchCreate(
+        crate::revision_graph::branch_create::LoreRevisionGraphBranchCreateArgs,
+    ),
+    RevisionGraphBranchArchive(
+        crate::revision_graph::branch_archive::LoreRevisionGraphBranchArchiveArgs,
+    ),
+    RevisionGraphBranchSync(crate::revision_graph::branch_sync::LoreRevisionGraphBranchSyncArgs),
+    BranchMergeConflictsList(crate::branch::LoreBranchMergeConflictsListArgs),
+    ServiceSetExternalDirectory(crate::service::LoreServiceSetExternalDirectoryArgs),
+    RevisionGraphBranchPush(crate::revision_graph::branch_push::LoreRevisionGraphBranchPushArgs),
+    RepositoryRename(crate::repository::LoreRepositoryRenameArgs),
+    ScopeCreate(crate::scope::LoreScopeCreateArgs),
+    ScopeInfo(crate::scope::LoreScopeInfoArgs),
+    ScopeRename(crate::scope::LoreScopeRenameArgs),
+    ScopeArchive(crate::scope::LoreScopeArchiveArgs),
+    FileUnmergeableSet(crate::file::LoreFileUnmergeableSetArgs),
+    FileUnmergeableShow(crate::file::LoreFileUnmergeableShowArgs),
+    ScopePurge(crate::scope::LoreScopePurgeArgs),
+    RepositoryPrefetch(crate::repository::LoreRepositoryPrefetchArgs),
+    RevisionTreeLinkList(crate::revision_tree::link_list::LoreRevisionTreeLinkListArgs),
+    RevisionGraphRevisionFindKey(
+        crate::revision_graph::revision_find::LoreRevisionGraphRevisionFindKeyArgs,
+    ),
+    RevisionGraphRevisionFindValue(
+        crate::revision_graph::revision_find::LoreRevisionGraphRevisionFindValueArgs,
+    ),
+    RevisionTreeLinkAdd(crate::revision_tree::link_add::LoreRevisionTreeLinkAddArgs),
+}
+
+impl LoreCommand {
+    /// Whether the call runs whatever its cancel token says, a cancelled token included: it is
+    /// short and bounded, and stopping it part way would leave something worse than letting it
+    /// finish: the closes, logout, clear and login with a token, the stop of the service and of a
+    /// subscription, and the settings.
+    pub(crate) fn takes_no_cancel(&self) -> bool {
+        matches!(
+            self,
+            Self::StorageClose(_)
+                | Self::RevisionTreeClose(_)
+                | Self::RepositoryRelease(_)
+                | Self::AuthLogout(_)
+                | Self::AuthClear(_)
+                | Self::AuthLoginWithToken(_)
+                | Self::ServiceStop(_)
+                | Self::NotificationUnsubscribe(_)
+                | Self::ServiceSetExecutable(_)
+                | Self::ServiceSetUseAutomatically(_)
+                | Self::SharedStoreSetUseAutomatically(_)
+        )
+    }
 }

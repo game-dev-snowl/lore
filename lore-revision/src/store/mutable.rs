@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 
 use crate::branch;
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::lore;
 use crate::lore::Address;
 use crate::lore::RepositoryId;
@@ -39,7 +40,9 @@ use crate::store::query_one;
 
 // Backward compatibility aliases
 #[error_set]
-pub enum MutableStoreError {}
+pub enum MutableStoreError {
+    Cancelled,
+}
 
 pub(crate) type MutableStore = lore_storage::local::mutable_store::LocalMutableStore;
 
@@ -135,8 +138,8 @@ async fn migrate_initial_to_typed(
 
     // Deserialize all old data, since migrations will require to look up dependent data
     let mut tasks = JoinSet::new();
-    for group_index in 0..GROUP_COUNT {
-        let group = old_store.group[group_index].clone();
+    for (group_index, group) in old_store.group.iter().enumerate() {
+        let group = group.clone();
         let path = path.to_path_buf();
         lore_spawn!(tasks, async move {
             for bucket_index in 0..BUCKET_COUNT {

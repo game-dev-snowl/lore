@@ -12,6 +12,7 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryMetadata;
+use lore_revision::state::no_link_traversal;
 use lore_revision::util;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
@@ -22,11 +23,11 @@ use tracing::info;
 use tracing::warn;
 
 use super::record::build_repository;
-use super::repository_get::repository_load_id;
 use super::repository_get::repository_load_name;
 use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::ServerResultExt;
+use crate::grpc::check_request_cancelled;
 use crate::grpc::extract_authorization_header;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::forwarded_requests::CallerContext;
@@ -34,6 +35,9 @@ use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::get_is_service_account;
 use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
+use crate::grpc::handlers::repository_create::bind_created_name;
+use crate::grpc::handlers::repository_create::existing_repository_metadata;
+use crate::grpc::handlers::repository_create::store_created_metadata;
 use crate::grpc::hook_error_to_status;
 use crate::grpc::none_or_status;
 use crate::grpc::requested_repository_id;
@@ -69,18 +73,25 @@ pub async fn handler(
     let is_service_account = get_is_service_account(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
     let authorization = extract_authorization_header(&request);
-    let req = request.into_inner();
+    let forwarded = forwarded_requests
+        .as_ref()
+        .filter(|forwarded_requests| forwarded_requests.rpc_flags().repository_create);
     let caller_context = CallerContext {
         repository_id: RepositoryId::default(), // RepositoryCreate has no pre-existing repository
         user_id,
         is_service_account,
         correlation_id,
         authorization,
+        user_agent: None,
     };
+    let caller_context = if forwarded.is_some() {
+        caller_context.with_forwarded_user_agent(&request)
+    } else {
+        caller_context.with_hook_user_agent(&request, hook_dispatcher, HookPoint::RepositoryCreate)
+    };
+    let req = request.into_inner();
 
-    if let Some(forwarded_requests) = forwarded_requests
-        && forwarded_requests.rpc_flags().repository_create
-    {
+    if let Some(forwarded_requests) = forwarded {
         forward_repository_create(req, caller_context, forwarded_requests).await
     } else {
         repository_create_implementation(
@@ -117,6 +128,7 @@ async fn forward_repository_create(
 }
 
 /// This `RepositoryCreateRequest` should be fulfilled by this server.
+#[allow(clippy::too_many_arguments)]
 pub async fn repository_create_implementation(
     req: RepositoryCreateRequest,
     caller_context: CallerContext,
@@ -129,6 +141,7 @@ pub async fn repository_create_implementation(
     let user_id = caller_context.user_id;
     let correlation_id = caller_context.correlation_id;
     let authorization = caller_context.authorization;
+    let user_agent = caller_context.user_agent;
 
     let id = requested_repository_id(&req.id)?;
     let name = req.name;
@@ -147,6 +160,7 @@ pub async fn repository_create_implementation(
         immutable_store,
         mutable_store,
         id,
+        no_link_traversal(),
     ));
     Span::current().record("requested_repo_id", id.to_string());
 
@@ -157,6 +171,7 @@ pub async fn repository_create_implementation(
                 .hook_point(HookPoint::RepositoryCreate)
                 .repository(id)
                 .user(user_id)
+                .user_agent(user_agent)
                 .build();
 
             hook_dispatcher
@@ -226,6 +241,21 @@ fn validate_create_input(
     Ok(())
 }
 
+/// Refuses a `name` that [`repository::is_valid_name`] rejects, or that parses as the ID of a
+/// repository other than `id`, since a lookup by name resolves such a name as that ID.
+pub(super) fn check_name(name: &str, id: RepositoryId) -> Result<(), Status> {
+    if !repository::is_valid_name(name) {
+        return Err(Status::invalid_argument("Invalid repository name"));
+    }
+    if let Ok(name_id) = Context::from_str(name)
+        && !name_id.is_zero()
+        && RepositoryId::from(name_id) != id
+    {
+        return Err(Status::invalid_argument("Invalid repository name"));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn repository_create_inner(
     repository: Arc<RepositoryContext>,
@@ -239,52 +269,10 @@ async fn repository_create_inner(
     authorization: Option<String>,
 ) -> Result<(RepositoryMetadata, lore_storage::Hash), Status> {
     validate_create_input(name, description, default_branch_name, creator)?;
+    check_name(name, repository.id)?;
 
-    if !repository::is_valid_name(name) {
-        return Err(Status::invalid_argument("Invalid repository name"));
-    }
-
-    if let Ok(name_id) = Context::from_str(name)
-        && !name_id.is_zero()
-        && RepositoryId::from(name_id) != repository.id
-    {
-        return Err(Status::invalid_argument("Invalid repository name"));
-    }
-
-    if let Ok((metadata, metadata_hash)) =
-        repository_load_id(repository.clone(), repository.id, None, None)
-            .await
-            .filter_slow_down()?
-    {
-        return if metadata.name == name {
-            info!(
-                "Repository {} already exist with name {}, early out create successful",
-                repository.id, metadata.name
-            );
-
-            if repository_load_name(repository.clone(), name, None, None)
-                .await
-                .filter_slow_down()?
-                .is_err()
-            {
-                info!(
-                    "Recreating repository name {} -> ID {} mapping",
-                    name, repository.id
-                );
-                // no filter_slow_down()? usage here: the create has already
-                // succeeded, so this mapping repair must not fail it.
-                let _ = repository::store_name_to_id(repository.clone(), name, repository.id)
-                    .await
-                    .inspect_err(|err| info!("Recreate name -> ID mapping failed: {err}"));
-            }
-
-            Ok((metadata, metadata_hash))
-        } else {
-            Err(Status::already_exists(format!(
-                "Repository {} already exist with name {} which does not match {}",
-                repository.id, metadata.name, name
-            )))
-        };
+    if let Some(held) = existing_repository_metadata(repository.clone(), name).await? {
+        return Ok(held);
     }
     // Name-collision guard: its absent path lets the create below rebind the
     // name, so an unreadable answer must not be read as absence.
@@ -306,6 +294,7 @@ async fn repository_create_inner(
         };
     }
 
+    check_request_cancelled()?;
     registry.add(authorization, repository.id, name).await?;
 
     let metadata = RepositoryMetadata {
@@ -351,25 +340,11 @@ async fn repository_create_inner(
         }
     }
 
-    repository::metadata_store_hash(repository.clone(), metadata_hash)
-        .await
-        .filter_slow_down()?
-        .warn_map_err(|err| {
-            Status::internal(format!(
-                "Failed to store metadata hash for {name}/{}: {err}",
-                repository.id
-            ))
-        })?;
+    let (metadata, metadata_hash) = store_created_metadata(repository.clone(), name, metadata_hash)
+        .await?
+        .unwrap_or((metadata, metadata_hash));
 
-    repository::store_name_to_id(repository.clone(), name, repository.id)
-        .await
-        .filter_slow_down()?
-        .warn_map_err(|err| {
-            Status::internal(format!(
-                "Failed to store name to ID lookup for {name} -> {}: {err}",
-                repository.id
-            ))
-        })?;
+    bind_created_name(repository.clone(), name).await?;
 
     info!("Created repository {} with ID {}", name, repository.id);
 

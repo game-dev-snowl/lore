@@ -180,7 +180,7 @@ pub enum Effect {
     /// read lock, at a `seq` of its own.
     Named { node: NodeID, name: Name },
     /// A path's resolution found `found` carrying the hash `name` in `dir`, or no node, at a `seq`
-    /// of its own after the find: a hop of `State::find_relative_node_link`.
+    /// of its own after the find: a hop of `State::locate_node_below`.
     Hop {
         dir: NodeID,
         name: u64,
@@ -442,7 +442,8 @@ pub enum Section {
     /// An unpublished slot handed back: after a failed load or initialization, a refused
     /// publish, an attach that ended unattached, a refused build add, an abandon's frees.
     Release,
-    /// A publish: an attach's, an add's, a build's root.
+    /// A publish: an attach's, an add's, a build's root; and a relist's log of an attach, which
+    /// writes no record.
     Publish,
     /// A build's private add.
     BuildAdd,

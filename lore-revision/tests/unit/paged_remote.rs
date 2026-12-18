@@ -4,12 +4,14 @@
 //! counts the reads reaching it.
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use lore_base::error::Disconnected;
 use lore_base::error::NotFound;
 use lore_base::types::Address;
@@ -19,8 +21,10 @@ use lore_base::types::Context;
 use lore_base::types::Fragment;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
+use lore_revision::metadata::Metadata;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::allow_all_repositories;
 use lore_storage::FlushOptions;
 use lore_storage::ImmutableStore;
 use lore_storage::KeyType;
@@ -31,7 +35,11 @@ use lore_storage::StoreMatch;
 use lore_storage::StoreMatchResult;
 use lore_storage::StoreObliterateStats;
 use lore_storage::immutable_store::CopyBehavior;
+use lore_storage::test_util::Answered;
+use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::StoreCall;
 use lore_transport::BranchListResponse;
+use lore_transport::BranchPushError;
 use lore_transport::BranchPushResponse;
 use lore_transport::BranchQueryResponse;
 use lore_transport::BranchRecord;
@@ -46,12 +54,9 @@ use tokio::sync::Notify;
 use zerocopy::IntoBytes;
 
 use crate::helper::in_memory;
-use crate::hooked_store::Answered;
-use crate::hooked_store::HookedStore;
-use crate::hooked_store::StoreCall;
 
 /// What a page answers: a revision number on the remote's branch, or a revision signature.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Anchor {
     Number(u64),
     Signature(Hash),
@@ -66,35 +71,128 @@ struct Page {
 /// A remote holding one branch at `latest`, with its metadata at `metadata`, which answers a query
 /// by any name with that branch. It answers a revision list with the page registered for its
 /// anchor and counts the revision lists it is asked for. An anchor with no page is not found, a
-/// list for an anchor registered as failing fails, and a list for an anchor registered as stalling
-/// is never answered. A page item carries the state of a revision the remote holds, and no state
-/// otherwise. A remote with a `refusal` answers every branch query with it. It records each name a
-/// branch query asks for.
+/// list for an anchor registered as failing fails, a list for an anchor registered as cancelling
+/// cancels its call and fails as cancelled, and a list for an anchor registered as stalling is
+/// never answered. A page item carries the state of a revision the remote holds, and no state
+/// otherwise. A remote with a `refusal` answers every branch query with it, one with a
+/// `first_refusal` answers its first branch query with it, and one built `deleted` answers that
+/// its branch is deleted. It records each name a branch query asks for, and
+/// each anchor a revision list asks for. It answers a branch create with its branch, at `latest`
+/// with its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
+/// create names. A remote [`Self::recording`] records each list asked of it.
 pub(crate) struct PagedRemote {
     branch: BranchId,
     latest: Hash,
     metadata: Hash,
+    deleted: bool,
     pages: Vec<Page>,
     failures: Vec<(Anchor, ProtocolError)>,
+    cancels: Vec<(Anchor, lore_revision::runtime::Cancellation)>,
     stalls: Vec<Anchor>,
     /// Signalled when a list left unanswered starts.
     stalled: Notify,
     /// Signalled when a list left unanswered is dropped, which is the only way it ends.
     abandoned: Notify,
+    /// How many lists left unanswered are not yet dropped.
+    unanswered: AtomicUsize,
     held: Vec<RemoteRevision>,
     /// The metadata hash a page item carries for a revision, by signature; zero for any other.
     listed_metadata: Vec<(Hash, Hash)>,
     lists: AtomicUsize,
     refusal: Option<ProtocolError>,
+    first_refusal: std::sync::Mutex<Option<ProtocolError>>,
     queried_names: std::sync::Mutex<Vec<String>>,
+    listed_anchors: std::sync::Mutex<Vec<Anchor>>,
+    created_scopes: std::sync::Mutex<Vec<Option<lore_revision::scope::ScopeId>>>,
+    assigned: Option<lore_revision::scope::ScopeId>,
+    requests: Option<Arc<Requests>>,
 }
 
-/// Signals a [`PagedRemote`]'s `abandoned` when the list left unanswered that holds it is dropped.
-struct Abandoned<'a>(&'a Notify);
+/// A list left unanswered by a [`PagedRemote`]. When dropped, counts the list as ended and signals
+/// `abandoned`.
+struct Abandoned<'a>(&'a PagedRemote);
 
 impl Drop for Abandoned<'_> {
     fn drop(&mut self) {
-        self.0.notify_one();
+        self.0.unanswered.fetch_sub(1, Ordering::SeqCst);
+        self.0.abandoned.notify_one();
+    }
+}
+
+/// How long a remote recording its requests in [`Requests`] takes to answer each.
+pub(crate) const REQUEST_DELAY: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// A request to a remote: a revision list from an anchor, or a get of an address from its storage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Request {
+    List(Anchor),
+    Get(Address),
+}
+
+/// The requests made to the remotes sharing it, in the order they started, each with its depth: one
+/// more than the deepest request that ended before it started, so that the deepest request counts
+/// the round trips waited for one after another.
+#[derive(Default)]
+pub(crate) struct Requests {
+    log: Mutex<Vec<Logged>>,
+}
+
+struct Logged {
+    request: Request,
+    in_flight: bool,
+    depth: usize,
+}
+
+/// A request a [`Requests`] records as in flight until dropped.
+pub(crate) struct InFlight<'a> {
+    requests: &'a Requests,
+    index: usize,
+}
+
+impl Requests {
+    /// Records `request` as started, and in flight until the answer is dropped.
+    pub(crate) fn start(&self, request: Request) -> InFlight<'_> {
+        let mut log = self.log.lock().expect("the request log's lock");
+        let depth = 1 + log
+            .iter()
+            .filter(|logged| !logged.in_flight)
+            .map(|logged| logged.depth)
+            .max()
+            .unwrap_or(0);
+        log.push(Logged {
+            request,
+            in_flight: true,
+            depth,
+        });
+        InFlight {
+            requests: self,
+            index: log.len() - 1,
+        }
+    }
+
+    /// Whether `request` was recorded and has ended.
+    pub(crate) fn ended(&self, request: Request) -> bool {
+        self.log
+            .lock()
+            .expect("the request log's lock")
+            .iter()
+            .any(|logged| logged.request == request && !logged.in_flight)
+    }
+
+    /// The requests recorded, in the order they started, each with its depth.
+    pub(crate) fn recorded(&self) -> Vec<(Request, usize)> {
+        self.log
+            .lock()
+            .expect("the request log's lock")
+            .iter()
+            .map(|logged| (logged.request, logged.depth))
+            .collect()
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.requests.log.lock().expect("the request log's lock")[self.index].in_flight = false;
     }
 }
 
@@ -108,12 +206,39 @@ pub(crate) struct RemoteRevision {
 /// The revision numbered `number`, with `parent` as its self parent and `metadata` as its metadata
 /// hash, written nowhere the walk reads. A revision written with the same three is this one.
 pub(crate) async fn remote_revision(number: u64, parent: Hash, metadata: Hash) -> RemoteRevision {
-    let scratch = crate::branch::null_repository().await;
+    remote_revision_in(
+        &crate::branch::null_repository().await,
+        number,
+        parent,
+        metadata,
+    )
+    .await
+}
+
+/// [`remote_revision`], serialized in `scratch`, a [`crate::branch::null_repository`] that any
+/// number of revisions can share.
+pub(crate) async fn remote_revision_in(
+    scratch: &Arc<RepositoryContext>,
+    number: u64,
+    parent: Hash,
+    metadata: Hash,
+) -> RemoteRevision {
+    remote_merge_in(scratch, number, [parent, Hash::default()], metadata).await
+}
+
+/// [`remote_revision_in`] with `parents` as its self parent and its other parent.
+pub(crate) async fn remote_merge_in(
+    scratch: &Arc<RepositoryContext>,
+    number: u64,
+    [parent, other]: [Hash; 2],
+    metadata: Hash,
+) -> RemoteRevision {
     let token = scratch
         .try_write_token()
         .expect("a null context carries a write token");
     let state = lore_revision::state::State::new();
     state.set_parent_self(parent);
+    state.set_parent_other(other);
     state.set_revision_number(number);
     state.set_metadata_hash(metadata);
     let signature = state
@@ -127,6 +252,285 @@ pub(crate) async fn remote_revision(number: u64, parent: Hash, metadata: Hash) -
         "a revision's signature is the hash of its state"
     );
     RemoteRevision { signature, state }
+}
+
+/// The hash of metadata naming `branch` as the branch of a revision, written to the local store of
+/// `stores`.
+pub(crate) async fn branch_metadata(stores: &ClientStores, branch: BranchId) -> Hash {
+    let mut metadata = Metadata::new();
+    metadata
+        .set_branch(branch)
+        .expect("the metadata holds the branch");
+    metadata
+        .serialize_local(stores.writer.clone())
+        .await
+        .expect("writing the metadata")
+}
+
+/// Revisions numbered 1 to `count` that only the remote holds, oldest first, each with `metadata`
+/// as its metadata hash.
+pub(crate) async fn remote_line(count: u64, metadata: Hash) -> Vec<RemoteRevision> {
+    let scratch = crate::branch::null_repository().await;
+    let mut line: Vec<RemoteRevision> = Vec::new();
+    for number in 1..=count {
+        let parent = line.last().map_or(Hash::default(), |below| below.signature);
+        line.push(remote_revision_in(&scratch, number, parent, metadata).await);
+    }
+    line
+}
+
+/// The metadata key that marks one revision of a [`served_line`].
+pub(crate) const MARK: &str = "mark";
+
+/// A line of `count` revisions numbered from 1, oldest first, each with metadata of its own naming
+/// `branch`, that of the revision numbered `marked` also holding [`MARK`]. The metadata of each
+/// line is unlike any other line's, so no read of another test's metadata holds it. The states and
+/// the metadata are written to the local store of `source` alone, for a
+/// [`crate::immutable::serving::ServingStorage`] to serve. Answers the line and the metadata hash
+/// of each of its revisions.
+pub(crate) async fn served_line(
+    source: &ClientStores,
+    branch: BranchId,
+    count: u64,
+    marked: u64,
+) -> (Vec<RemoteRevision>, Vec<Hash>) {
+    let line_id = next_line();
+    let mut line: Vec<RemoteRevision> = Vec::with_capacity(count as usize);
+    let mut metadata = Vec::with_capacity(count as usize);
+    for number in 1..=count {
+        let mut written = numbered_metadata(branch, line_id, number);
+        if number == marked {
+            written
+                .set_string(MARK, "marked")
+                .expect("the metadata holds the mark");
+        }
+        let hash = written
+            .serialize_local(source.writer.clone())
+            .await
+            .expect("writing the metadata");
+        let parent = line.last().map_or(Hash::default(), |below| below.signature);
+        line.push(remote_revision_in(&source.writer, number, parent, hash).await);
+        metadata.push(hash);
+    }
+    (line, metadata)
+}
+
+/// A number no other line of a test of this binary takes, for [`numbered_metadata`].
+pub(crate) fn next_line() -> u64 {
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    LINES.fetch_add(1, Ordering::Relaxed) as u64
+}
+
+/// Metadata naming `branch`, the line `line` from [`next_line`], and `number`, so that it is unlike
+/// the metadata of any other revision of the line or of another line.
+pub(crate) fn numbered_metadata(branch: BranchId, line: u64, number: u64) -> Metadata {
+    let mut metadata = Metadata::new();
+    metadata
+        .set_u64("line", line)
+        .expect("the metadata holds the line");
+    metadata
+        .set_branch(branch)
+        .expect("the metadata holds the branch");
+    metadata
+        .set_u64("number", number)
+        .expect("the metadata holds the number");
+    metadata
+}
+
+/// A remote holding `line` of [`served_line`] at its newest revision, listing each revision with
+/// its metadata hash of `metadata`, and the pages `pages` name, each by its anchor and the revision
+/// numbers of its newest and its oldest revision.
+pub(crate) fn served_remote(
+    branch: BranchId,
+    line: &[RemoteRevision],
+    metadata: &[Hash],
+    pages: &[(Anchor, u64, u64)],
+) -> PagedRemote {
+    let mut remote = PagedRemote::new(branch, line[line.len() - 1].signature).holding(line);
+    for (revision, metadata) in line.iter().zip(metadata) {
+        remote = remote.listing_metadata(revision.signature, *metadata);
+    }
+    for &(anchor, newest, oldest) in pages {
+        remote = remote.page(anchor, span(line, newest, oldest), Hash::default());
+    }
+    remote
+}
+
+/// A [`served_line`] of a branch, with the metadata hash of each revision and storage serving the
+/// line's states and metadata, each get after a delay, as a remote some way off answers.
+pub(crate) struct ServedLine {
+    pub branch: BranchId,
+    pub line: Vec<RemoteRevision>,
+    pub metadata: Vec<Hash>,
+    pub storage: Arc<crate::immutable::serving::ServingStorage>,
+}
+
+impl ServedLine {
+    /// A [`served_line`] of `count` revisions of `branch`, the one numbered `marked` marked.
+    pub(crate) async fn new(branch: BranchId, count: u64, marked: u64) -> Self {
+        Self::serving(branch, count, marked, |_| {
+            crate::immutable::serving::Serving::delaying(std::time::Duration::from_millis(2))
+        })
+        .await
+    }
+
+    /// [`Self::new`], its storage serving as `serving` says, given the metadata hash of each
+    /// revision of the line.
+    pub(crate) async fn serving(
+        branch: BranchId,
+        count: u64,
+        marked: u64,
+        serving: impl FnOnce(&[Hash]) -> crate::immutable::serving::Serving,
+    ) -> Self {
+        let source = client_stores().await;
+        let (line, metadata) = served_line(&source, branch, count, marked).await;
+        let storage = crate::immutable::serving::serving_remote(&source.writer, serving(&metadata));
+        Self {
+            branch,
+            line,
+            metadata,
+            storage,
+        }
+    }
+
+    /// A remote holding the line, as [`served_remote`] builds it with `pages`.
+    pub(crate) fn remote(&self, pages: &[(Anchor, u64, u64)]) -> PagedRemote {
+        served_remote(self.branch, &self.line, &self.metadata, pages)
+    }
+
+    /// A client on the empty stores `stores`, with `remote` as its remote and the line's storage.
+    pub(crate) fn client(
+        &self,
+        stores: &ClientStores,
+        remote: Arc<PagedRemote>,
+    ) -> Arc<RepositoryContext> {
+        client_on_storage(stores, remote, vec![self.storage.clone()])
+    }
+
+    /// [`Self::client`], telling a failed local read apart from a miss
+    /// ([`RepositoryContext::strict_local_reads`]).
+    pub(crate) fn strict_client(
+        &self,
+        stores: &ClientStores,
+        remote: Arc<PagedRemote>,
+    ) -> Arc<RepositoryContext> {
+        Arc::new(
+            client_context(
+                stores,
+                Some(remote),
+                vec![self.storage.clone()],
+                (Arc::default(), None),
+            )
+            .strict_local_reads(),
+        )
+    }
+
+    /// How many states of the line the storage was asked for.
+    pub(crate) fn states_asked(&self) -> usize {
+        let asked = self.storage.asked();
+        self.line
+            .iter()
+            .filter(|revision| asked.contains(&Address::zero_context_hash(revision.signature)))
+            .count()
+    }
+
+    /// How many metadata blobs of the line the storage was asked for.
+    pub(crate) fn metadata_asked(&self) -> usize {
+        let asked = self.storage.asked();
+        self.metadata
+            .iter()
+            .filter(|hash| asked.contains(&Address::zero_context_hash(**hash)))
+            .count()
+    }
+
+    /// Whether the local store of `client` holds every state and every metadata blob of the line.
+    pub(crate) async fn stored_in(&self, client: &Arc<RepositoryContext>) -> (bool, bool) {
+        let states: Vec<Hash> = self
+            .line
+            .iter()
+            .map(|revision| revision.signature)
+            .collect();
+        (
+            !stored_locally(client, &states).await.contains(&false),
+            !stored_locally(client, &self.metadata)
+                .await
+                .contains(&false),
+        )
+    }
+}
+
+/// The pages a walk down `line` of a thousand revisions from its newest reads: two pages by hash
+/// signature, and those below by revision number from the numbers a pager requests them from. Where
+/// `alone`, the walk reads its newest revision alone, so its second page is that of the next
+/// revision.
+pub(crate) fn thousand_pages(line: &[RemoteRevision], alone: bool) -> Vec<(Anchor, u64, u64)> {
+    let mut pages = if alone {
+        vec![
+            (signature_of(line, 1000), 1000, 901),
+            (signature_of(line, 999), 999, 900),
+            (Anchor::Number(899), 899, 801),
+        ]
+    } else {
+        vec![
+            (signature_of(line, 1000), 1000, 901),
+            (signature_of(line, 900), 900, 801),
+        ]
+    };
+    for top in (100..=800).rev().step_by(100) {
+        pages.push((Anchor::Number(top), top, top - 99));
+    }
+    pages
+}
+
+/// The page items of `line` from the revision numbered `newest` down to the one numbered `oldest`.
+pub(crate) fn span(line: &[RemoteRevision], newest: u64, oldest: u64) -> Vec<(u64, Hash)> {
+    (oldest..=newest)
+        .rev()
+        .map(|number| (number, line[number as usize - 1].signature))
+        .collect()
+}
+
+/// The hash signature anchor of the revision numbered `number` of `line`.
+pub(crate) fn signature_of(line: &[RemoteRevision], number: u64) -> Anchor {
+    Anchor::Signature(line[number as usize - 1].signature)
+}
+
+/// A remote holding `line`, whose latest is the line's newest revision, that lists the pages of a
+/// hundred revisions a walk down the line reads: the first two by hash signature, and those below
+/// them by revision number on `branch`.
+pub(crate) fn paging_remote(branch: BranchId, line: &[RemoteRevision]) -> PagedRemote {
+    let newest = line.len() as u64;
+    let mut remote = PagedRemote::new(branch, line[line.len() - 1].signature).holding(line);
+    for top in (1..=newest).rev().step_by(100) {
+        let oldest = top.saturating_sub(99).max(1);
+        let anchor = if top + 200 > newest {
+            signature_of(line, top)
+        } else {
+            Anchor::Number(top)
+        };
+        remote = remote.page(anchor, span(line, top, oldest), Hash::default());
+    }
+    remote
+}
+
+/// The anchors `remote` was asked to list by hash signature, in order, and by number, newest
+/// first.
+pub(crate) fn anchors(remote: &PagedRemote) -> (Vec<Anchor>, Vec<u64>) {
+    let listed = remote.listed_anchors();
+    let signatures = listed
+        .iter()
+        .filter(|anchor| matches!(anchor, Anchor::Signature(_)))
+        .copied()
+        .collect();
+    let mut numbers: Vec<u64> = listed
+        .iter()
+        .filter_map(|anchor| match anchor {
+            Anchor::Number(number) => Some(*number),
+            Anchor::Signature(_) => None,
+        })
+        .collect();
+    numbers.sort_unstable_by(|a, b| b.cmp(a));
+    (signatures, numbers)
 }
 
 /// `revision` in each way a page can list it without its own state: with no state, with its state
@@ -151,6 +555,30 @@ pub(crate) fn without_its_own_state(
                 signature: revision.signature,
                 state: other.state.clone(),
             }),
+        ),
+    ]
+}
+
+/// A page that a test names, as its name, its items and its cursor.
+pub(crate) type NamedPage = (&'static str, Vec<(u64, Hash)>, Hash);
+
+/// The pages for `asked` that do not continue its line, each with its name and its cursor: one
+/// listing `stray` where the line holds `parent`, the first parent of `asked`, one whose cursor
+/// names `stray`, and one without `asked`. `stray` is numbered as `parent` is, so only the parent
+/// link tells it from the line.
+pub(crate) fn off_the_line(asked: (u64, Hash), parent: Hash, stray: Hash) -> [NamedPage; 3] {
+    let below = asked.0 - 1;
+    [
+        (
+            "a revision off the line",
+            vec![asked, (below, stray)],
+            Hash::default(),
+        ),
+        ("a cursor off the line", vec![asked], stray),
+        (
+            "a page without the revision asked for",
+            vec![(below, parent)],
+            Hash::default(),
         ),
     ]
 }
@@ -221,17 +649,32 @@ impl PagedRemote {
             branch,
             latest,
             metadata: Hash::default(),
+            deleted: false,
             pages: Vec::new(),
             failures: Vec::new(),
+            cancels: Vec::new(),
             stalls: Vec::new(),
             stalled: Notify::new(),
             abandoned: Notify::new(),
+            unanswered: AtomicUsize::new(0),
             held: Vec::new(),
             listed_metadata: Vec::new(),
             lists: AtomicUsize::new(0),
             refusal: None,
+            first_refusal: std::sync::Mutex::default(),
             queried_names: std::sync::Mutex::default(),
+            listed_anchors: std::sync::Mutex::default(),
+            created_scopes: std::sync::Mutex::default(),
+            assigned: None,
+            requests: None,
         }
+    }
+
+    /// Record each revision list in `requests`, and answer it after [`REQUEST_DELAY`], as a remote
+    /// some way off answers.
+    pub(crate) fn recording(mut self, requests: Arc<Requests>) -> Self {
+        self.requests = Some(requests);
+        self
     }
 
     /// Hold the branch's metadata at `metadata`.
@@ -240,10 +683,33 @@ impl PagedRemote {
         self
     }
 
+    /// Answer a branch create in `scope`, whichever scope the create names.
+    pub(crate) fn assigning(mut self, scope: Option<lore_revision::scope::ScopeId>) -> Self {
+        self.assigned = scope;
+        self
+    }
+
+    /// Answer that the branch is deleted, as an archived branch is.
+    pub(crate) fn deleted(mut self) -> Self {
+        self.deleted = true;
+        self
+    }
+
     /// Answer every branch query with `refusal`.
     pub(crate) fn refusing(mut self, refusal: ProtocolError) -> Self {
         self.refusal = Some(refusal);
         self
+    }
+
+    /// Answer the first branch query with `refusal`.
+    pub(crate) fn refusing_first(mut self, refusal: ProtocolError) -> Self {
+        self.first_refusal = std::sync::Mutex::new(Some(refusal));
+        self
+    }
+
+    /// The branch the remote holds.
+    pub(crate) fn branch(&self) -> BranchId {
+        self.branch
     }
 
     /// Answer `anchor` with `items`, newest first, and `older` as the cursor to the page
@@ -278,6 +744,17 @@ impl PagedRemote {
         self
     }
 
+    /// Cancel `call` at every list for `anchor`, and fail the list as cancelled, as a list that a
+    /// cancel of its call ends.
+    pub(crate) fn cancelling(
+        mut self,
+        anchor: Anchor,
+        call: lore_revision::runtime::Cancellation,
+    ) -> Self {
+        self.cancels.push((anchor, call));
+        self
+    }
+
     /// Leave every list for `anchor` unanswered.
     pub(crate) fn stalling(mut self, anchor: Anchor) -> Self {
         self.stalls.push(anchor);
@@ -288,11 +765,27 @@ impl PagedRemote {
         self.lists.load(Ordering::Relaxed)
     }
 
+    /// The scopes the branch creates named, in order.
+    pub(crate) fn created_scopes(&self) -> Vec<Option<lore_revision::scope::ScopeId>> {
+        self.created_scopes
+            .lock()
+            .expect("the created scopes' lock")
+            .clone()
+    }
+
     /// The names the branch queries asked for, in order.
     pub(crate) fn queried_names(&self) -> Vec<String> {
         self.queried_names
             .lock()
             .expect("the queried names' lock")
+            .clone()
+    }
+
+    /// The anchors the revision lists asked for, in order.
+    pub(crate) fn listed_anchors(&self) -> Vec<Anchor> {
+        self.listed_anchors
+            .lock()
+            .expect("the listed anchors' lock")
             .clone()
     }
 
@@ -304,6 +797,25 @@ impl PagedRemote {
     /// Wait until a list left unanswered is dropped.
     pub(crate) async fn abandoned(&self) {
         self.abandoned.notified().await;
+    }
+
+    /// Wait until `count` lists are left unanswered at once.
+    pub(crate) async fn unanswered(&self, count: usize) {
+        while self.unanswered.load(Ordering::SeqCst) < count {
+            self.stalled.notified().await;
+        }
+    }
+
+    /// How many lists are left unanswered now.
+    pub(crate) fn lists_unanswered(&self) -> usize {
+        self.unanswered.load(Ordering::SeqCst)
+    }
+
+    /// Wait until every list left unanswered is dropped.
+    pub(crate) async fn all_abandoned(&self) {
+        while self.unanswered.load(Ordering::SeqCst) > 0 {
+            self.abandoned.notified().await;
+        }
     }
 }
 
@@ -320,10 +832,30 @@ pub(crate) async fn stored_locally(
     stored
 }
 
+/// Stores in the local store of `client`, under the content `hash`, a payload that does not
+/// decode, as a damaged local copy of it reads.
+pub(crate) async fn store_damaged(client: &Arc<RepositoryContext>, hash: Hash) {
+    let payload = Bytes::from_static(b"damaged");
+    let fragment = Fragment {
+        flags: lore_base::types::FragmentFlags::PayloadCompressedZstd.bits(),
+        size_payload: payload.len() as u32,
+        size_content: 320,
+    };
+    lore_storage::test_util::accepting_unvalidated_puts(client.immutable_store().put(
+        client.id,
+        Address::zero_context_hash(hash),
+        fragment,
+        Some(payload),
+        false,
+    ))
+    .await
+    .expect("the damaged payload is stored");
+}
+
 /// The in-memory stores of a client.
 pub(crate) struct ClientStores {
-    immutable: Arc<dyn ImmutableStore>,
-    mutable: Arc<dyn MutableStore>,
+    pub immutable: Arc<dyn ImmutableStore>,
+    pub mutable: Arc<dyn MutableStore>,
     /// A context over the stores that can write the revisions the client holds locally.
     pub writer: Arc<RepositoryContext>,
 }
@@ -340,11 +872,28 @@ pub(crate) async fn counted_client_stores() -> (ClientStores, Arc<CountingStore>
     let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
         .await
         .expect("in-memory stores should be creatable");
+    counted_stores_over(immutable, mutable)
+}
+
+/// Client stores over `immutable` and `mutable`, the immutable store counting the reads reaching
+/// `immutable`.
+pub(crate) fn counted_stores_over(
+    immutable: Arc<dyn ImmutableStore>,
+    mutable: Arc<dyn MutableStore>,
+) -> (ClientStores, Arc<CountingStore>) {
     let counting = Arc::new(CountingStore {
         inner: immutable,
         payloads: AtomicUsize::new(0),
         queries: AtomicUsize::new(0),
         failing: AtomicBool::new(false),
+        failing_hashes: Mutex::new(Vec::new()),
+        failing_query: Mutex::new(None),
+        failing_metadata: Mutex::new(Vec::new()),
+        durable_only: AtomicBool::new(false),
+        held_hashes: Mutex::new(Vec::new()),
+        held: AtomicUsize::new(0),
+        most_held: AtomicUsize::new(0),
+        release: tokio::sync::Semaphore::new(0),
     });
     (stores_over(counting.clone(), mutable), counting)
 }
@@ -375,8 +924,12 @@ impl ClientStores {
     /// a miss ([`RepositoryContext::strict_local_reads`]).
     pub(crate) fn strict_reader(&self) -> Arc<RepositoryContext> {
         Arc::new(
-            RepositoryContext::new_null_context(self.immutable.clone(), self.mutable.clone())
-                .strict_local_reads(),
+            RepositoryContext::new_null_context(
+                self.immutable.clone(),
+                self.mutable.clone(),
+                allow_all_repositories(),
+            )
+            .strict_local_reads(),
         )
     }
 }
@@ -385,6 +938,7 @@ fn stores_over(immutable: Arc<dyn ImmutableStore>, mutable: Arc<dyn MutableStore
     let writer = Arc::new(RepositoryContext::new_null_context(
         immutable.clone(),
         mutable.clone(),
+        allow_all_repositories(),
     ));
     ClientStores {
         immutable,
@@ -402,12 +956,27 @@ pub(crate) struct Reads {
 }
 
 /// An immutable store that counts the reads reaching the store it wraps, and fails each payload
-/// read after [`Self::fail_reads`] is called.
+/// read after [`Self::fail_reads`] is called, and each of the hashes [`Self::fail_reads_of`]
+/// names. After [`Self::report_durable_only`] it answers each query as a server's store does. The
+/// query [`Self::fail_query_of`] names fails once its gate opens, and the metadata read
+/// [`Self::fail_metadata_read_of`] names fails. It holds each payload read of
+/// the hashes [`Self::hold_reads_of`] names until [`Self::release_reads`].
 pub(crate) struct CountingStore {
     inner: Arc<dyn ImmutableStore>,
     payloads: AtomicUsize,
     queries: AtomicUsize,
     failing: AtomicBool,
+    failing_hashes: Mutex<Vec<Hash>>,
+    failing_query: Mutex<Option<(Address, BoxFuture<'static, ()>)>>,
+    failing_metadata: Mutex<Vec<Address>>,
+    durable_only: AtomicBool,
+    held_hashes: Mutex<Vec<Hash>>,
+    /// Payload reads held now.
+    held: AtomicUsize,
+    /// The most payload reads held at once.
+    most_held: AtomicUsize,
+    /// Closed once the held reads are released.
+    release: tokio::sync::Semaphore,
 }
 
 impl CountingStore {
@@ -422,6 +991,95 @@ impl CountingStore {
     /// Answer each payload read from now on with `Disconnected`, which no local read retries.
     pub(crate) fn fail_reads(&self) {
         self.failing.store(true, Ordering::Relaxed);
+    }
+
+    /// Answer each payload read of one of `hashes` from now on with `Disconnected`.
+    pub(crate) fn fail_reads_of(&self, hashes: impl IntoIterator<Item = Hash>) {
+        self.failing_hashes
+            .lock()
+            .expect("the failing hashes are never poisoned")
+            .extend(hashes);
+    }
+
+    /// Hold each payload read of one of `hashes` from now on, until [`Self::release_reads`].
+    pub(crate) fn hold_reads_of(&self, hashes: impl IntoIterator<Item = Hash>) {
+        self.held_hashes
+            .lock()
+            .expect("the held hashes are never poisoned")
+            .extend(hashes);
+    }
+
+    /// The most payload reads held at once so far.
+    pub(crate) fn most_held(&self) -> usize {
+        self.most_held.load(Ordering::Relaxed)
+    }
+
+    /// Let every held payload read go on, and hold none from now on.
+    pub(crate) fn release_reads(&self) {
+        self.release.close();
+    }
+
+    /// Waits for [`Self::release_reads`] where `hash` is one whose reads are held.
+    async fn hold(&self, hash: &Hash) {
+        let held = self
+            .held_hashes
+            .lock()
+            .expect("the held hashes are never poisoned")
+            .contains(hash);
+        if !held || self.release.is_closed() {
+            return;
+        }
+        let now = self.held.fetch_add(1, Ordering::Relaxed) + 1;
+        self.most_held.fetch_max(now, Ordering::Relaxed);
+        // The semaphore has no permit: the wait ends when it closes.
+        self.release.acquire().await.ok();
+        self.held.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Answer the next query naming `address` with `Disconnected` once `gate` completes.
+    pub(crate) fn fail_query_of(&self, address: Address, gate: BoxFuture<'static, ()>) {
+        *self
+            .failing_query
+            .lock()
+            .expect("the failing query is never poisoned") = Some((address, gate));
+    }
+
+    /// Answer the next metadata read of `address` with `Disconnected`.
+    pub(crate) fn fail_metadata_read_of(&self, address: Address) {
+        self.failing_metadata
+            .lock()
+            .expect("the failing metadata reads are never poisoned")
+            .push(address);
+    }
+
+    /// The gate of the failing query, taken where `addresses` names its address.
+    fn failing_query_gate(&self, addresses: &[Address]) -> Option<BoxFuture<'static, ()>> {
+        let mut failing = self
+            .failing_query
+            .lock()
+            .expect("the failing query is never poisoned");
+        if failing
+            .as_ref()
+            .is_some_and(|(address, _)| addresses.contains(address))
+        {
+            return failing.take().map(|(_, gate)| gate);
+        }
+        None
+    }
+
+    /// Answer each query from now on with what it holds as durable and none of it as held
+    /// locally, as a server's store reports what it holds.
+    pub(crate) fn report_durable_only(&self) {
+        self.durable_only.store(true, Ordering::Relaxed);
+    }
+
+    fn fails(&self, hash: &Hash) -> bool {
+        self.failing.load(Ordering::Relaxed)
+            || self
+                .failing_hashes
+                .lock()
+                .expect("the failing hashes are never poisoned")
+                .contains(hash)
     }
 }
 
@@ -454,10 +1112,11 @@ impl ImmutableStore for CountingStore {
         partition: Partition,
         address: Address,
     ) -> Result<StoreGetData, StoreError> {
-        if self.failing.load(Ordering::Relaxed) {
+        if self.fails(&address.hash) {
             return Err(StoreError::from(Disconnected));
         }
         self.payloads.fetch_add(1, Ordering::Relaxed);
+        self.hold(&address.hash).await;
         self.inner.clone().get(partition, address).await
     }
 
@@ -466,6 +1125,17 @@ impl ImmutableStore for CountingStore {
         partition: Partition,
         address: Address,
     ) -> Result<StoreGetData, StoreError> {
+        let failing = {
+            let mut failing = self
+                .failing_metadata
+                .lock()
+                .expect("the failing metadata reads are never poisoned");
+            let found = failing.iter().position(|failing| *failing == address);
+            found.map(|index| failing.swap_remove(index)).is_some()
+        };
+        if failing {
+            return Err(StoreError::from(Disconnected));
+        }
         self.inner.clone().get_metadata(partition, address).await
     }
 
@@ -476,10 +1146,21 @@ impl ImmutableStore for CountingStore {
         results: &mut [StoreMatchResult],
     ) -> Result<(), StoreError> {
         self.queries.fetch_add(addresses.len(), Ordering::Relaxed);
+        if let Some(gate) = self.failing_query_gate(addresses) {
+            gate.await;
+            return Err(StoreError::from(Disconnected));
+        }
         self.inner
             .clone()
             .query(partition, addresses, results)
-            .await
+            .await?;
+        if self.durable_only.load(Ordering::Relaxed) {
+            for result in results.iter_mut() {
+                result.stored_durable |= result.stored_local;
+                result.stored_local = false;
+            }
+        }
+        Ok(())
     }
 
     async fn put(
@@ -570,9 +1251,61 @@ impl ImmutableStore for CountingStore {
     }
 }
 
-/// A client context on `stores` whose remote is `remote`.
+/// A client context on `stores` whose remote is `remote`, with storage that fails every request as
+/// disconnected, which a read of it does not retry.
 pub(crate) fn client_on(stores: &ClientStores, remote: Arc<PagedRemote>) -> Arc<RepositoryContext> {
-    client_on_storage(stores, remote, Vec::new())
+    client_on_storage(stores, remote, vec![Arc::new(UnreachableStorage)])
+}
+
+/// Remote storage that answers every request with `Disconnected`.
+struct UnreachableStorage;
+
+#[async_trait]
+impl lore_transport::Storage for UnreachableStorage {
+    async fn session_start(&self, _: Partition, _: &str) -> Result<u32, ProtocolError> {
+        Err(ProtocolError::from(Disconnected))
+    }
+
+    async fn session_stop(&self, _: u32) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+
+    async fn get(&self, _: u32, _: &Address) -> Result<(Fragment, Bytes), ProtocolError> {
+        Err(ProtocolError::from(Disconnected))
+    }
+
+    async fn put(
+        &self,
+        _: u32,
+        _: Address,
+        _: Fragment,
+        _: Option<Bytes>,
+    ) -> Result<(), ProtocolError> {
+        Err(ProtocolError::from(Disconnected))
+    }
+
+    async fn query(&self, _: u32, _: &[Address]) -> Result<Bytes, ProtocolError> {
+        Err(ProtocolError::from(Disconnected))
+    }
+
+    async fn verify(
+        &self,
+        _: u32,
+        _: &Address,
+        _: bool,
+    ) -> Result<lore_base::types::VerifyResult, ProtocolError> {
+        Err(ProtocolError::from(Disconnected))
+    }
+
+    async fn copy(
+        &self,
+        _: u32,
+        _: Partition,
+        _: Address,
+        _: Context,
+    ) -> Result<(), ProtocolError> {
+        Err(ProtocolError::from(Disconnected))
+    }
 }
 
 /// A client context on `stores` whose remote is `remote`, with `storage` as the remote's storage.
@@ -581,7 +1314,44 @@ pub(crate) fn client_on_storage(
     remote: Arc<PagedRemote>,
     storage: Vec<Arc<dyn lore_transport::Storage>>,
 ) -> Arc<RepositoryContext> {
-    Arc::new(client_context(stores, Some(remote), storage))
+    viewing_client_on_storage(stores, remote, storage, Arc::default())
+}
+
+/// A client context on `stores` with no remote, as an offline instance holds, under the view and
+/// ignore rules of `filter`.
+pub(crate) fn viewing_offline_client(
+    stores: &ClientStores,
+    filter: Arc<lore_revision::filter::Filter>,
+) -> Arc<RepositoryContext> {
+    Arc::new(client_context(stores, None, Vec::new(), (filter, None)))
+}
+
+/// [`client_on_storage`] under the view and ignore rules of `filter`.
+pub(crate) fn viewing_client_on_storage(
+    stores: &ClientStores,
+    remote: Arc<PagedRemote>,
+    storage: Vec<Arc<dyn lore_transport::Storage>>,
+    filter: Arc<lore_revision::filter::Filter>,
+) -> Arc<RepositoryContext> {
+    viewing_client_at(stores, remote, storage, (filter, None))
+}
+
+/// [`viewing_client_on_storage`] of an instance at `paths`, where given.
+pub(crate) fn viewing_client_at(
+    stores: &ClientStores,
+    remote: Arc<PagedRemote>,
+    storage: Vec<Arc<dyn lore_transport::Storage>>,
+    (filter, paths): (
+        Arc<lore_revision::filter::Filter>,
+        Option<lore_revision::repository::RepositoryPaths>,
+    ),
+) -> Arc<RepositoryContext> {
+    Arc::new(client_context(
+        stores,
+        Some(remote),
+        storage,
+        (filter, paths),
+    ))
 }
 
 /// A client context on `stores` that holds a write token, with `remote` as its remote or none.
@@ -591,13 +1361,34 @@ pub(crate) fn writing_client_on(
     stores: &ClientStores,
     remote: Option<Arc<PagedRemote>>,
 ) -> Arc<RepositoryContext> {
-    Arc::new(client_context(stores, remote, Vec::new()).with_write_token(in_memory::token()))
+    Arc::new(
+        client_context(stores, remote, Vec::new(), (Arc::default(), None))
+            .with_write_token(in_memory::token()),
+    )
+}
+
+/// [`writing_client_on`] whose remote stores its fragments on `storage`, uploading what it writes.
+pub(crate) fn uploading_client_on(
+    stores: &ClientStores,
+    remote: Arc<PagedRemote>,
+    storage: Vec<Arc<dyn lore_transport::Storage>>,
+) -> Arc<RepositoryContext> {
+    let client = Arc::new(
+        client_context(stores, Some(remote), storage, (Arc::default(), None))
+            .with_write_token(in_memory::token()),
+    );
+    client.set_disable_upload(false);
+    client
 }
 
 fn client_context(
     stores: &ClientStores,
     remote: Option<Arc<PagedRemote>>,
     storage: Vec<Arc<dyn lore_transport::Storage>>,
+    (filter, paths): (
+        Arc<lore_revision::filter::Filter>,
+        Option<lore_revision::repository::RepositoryPaths>,
+    ),
 ) -> RepositoryContext {
     let repository_id = lore_revision::lore::RepositoryId::default();
     let remote = match remote {
@@ -610,13 +1401,13 @@ fn client_context(
         None => RemoteState::Offline,
     };
     RepositoryContext::new_with_state(
-        None,
+        paths,
         stores.immutable.clone(),
         stores.mutable.clone(),
         repository_id,
         lore_revision::instance::InstanceId::default(),
         remote,
-        Arc::default(),
+        filter,
         None,
     )
 }
@@ -636,6 +1427,8 @@ pub(crate) struct BranchedFromRemoteLine {
     pub remote_line: Vec<Hash>,
     pub local: Hash,
     pub client: Arc<RepositoryContext>,
+    /// A context over the client's stores that can write to them.
+    pub writer: Arc<RepositoryContext>,
     pub remote: Arc<PagedRemote>,
 }
 
@@ -712,6 +1505,7 @@ pub(crate) async fn branched_from_remote_line(
         remote_line,
         local,
         client,
+        writer,
         remote,
     }
 }
@@ -725,8 +1519,19 @@ impl Revision for PagedRemote {
         _: &str,
         _: &str,
         _: &[BranchPoint],
+        scope: Option<lore_revision::scope::ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
-        unreachable!("no test of a paged remote creates a branch")
+        self.created_scopes
+            .lock()
+            .expect("the created scopes' lock")
+            .push(scope);
+        Ok(BranchRecord {
+            id: self.branch,
+            latest: self.latest,
+            metadata: self.metadata,
+            scope: self.assigned,
+            ..BranchRecord::default()
+        })
     }
 
     async fn branch_delete(&self, _: BranchId) -> Result<(), ProtocolError> {
@@ -751,10 +1556,19 @@ impl Revision for PagedRemote {
             branch.is_none_or(|branch| branch == self.branch),
             "the remote's branch is queried by its id or by a name: got {branch:?}"
         );
+        if let Some(refusal) = self
+            .first_refusal
+            .lock()
+            .expect("the first refusal's lock")
+            .take()
+        {
+            return Err(refusal);
+        }
         Ok(BranchQueryResponse {
             id: self.branch,
             latest: self.latest,
             metadata: self.metadata,
+            deleted: self.deleted,
             ..Default::default()
         })
     }
@@ -765,7 +1579,7 @@ impl Revision for PagedRemote {
         _: Hash,
         _: bool,
         _: bool,
-    ) -> Result<BranchPushResponse, ProtocolError> {
+    ) -> Result<BranchPushResponse, BranchPushError> {
         unreachable!("no test of a paged remote pushes a branch")
     }
 
@@ -792,11 +1606,32 @@ impl Revision for PagedRemote {
             }
             RevisionListStart::Signature(signature) => Anchor::Signature(signature),
         };
+        self.listed_anchors
+            .lock()
+            .expect("the listed anchors' lock")
+            .push(anchor);
+        let _in_flight = match &self.requests {
+            Some(requests) => {
+                let in_flight = requests.start(Request::List(anchor));
+                tokio::time::sleep(REQUEST_DELAY).await;
+                Some(in_flight)
+            }
+            None => None,
+        };
+        if let Some((_, call)) = self
+            .cancels
+            .iter()
+            .find(|(cancelling, _)| *cancelling == anchor)
+        {
+            call.cancel();
+            return Err(ProtocolError::from(lore_base::error::Cancelled));
+        }
         if let Some((_, failure)) = self.failures.iter().find(|(failing, _)| *failing == anchor) {
             return Err(failure.clone());
         }
         if self.stalls.contains(&anchor) {
-            let _abandoned = Abandoned(&self.abandoned);
+            self.unanswered.fetch_add(1, Ordering::SeqCst);
+            let _abandoned = Abandoned(self);
             self.stalled.notify_one();
             std::future::pending::<()>().await;
         }
@@ -814,14 +1649,12 @@ impl Revision for PagedRemote {
                         .listed_metadata
                         .iter()
                         .find(|(revision, _)| *revision == signature)
-                        .map(|&(_, metadata)| metadata)
-                        .unwrap_or_default(),
+                        .map_or_default(|&(_, metadata)| metadata),
                     state: self
                         .held
                         .iter()
                         .find(|revision| revision.signature == signature)
-                        .map(|revision| revision.state.clone())
-                        .unwrap_or_default(),
+                        .map_or_default(|revision| revision.state.clone()),
                 })
                 .collect(),
             next_revision: page.older,

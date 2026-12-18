@@ -19,6 +19,7 @@ use lore_base::types::Partition;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
+use lore_revision::event::LoreErrorDetail;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
 use lore_revision::store::event::LoreStorageObliterateItemCompleteEventData;
@@ -26,19 +27,28 @@ use lore_storage::StorageError;
 use lore_storage::store_types::StoreObliterateStats;
 use lore_transport::ProtocolError;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
 use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
-use crate::storage::item_detail;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One obliterate item — the `(partition, address)` to delete.
 #[repr(C)]
 #[derive(
-    Copy, Clone, Default, Debug, PartialEq, ValidateText, bitcode::Encode, bitcode::Decode,
+    Copy,
+    Clone,
+    Default,
+    Debug,
+    PartialEq,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
 )]
 pub struct LoreStorageObliterateItem {
     /// Caller-chosen id echoed back in `OBLITERATE_ITEM_COMPLETE`
@@ -51,7 +61,16 @@ pub struct LoreStorageObliterateItem {
 
 /// Arguments for `lore_storage_obliterate`.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(obliterate_local)]
 pub struct LoreStorageObliterateArgs {
     /// Open storage handle
@@ -61,12 +80,12 @@ pub struct LoreStorageObliterateArgs {
 }
 
 /// Delete one or more `(partition, address)` entries.
-pub async fn obliterate(
+pub fn obliterate(
     globals: LoreGlobalArgs,
     args: LoreStorageObliterateArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, obliterate_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, obliterate_local)
 }
 
 async fn obliterate_local(
@@ -76,7 +95,7 @@ async fn obliterate_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -89,12 +108,21 @@ async fn obliterate_local(
             }
             let effective = store.effective_flags(per_call)?;
 
-            crate::storage::fan_out_items!(items, "obliterate", |item| {
-                let store = store.clone();
-                async move { obliterate_item(store, &item, effective).await }
-            })
+            crate::storage::fan_out_items!(
+                items,
+                "obliterate",
+                |item| {
+                    let store = store.clone();
+                    async move { obliterate_item(store, &item, effective).await }
+                },
+                unstarted = |item| emit_complete(
+                    item,
+                    LegOutcome::Failed(unstarted_item()),
+                    LegOutcome::Skipped
+                ),
+            )
         },
-    )
+    ))
     .await
 }
 
@@ -125,6 +153,11 @@ impl LegOutcome {
 /// Bound flags suppress one side: `effective.no_remote` reports the remote leg as skipped;
 /// `effective.no_local` reports the local leg as skipped. Skipped legs do not count as
 /// errors, but they also do not falsely report success.
+///
+/// The local leg runs to its end. The remote leg stops at a cancel only in the admin client's wait
+/// to send its request again after the remote asked it to slow down, where the remote has not
+/// applied the request it answered, and fails with `Cancelled`. A reconnect of the admin client
+/// runs to its end, and the request is sent again on the channel it makes.
 async fn obliterate_item(
     store: Arc<StoreInternal>,
     item: &LoreStorageObliterateItem,
@@ -197,6 +230,11 @@ async fn obliterate_item(
 }
 
 /// Emit the item's terminal event and return the outcome that was sent.
+///
+/// A remote leg stopped by a cancel makes the item's error `Cancelled`, so the item reports that it
+/// did not run to its end, with a failure of the local leg on its trace. Otherwise a local error
+/// wins over a remote one, as the more actionable of the two (disk full, lock contention) against a
+/// typically transient remote one.
 fn emit_complete(
     item: &LoreStorageObliterateItem,
     local: LegOutcome,
@@ -206,12 +244,15 @@ fn emit_complete(
     let local_skipped = u8::from(matches!(local, LegOutcome::Skipped));
     let remote_success = u8::from(matches!(remote, LegOutcome::Success));
     let remote_skipped = u8::from(matches!(remote, LegOutcome::Skipped));
-    // A local error wins over a remote one because it is usually the more actionable signal
-    // (disk full, lock contention) against a typically transient remote one.
-    let result = local
-        .failure()
-        .or_else(|| remote.failure())
-        .map_or(Ok(()), Err);
+    let result = match (local.failure(), remote.failure()) {
+        (local, Some(mut remote)) if remote.is_cancelled() => {
+            if let Some(local) = local {
+                remote.push_context(format!("obliterating the local payload: {local}"));
+            }
+            Err(remote)
+        }
+        (local, remote) => local.or(remote).map_or(Ok(()), Err),
+    };
     let address = if result.is_ok() {
         item.address
     } else {
@@ -224,7 +265,7 @@ fn emit_complete(
         remote_success,
         local_skipped,
         remote_skipped,
-        error: item_detail(&result),
+        error: LoreErrorDetail::from_result(&result),
     })
     .send();
     result

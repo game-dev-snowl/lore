@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait;
+use lore_base::cancellation::test_util::on_call;
 use lore_base::fs::lock::FSLock;
 use lore_base::test_util::TempDir;
 use lore_storage::local::store_lock::*;
@@ -322,25 +324,12 @@ async fn a_stale_join_waits_until_no_files_are_in_use() {
 /// lifetime.** The store was only ever read, so it observed no epoch, and the recreated
 /// directory has none either: compared as epochs they match, and the store, and any other
 /// process that observed the directory without an epoch, would reuse the state of the one
-/// deleted.
+/// deleted. The lifetime is begun once: the next hold reuses the state reloaded in it.
 #[tokio::test]
 async fn a_deleted_store_directory_is_recreated_stale_in_a_new_lifetime() {
-    let dir = dir("recreated");
-    let store = dir.join("store");
-    std::fs::create_dir(&store).unwrap();
-    let lock = store_lock(&store);
+    let (_dir, store, [lock]) = deleted_store("recreated").await;
 
-    let mut opening = lock.acquire(Intent::Read).await.expect("acquires");
-    opening.note_refreshed();
-    drop(opening);
-    assert_eq!(
-        epoch(&store).await,
-        Epoch::Absent,
-        "a store only read has no epoch"
-    );
-
-    std::fs::remove_dir_all(&store).unwrap();
-    let recreated = lock
+    let mut recreated = lock
         .acquire(Intent::Read)
         .await
         .expect("recreates the directory");
@@ -348,10 +337,172 @@ async fn a_deleted_store_directory_is_recreated_stale_in_a_new_lifetime() {
         recreated.is_stale(),
         "a recreated directory reloads the store"
     );
+    let began = epoch(&store).await;
     assert!(
-        matches!(epoch(&store).await, Epoch::At(_)),
+        matches!(began, Epoch::At(_)),
         "and begins a lifetime no observation of its predecessor matches"
     );
+    recreated.note_refreshed();
+    drop(recreated);
+
+    let next = lock.acquire(Intent::Read).await.expect("acquires");
+    assert!(!next.is_stale(), "the next hold reuses the reloaded state");
+    assert_eq!(epoch(&store).await, began, "and begins no other lifetime");
+}
+
+/// A scratch directory, a store directory in it and `N` locks on that, each of whose stores has
+/// read the directory, observing no epoch, and the directory deleted since.
+async fn deleted_store<const N: usize>(
+    name: &str,
+) -> (TempDir, std::path::PathBuf, [Arc<StoreLock>; N]) {
+    let dir = dir(name);
+    let store = dir.join("store");
+    std::fs::create_dir(&store).unwrap();
+    let locks = std::array::from_fn(|_| store_lock(&store));
+    for lock in &locks {
+        let mut opening = lock.acquire(Intent::Read).await.expect("acquires");
+        opening.note_refreshed();
+    }
+    assert_eq!(
+        epoch(&store).await,
+        Epoch::Absent,
+        "a store only read has no epoch"
+    );
+    std::fs::remove_dir_all(&store).unwrap();
+    (dir, store, locks)
+}
+
+/// Runs `acquisition`, holding it once it has recreated a store directory while `meanwhile` runs,
+/// and answers what each came to.
+async fn once_recreated<A: Future, M>(
+    acquisition: A,
+    meanwhile: impl AsyncFnOnce() -> M,
+) -> (A::Output, M) {
+    let recreated =
+        lore_storage::test_util::pause_at(lore_storage::test_util::PausePoint::Recreated);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(acquisition, async {
+            recreated.reached.notified().await;
+            let done = meanwhile().await;
+            recreated.resume.notify_one();
+            done
+        }),
+    )
+    .await
+    .expect("the acquisition recreates the directory and ends")
+}
+
+/// Whether the next acquisition of `lock` on `store` makes its store stale, in a new lifetime.
+async fn next_acquisition_begins_a_lifetime(lock: &Arc<StoreLock>, store: &Path) -> bool {
+    let next = lock.acquire(Intent::Read).await.expect("acquires");
+    next.is_stale() && matches!(epoch(store).await, Epoch::At(_))
+}
+
+/// **An acquisition dropped once it has recreated the store directory leaves the recreation to the
+/// next acquisition**, which makes the store stale in a new lifetime. The I/O driver completes a
+/// creation whose acquisition was dropped, so the directory is recreated however early it goes.
+#[tokio::test]
+async fn a_recreation_whose_acquisition_is_dropped_is_left_to_the_next_acquisition() {
+    let (_dir, store, [lock]) = deleted_store("recreated-dropped").await;
+    let recreated =
+        lore_storage::test_util::pause_at(lore_storage::test_util::PausePoint::Recreated);
+    let acquiring = {
+        let lock = Arc::clone(&lock);
+        lore_base::lore_spawn!(async move { lock.acquire(Intent::Read).await.map(drop) })
+    };
+    tokio::time::timeout(Duration::from_secs(5), recreated.reached.notified())
+        .await
+        .expect("the acquisition recreates the directory");
+    acquiring.abort();
+    assert!(acquiring.await.unwrap_err().is_cancelled());
+
+    assert!(next_acquisition_begins_a_lifetime(&lock, &store).await);
+}
+
+/// **An acquisition that recreates the store directory and finds the flock in it held leaves the
+/// recreation to the next acquisition**, which makes the store stale in a new lifetime.
+#[tokio::test]
+async fn a_recreation_whose_flock_is_held_elsewhere_is_left_to_the_next_acquisition() {
+    let (_dir, store, [lock]) = deleted_store("recreated-held").await;
+
+    let (attempt, elsewhere) = once_recreated(lock.try_acquire(Intent::Read), async || {
+        FSLock::acquire_exact_path(&store.join("lock"))
+            .await
+            .expect("another process takes the flock")
+    })
+    .await;
+
+    assert!(
+        attempt.expect("tries").is_none(),
+        "the attempt is left for later"
+    );
+    drop(elsewhere);
+    assert!(next_acquisition_begins_a_lifetime(&lock, &store).await);
+}
+
+/// **A recreation left to the next acquisition is taken up by whichever store on the directory
+/// claims it next**: that store reloads in a new lifetime, and so does the store whose acquisition
+/// recreated the directory.
+#[tokio::test]
+async fn a_recreation_left_to_the_next_acquisition_is_taken_up_by_any_store_on_the_directory() {
+    let (_dir, store, [lock, other]) = deleted_store("recreated-other").await;
+
+    let (attempt, elsewhere) = once_recreated(lock.try_acquire(Intent::Read), async || {
+        FSLock::acquire_exact_path(&store.join("lock"))
+            .await
+            .expect("another process takes the flock")
+    })
+    .await;
+
+    assert!(
+        attempt.expect("tries").is_none(),
+        "the attempt is left for later"
+    );
+    drop(elsewhere);
+    assert!(next_acquisition_begins_a_lifetime(&other, &store).await);
+    assert!(
+        lock.acquire(Intent::Read)
+            .await
+            .expect("acquires")
+            .is_stale(),
+        "the recreating store reloads too"
+    );
+}
+
+/// **An acquisition that recreates the store directory and fails to open the lock file in it
+/// leaves the recreation to the next acquisition**, which makes the store stale in a new lifetime.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_recreation_whose_lock_file_fails_to_open_is_left_to_the_next_acquisition() {
+    let (_dir, store, [lock]) = deleted_store("recreated-unopened").await;
+
+    let (acquired, ()) = once_recreated(lock.acquire(Intent::Read), async || {
+        std::os::unix::fs::symlink("lock", store.join("lock")).unwrap();
+    })
+    .await;
+
+    assert!(acquired.is_err(), "the acquisition fails");
+    std::fs::remove_file(store.join("lock")).unwrap();
+    assert!(next_acquisition_begins_a_lifetime(&lock, &store).await);
+}
+
+/// **An acquisition that recreates the store directory and fails to begin its lifetime leaves the
+/// recreation to the next acquisition**, which makes the store stale in a new lifetime.
+#[tokio::test]
+async fn a_recreation_whose_epoch_advance_fails_is_left_to_the_next_acquisition() {
+    let (_dir, store, [lock]) = deleted_store("recreated-unadvanced").await;
+    let staging = store.join(EPOCH_STAGING_FILE);
+
+    let (acquired, ()) = once_recreated(lock.acquire(Intent::Read), async || {
+        std::fs::create_dir_all(staging.join("kept")).unwrap();
+    })
+    .await;
+
+    assert!(acquired.is_err(), "the acquisition fails");
+    assert_eq!(epoch(&store).await, Epoch::Absent, "and begins no lifetime");
+    std::fs::remove_dir_all(&staging).unwrap();
+    assert!(next_acquisition_begins_a_lifetime(&lock, &store).await);
 }
 
 /// **An epoch advance dropped part way keeps the flock until the epoch it wrote is in place**, so
@@ -1893,4 +2044,346 @@ async fn a_nested_write_advances_only_its_own_epoch() {
     drop(guard);
     assert_eq!(epoch_count(inner_dir.path()).await, Some(1));
     assert_eq!(epoch_count(outer_dir.path()).await, None);
+}
+
+/// **A try that never joins answers that this process holds the store** rather than joining its
+/// hold, while the hold lasts.
+#[tokio::test]
+async fn a_try_that_never_joins_answers_a_hold_of_this_process() {
+    let dir = dir("unjoined-held-here");
+    let lock = store_lock(dir.path());
+    let mut held = lock.acquire(Intent::Read).await.expect("acquires");
+    held.note_refreshed();
+
+    let other = store_lock(dir.path());
+    assert!(matches!(
+        other.try_acquire_unjoined(Intent::Read).await,
+        Ok(Attempt::HeldByThisProcess)
+    ));
+    drop(held);
+    assert!(matches!(
+        other.try_acquire_unjoined(Intent::Read).await,
+        Ok(Attempt::Acquired(_))
+    ));
+}
+
+/// **A try that never joins answers that another holds the store** where the flock is held
+/// through a lock file of its own, as another process holds it.
+#[tokio::test]
+async fn a_try_that_never_joins_answers_a_hold_of_another() {
+    let dir = dir("unjoined-held-elsewhere");
+    let lock = store_lock(dir.path());
+    let other = FSLock::try_acquire_exact_path(&dir.path().join("lock"))
+        .await
+        .expect("looks at the flock")
+        .expect("takes the flock");
+
+    assert!(matches!(
+        lock.try_acquire_unjoined(Intent::Read).await,
+        Ok(Attempt::HeldElsewhere)
+    ));
+    assert!(!lock.is_held());
+    drop(other);
+    assert!(matches!(
+        lock.try_acquire_unjoined(Intent::Read).await,
+        Ok(Attempt::Acquired(_))
+    ));
+}
+
+/// **A try that never joins answers that another holds the store while a task in this process
+/// is taking its flock**, without waiting for that task: here the task waits for the flock its
+/// lock is nested in, which a lock file of its own holds, as another process holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_try_that_never_joins_answers_a_hold_being_taken() {
+    let (outer_dir, inner_dir) = (dir("unjoined-gate-outer"), dir("unjoined-gate-inner"));
+    let outer = store_lock(outer_dir.path());
+    let inner = StoreLock::new_within(inner_dir.path(), true, &outer).expect("opens");
+    let other = FSLock::try_acquire_exact_path(&outer_dir.path().join("lock"))
+        .await
+        .expect("looks at the flock")
+        .expect("takes the flock");
+    let taking = lore_base::lore_spawn!({
+        let inner = Arc::clone(&inner);
+        async move { drop(inner.acquire(Intent::Read).await) }
+    });
+    assert!(
+        eventually(|| inner.gate_is_taken()).await,
+        "the task takes the gate"
+    );
+
+    let attempt = tokio::time::timeout(
+        Duration::from_secs(5),
+        inner.try_acquire_unjoined(Intent::Read),
+    )
+    .await
+    .expect("the try doesn't wait for the task");
+
+    assert!(matches!(attempt, Ok(Attempt::HeldElsewhere)));
+    drop(other);
+    taking
+        .await
+        .expect("the task takes the lock once it is free");
+}
+
+/// **A try that never joins, for a read, advances no epoch**, so other processes keep the state
+/// they built against it.
+#[tokio::test]
+async fn a_try_that_never_joins_for_a_read_advances_no_epoch() {
+    let dir = dir("unjoined-read");
+    let lock = store_lock(dir.path());
+    drop(lock.acquire(Intent::Write).await.expect("a write"));
+    let before = epoch_count(dir.path()).await;
+    assert!(before.is_some(), "the write advanced the epoch");
+
+    let Ok(Attempt::Acquired(guard)) = lock.try_acquire_unjoined(Intent::Read).await else {
+        panic!("the try acquires a free store");
+    };
+    assert!(lock.is_held());
+    drop(guard);
+    assert_eq!(epoch_count(dir.path()).await, before);
+}
+
+/// Tries a lock without store state on the store directory at `path` for a read, failing the test
+/// where the try waits for anything.
+async fn try_hold(path: &Path) -> Option<StoreGuard> {
+    let lock = StoreLock::without_state(path).expect("a lock on the directory");
+    tokio::time::timeout(Duration::from_secs(5), lock.try_acquire(Intent::Read))
+        .await
+        .expect("the try doesn't wait")
+        .expect("tries the lock")
+}
+
+/// **A lock without store state answers busy while another holds its flock**, through a lock file
+/// of its own, as another process holds it, and takes nothing; it is taken once that holder lets
+/// go.
+#[tokio::test]
+async fn a_lock_without_state_is_busy_while_another_holds_the_flock() {
+    let dir = dir("hold-elsewhere");
+    let lock = store_lock(dir.path());
+    let other = FSLock::try_acquire_exact_path(&dir.path().join("lock"))
+        .await
+        .expect("looks at the flock")
+        .expect("takes the flock");
+
+    assert!(try_hold(dir.path()).await.is_none(), "the store is busy");
+    assert!(!lock.is_held(), "and nothing is taken");
+    drop(other);
+    let held = try_hold(dir.path()).await.expect("a free store is held");
+    assert!(lock.is_held());
+    drop(held);
+    assert!(!lock.is_held(), "the hold releases the flock it took");
+}
+
+/// **A lock without store state answers busy while another task of this process is taking its
+/// flock**, without waiting for that task: here a writer holds the gate while it advances the
+/// epoch of the flock it has just taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_without_state_is_busy_while_another_task_takes_the_flock() {
+    let dir = dir("hold-gate");
+    let lock = store_lock(dir.path());
+    let barrier = epoch_write_barrier::install(&lock.shared.epoch_path);
+    let writer = {
+        let lock = Arc::clone(&lock);
+        lore_base::lore_spawn!(async move { lock.acquire(Intent::Write).await.map(drop) })
+    };
+    let writer_advancing = eventually(|| barrier.reached() == 1).await;
+
+    let attempt = try_hold(dir.path()).await;
+
+    barrier.release();
+    let writer = tokio::time::timeout(Duration::from_secs(5), writer).await;
+    drop(barrier);
+    assert!(writer_advancing, "the writer stopped in its advance");
+    assert!(
+        attempt.is_none(),
+        "the store is busy while the gate is held"
+    );
+    writer
+        .expect("the writer finishes")
+        .expect("the task completes")
+        .expect("acquires");
+}
+
+/// **A lock without store state joins the hold this process has**, where taking the flock afresh
+/// through a lock file of its own would find it held, and keeps the flock past that hold.
+#[tokio::test]
+async fn a_lock_without_state_joins_a_hold_of_this_process() {
+    let dir = dir("hold-join");
+    let lock = store_lock(dir.path());
+    let mut held = lock.acquire(Intent::Read).await.expect("acquires");
+    held.note_refreshed();
+
+    let joined = try_hold(dir.path())
+        .await
+        .expect("a store this process holds is joined");
+    drop(held);
+    assert!(lock.is_held(), "the hold keeps the flock it joined");
+    drop(joined);
+    assert!(!lock.is_held());
+}
+
+/// **A lock without store state never keeps its gate**: it reports nothing stale, and a store's own
+/// acquisition, which reloads, proceeds under its guard.
+#[tokio::test]
+async fn a_lock_without_state_never_keeps_the_gate() {
+    let dir = dir("hold-gate-free");
+    let lock = store_lock(dir.path());
+
+    let held = try_hold(dir.path()).await.expect("a free store is held");
+    assert!(!held.is_stale(), "the hold has nothing to reload");
+    assert!(!lock.gate_is_taken(), "and keeps no gate");
+    let mut opened = tokio::time::timeout(Duration::from_secs(5), lock.acquire(Intent::Read))
+        .await
+        .expect("the store's acquisition proceeds under the hold")
+        .expect("acquires");
+    assert!(opened.is_stale(), "the store loads its own state");
+    opened.note_refreshed();
+    drop((opened, held));
+    assert!(!lock.is_held());
+}
+
+/// **A write under the guard of a lock without store state advances the epoch once**, as it would
+/// without the guard, so other processes reload what it changes.
+#[tokio::test]
+async fn a_write_under_a_lock_without_state_advances_the_epoch() {
+    let dir = dir("hold-write");
+    let lock = store_lock(dir.path());
+    let mut first = lock.acquire(Intent::Write).await.expect("a write");
+    first.note_refreshed();
+    drop(first);
+    let before = epoch_count(dir.path())
+        .await
+        .expect("the first write advanced the epoch");
+
+    let held = try_hold(dir.path()).await.expect("a free store is held");
+    let mut writing = lock
+        .acquire(Intent::Write)
+        .await
+        .expect("a write under the hold");
+    writing.note_refreshed();
+    drop(writing);
+
+    assert_eq!(epoch_count(dir.path()).await, Some(before + 1));
+    drop(held);
+}
+
+/// **A lock without store state on a store directory deleted since the flock was last held is
+/// refused and makes no directory**, leaving the store's own claim to recreate it stale, in a new
+/// lifetime. The store was only ever read, so it observed no epoch, which a directory the lock made
+/// would match.
+#[tokio::test]
+async fn a_lock_without_state_leaves_a_deleted_store_directory_to_the_store_to_recreate() {
+    let (_dir, store, [lock]) = deleted_store("hold-deleted").await;
+
+    let attempt = StoreLock::without_state(&store);
+
+    assert_eq!(
+        attempt.err().map(|err| err.kind()),
+        Some(std::io::ErrorKind::NotFound),
+        "the lock is refused"
+    );
+    assert!(!store.exists(), "and makes no directory");
+    let recreated = lock
+        .acquire(Intent::Read)
+        .await
+        .expect("recreates the directory");
+    assert!(recreated.is_stale(), "the store reloads");
+}
+
+/// Whether `acquired` is the cancel of [`StoreLock::acquire_unless_cancelled`], made at a wait of
+/// the store lock, the only check or wait in `sites`.
+fn cancelled_at_one_wait(
+    acquired: &Result<StoreGuard, StoreLockError>,
+    sites: &[&'static std::panic::Location<'static>],
+) -> bool {
+    matches!(acquired, Err(StoreLockError::Cancelled(_)))
+        && matches!(sites, [site] if site.file().ends_with("store_lock.rs"))
+}
+
+/// **A cancel stops an acquisition waiting for the gate** another acquisition holds while it waits
+/// for the flock, and the lock is then taken as before.
+#[tokio::test]
+async fn a_cancel_stops_an_acquisition_waiting_for_the_gate() {
+    let dir = dir("cancel-gate");
+    let lock = store_lock(dir.path());
+    let elsewhere = FSLock::acquire_exact_path(&dir.path().join("lock"))
+        .await
+        .expect("another process takes the flock");
+    let waiting = lore_base::lore_spawn!({
+        let lock = Arc::clone(&lock);
+        async move { lock.acquire(Intent::Read).await }
+    });
+    assert!(eventually(|| lock.gate_is_taken()).await);
+
+    let (acquired, sites) =
+        cancelled_at_its_first_wait(lock.acquire_unless_cancelled(Intent::Read)).await;
+    assert!(cancelled_at_one_wait(&acquired, &sites), "{sites:?}");
+
+    drop(elsewhere);
+    drop(waiting.await.expect("joins").expect("acquires"));
+    drop(lock.acquire(Intent::Read).await.expect("acquires"));
+}
+
+/// **A cancel stops an acquisition waiting for the flock in a store directory it recreated**, and
+/// the next acquisition makes the store stale in a new lifetime.
+#[tokio::test]
+async fn a_cancel_stops_an_acquisition_waiting_for_the_flock_in_a_recreated_directory() {
+    let (_dir, store, [lock]) = deleted_store("cancel-recreated").await;
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let (acquired, elsewhere) = once_recreated(
+        on_call(&cancellation, lock.acquire_unless_cancelled(Intent::Read)),
+        async || {
+            let elsewhere = FSLock::acquire_exact_path(&store.join("lock"))
+                .await
+                .expect("another process takes the flock");
+            cancellation.cancel();
+            elsewhere
+        },
+    )
+    .await;
+    assert!(matches!(acquired, Err(StoreLockError::Cancelled(_))));
+
+    drop(elsewhere);
+    assert!(next_acquisition_begins_a_lifetime(&lock, &store).await);
+}
+
+/// **A cancel stops a stale join waiting until no files are in use**, and the lock is then taken
+/// as before.
+#[tokio::test]
+async fn a_cancel_stops_a_stale_join_waiting_for_files_in_use() {
+    let dir = dir("cancel-files");
+    let lock = store_lock(dir.path());
+    let mut span = lock.acquire(Intent::Read).await.expect("acquires");
+    span.note_refreshed();
+    let files = Arc::new(tokio::sync::RwLock::new(()));
+    let _anchor = lock.anchor(Arc::downgrade(&files) as _);
+    let in_use = Arc::clone(&files).read_owned().await;
+
+    let successor = store_lock(dir.path());
+    let (acquired, sites) =
+        cancelled_at_its_first_wait(successor.acquire_unless_cancelled(Intent::Read)).await;
+    assert!(cancelled_at_one_wait(&acquired, &sites), "{sites:?}");
+
+    drop(in_use);
+    drop(successor.acquire(Intent::Read).await.expect("joins"));
+    drop(span);
+}
+
+/// **A cancel stops a nested acquisition waiting for the flock it is nested in**, and the lock is
+/// then taken as before.
+#[tokio::test]
+async fn a_cancel_stops_a_nested_acquisition_waiting_for_the_enclosing_flock() {
+    let (outer_dir, _inner_dir, outer, inner) = nested("cancel-enclosing");
+    let elsewhere = FSLock::acquire_exact_path(&outer_dir.path().join("lock"))
+        .await
+        .expect("another process takes the enclosing flock");
+
+    let (acquired, sites) =
+        cancelled_at_its_first_wait(inner.acquire_unless_cancelled(Intent::Read)).await;
+    assert!(cancelled_at_one_wait(&acquired, &sites), "{sites:?}");
+    assert!(!outer.is_held() && !inner.is_held());
+
+    drop(elsewhere);
+    drop(inner.acquire(Intent::Read).await.expect("acquires"));
 }

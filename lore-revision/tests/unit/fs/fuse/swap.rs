@@ -9,7 +9,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,6 +20,7 @@ use lore_base::types::Context;
 use lore_base::types::Fragment;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
+use lore_fuse::abi::file::open_flags;
 use lore_fuse::codec::dirent::DirentWriter;
 use lore_fuse::filesystem::Filesystem;
 use lore_fuse::reply::Errno;
@@ -35,15 +35,21 @@ use lore_revision::fs::fuse::deletions::DELETION_LIST;
 use lore_revision::fs::fuse::filesystem::FuseFilesystem;
 use lore_revision::fs::fuse::fragment_cache::FragmentCacheStrategy;
 use lore_revision::fs::fuse::fragment_cache::LeafPolicy;
+use lore_revision::fs::fuse::inode::InodeKind;
 use lore_revision::fs::fuse::inode::ROOT_INO;
+use lore_revision::fs::fuse::inode::listed;
 use lore_revision::fs::fuse::operation::FuseOperation;
 use lore_revision::fs::fuse::swap::NotificationSink;
 use lore_revision::fs::fuse::swap::swap;
 use lore_revision::fs::hold::SwapHook;
 use lore_revision::fs::hold::SwapPhase;
 use lore_revision::lore::RepositoryId;
+use lore_revision::node::Node;
 use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeFlags;
+use lore_revision::node::NodeID;
+use lore_revision::node::ROOT_NODE;
+use lore_revision::records::InstanceRecords;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state;
 use lore_revision::state::Content;
@@ -51,12 +57,10 @@ use lore_revision::state::Ext;
 use lore_revision::state::Mark;
 use lore_revision::state::Rewrite;
 use lore_revision::state::State;
+use lore_revision::test_util::ArmedPause;
 use lore_revision::util::path::RelativePath;
 use lore_storage::FlushOptions;
 use lore_storage::ImmutableStore;
-use lore_storage::KeyType;
-use lore_storage::KeyValueStream;
-use lore_storage::MutableStore;
 use lore_storage::StoreError;
 use lore_storage::StoreGetData;
 use lore_storage::StoreMatchResult;
@@ -68,6 +72,7 @@ use crate::fs::fuse::fuse_fixture;
 use crate::fs::fuse::fuse_fixture::RepositoryContextCreationArgsExt as _;
 use crate::fs::fuse::fuse_test_util;
 use crate::fs::fuse::fuse_test_util::req;
+use crate::helper::in_memory;
 
 const BASE_TIME: u64 = 1_700_000_000_000;
 const BLKSIZE: u32 = 1 << 17;
@@ -130,10 +135,15 @@ impl Swapping {
         self.instance.repository.clone()
     }
 
-    /// Writes (`Some`) or deletes (`None`) each path, then commits the whole tree.
+    /// Writes (`Some`) or deletes (`None`) each path, makes each path ending in `/` an empty
+    /// directory, then commits the whole tree.
     async fn commit(&self, edits: &[(&str, Option<&[u8]>)]) -> Arc<State> {
         for (name, contents) in edits {
             let full = self.instance.path.join(name);
+            if name.ends_with('/') {
+                std::fs::create_dir_all(&full).expect("empty directory");
+                continue;
+            }
             match contents {
                 Some(contents) => {
                     if let Some(parent) = full.parent() {
@@ -176,6 +186,41 @@ impl Swapping {
         .expect("swap");
     }
 
+    /// [`Self::swap_to`], answering each change it reported as `<action> <path>`, sorted.
+    async fn swap_reporting(&self, target: &Arc<State>) -> Vec<String> {
+        use lore_revision::event::LoreEvent;
+        use lore_revision::interface::ExecutionContext;
+        use lore_revision::interface::LoreGlobalArgs;
+        use lore_revision::relay::EventDispatcher;
+
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let execution = Arc::new(ExecutionContext::new_client_with_user_id(
+            LoreGlobalArgs::default(),
+            EventDispatcher::new(Some(Box::new({
+                let reported = reported.clone();
+                move |event: &LoreEvent| {
+                    if let LoreEvent::RevisionSyncFile(file) = event {
+                        reported
+                            .lock()
+                            .expect("the reported files")
+                            .push(format!("{:?} {}", file.action, file.path));
+                    }
+                }
+            }))),
+            "test-user".to_string(),
+        ));
+        LORE_CONTEXT
+            .scope(
+                execution.clone(),
+                self.swap_to(target, Arc::new(RecordingSink::default())),
+            )
+            .await;
+        execution.dispatcher.drain().await;
+        let mut reported = reported.lock().expect("the reported files").clone();
+        reported.sort();
+        reported
+    }
+
     async fn lookup(&self, parent: u64, name: &str) -> Result<u64, Errno> {
         let served = self.fs.served();
         self.fs
@@ -205,12 +250,28 @@ impl Swapping {
         )
     }
 
+    /// Another provider over the instance at `state`, and the records it shares with the
+    /// instance's other holders, whose lookups a race test pauses.
+    async fn provider_at(&self, state: &Arc<State>) -> (Arc<FuseFilesystem>, Arc<InstanceRecords>) {
+        let repository = self.repository();
+        let fs = FuseFilesystem::new(repository.clone(), state.clone(), attr_context())
+            .await
+            .expect("provider");
+        let records =
+            InstanceRecords::open(repository.dot_dir_path().expect("a Lore directory")).await;
+        (fs, records)
+    }
+
     async fn getattr(&self, ino: u64) -> lore_fuse::abi::Attr {
         self.fs.getattr(&req(), ino).await.expect("getattr").attr
     }
 
-    async fn stored_time(&self, name: &str) -> u64 {
-        state::file_modified_time(self.repository(), &path(name)).await
+    /// The time the mount's records hold for `name`, 0 for none.
+    async fn recorded_time(&self, name: &str) -> u64 {
+        self.fs
+            .recorded_times()
+            .mtime_for(&self.repository(), &path(name), 0)
+            .await
     }
 
     /// The time a swap of this read-only mount started now would record
@@ -234,6 +295,10 @@ async fn swapping(files: &[(&str, &[u8])], work: impl AsyncFnOnce(Swapping)) {
             .await;
             for (name, contents) in files {
                 let full = instance.path.join(name);
+                if name.ends_with('/') {
+                    std::fs::create_dir_all(&full).expect("empty directory");
+                    continue;
+                }
                 if let Some(parent) = full.parent() {
                     std::fs::create_dir_all(parent).expect("parent directory");
                 }
@@ -259,6 +324,523 @@ async fn swapping(files: &[(&str, &[u8])], work: impl AsyncFnOnce(Swapping)) {
         .await;
 }
 
+/// A revision of `s`'s repository holding what its first revision holds, with a link at `vendor`
+/// and another in place of the directory `dir`, both to `pin` of `linked`.
+async fn linking(s: &Swapping, linked: RepositoryId, pin: Hash) -> Arc<State> {
+    let repository = s.repository();
+    let writer = writer(&repository);
+    let base = s.first.revision();
+    let state = in_memory::revision_state(&writer, base).await;
+    in_memory::add(
+        &state,
+        writer.clone(),
+        ROOT_NODE,
+        in_memory::link_node("vendor", linked, pin),
+        "vendor",
+    )
+    .await;
+    let dir = state
+        .find_subnode(writer.clone(), ROOT_NODE, hash_string("dir"))
+        .await
+        .expect("dir");
+    state
+        .node_delete(writer.clone(), dir)
+        .await
+        .expect("deleting dir");
+    in_memory::add(
+        &state,
+        writer.clone(),
+        ROOT_NODE,
+        in_memory::link_node("dir", linked, pin),
+        "dir",
+    )
+    .await;
+    let revision = in_memory::commit(&writer, &state, base, in_memory::branch_id()).await;
+    State::deserialize(repository, revision)
+        .await
+        .expect("the revision holding the links loads")
+}
+
+/// A context over `repository`'s stores and repository that commits in memory.
+fn writer(repository: &Arc<RepositoryContext>) -> Arc<RepositoryContext> {
+    in_memory::repository_in(
+        repository.immutable_store(),
+        repository
+            .try_mutable_store_arc()
+            .expect("the fixture holds a write token"),
+        repository.id,
+    )
+}
+
+/// Whether the provider orphaned `ino`, and a lookup through it finds nothing.
+async fn orphaned(s: &Swapping, ino: u64) -> bool {
+    s.fs.inodes().get(ino).is_some_and(|entry| entry.orphaned)
+        && s.lookup(ino, "x.txt").await.is_err()
+}
+
+/// Whether the inode at `ino` is a link.
+fn served_as_link(s: &Swapping, ino: u64) -> bool {
+    s.fs.inodes()
+        .get(ino)
+        .is_some_and(|entry| entry.kind.is_link())
+}
+
+/// A swap to a revision holding links serves each as a link with its pin, which lists what the
+/// pin holds and nothing of the directory it replaced: one the revision adds, and one in place of a
+/// directory. A swap back takes them away and restores the directory. Each swap orphans the inode
+/// the kernel held where a directory turned into a link or back.
+#[tokio::test]
+async fn a_swap_serves_each_link_the_revision_holds_as_a_link() {
+    swapping(
+        &[("keep.txt", b"k"), ("dir/x.txt", b"x")],
+        async |s: Swapping| {
+            let repository = s.repository();
+            let linked = RepositoryId::from(uuid::Uuid::now_v7());
+            let pin = in_memory::linked_revision(&writer(&repository), linked).await;
+            let target = linking(&s, linked, pin).await;
+            let directory = s.lookup(ROOT_INO, "dir").await.expect("dir");
+            assert!(!served_as_link(&s, directory));
+
+            s.swap_to(&target, Arc::new(RecordingSink::default())).await;
+            assert!(
+                orphaned(&s, directory).await,
+                "the directory's inode is orphaned"
+            );
+            for name in ["vendor", "dir"] {
+                let node = served_node(&s, name).await;
+                assert!(node.is_link(), "{name} is served as a link");
+                assert_eq!(node.address.hash, pin, "{name} keeps its pin");
+                let ino = s.lookup(ROOT_INO, name).await.expect(name);
+                s.lookup(ino, "l.txt").await.unwrap_or_else(|errno| {
+                    panic!("the pin's file is served below {name}: {errno:?}")
+                });
+                assert_eq!(
+                    s.lookup(ino, "x.txt").await,
+                    Err(Errno::ENOENT),
+                    "nothing of the directory is served below {name}"
+                );
+            }
+
+            let link = s.lookup(ROOT_INO, "dir").await.expect("dir");
+            assert_ne!(link, directory, "the link is a new inode");
+            assert!(served_as_link(&s, link));
+
+            s.swap_to(&s.first, Arc::new(RecordingSink::default()))
+                .await;
+            assert!(orphaned(&s, link).await, "the link's inode is orphaned");
+            assert_eq!(s.lookup(ROOT_INO, "vendor").await, Err(Errno::ENOENT));
+            let dir = s.lookup(ROOT_INO, "dir").await.expect("dir");
+            assert_ne!(dir, link, "the directory is a new inode");
+            assert!(!served_as_link(&s, dir));
+            s.lookup(dir, "x.txt").await.expect("dir/x.txt is back");
+        },
+    )
+    .await;
+}
+
+/// The node the served State holds at `name` in the root.
+async fn served_node(s: &Swapping, name: &str) -> Node {
+    let repository = s.repository();
+    let served = s.fs.served();
+    let node = served
+        .state
+        .find_subnode(repository.clone(), ROOT_NODE, hash_string(name))
+        .await
+        .expect(name);
+    served.state.node(repository, node).await.expect(name)
+}
+
+/// A revision of `linked` holding the directories `a` and `b`, each holding a file, and the nodes
+/// of `a` and `b` in it.
+async fn linked_directories(
+    repository: &Arc<RepositoryContext>,
+    linked: RepositoryId,
+) -> (Hash, NodeID, NodeID) {
+    let context = writer(repository).to_link_context(linked).await;
+    let state = State::new();
+    for name in ["a", "b"] {
+        let dir = in_memory::add(
+            &state,
+            context.clone(),
+            ROOT_NODE,
+            in_memory::directory(name),
+            name,
+        )
+        .await;
+        in_memory::add(
+            &state,
+            context.clone(),
+            dir,
+            in_memory::file("x.txt"),
+            "x.txt",
+        )
+        .await;
+    }
+    let pin = in_memory::commit(&context, &state, Hash::default(), in_memory::branch_id()).await;
+    let pinned = State::deserialize(context.clone(), pin)
+        .await
+        .expect("the linked revision loads");
+    let mut nodes = Vec::new();
+    for name in ["a", "b"] {
+        let node = pinned
+            .find_subnode(context.clone(), ROOT_NODE, hash_string(name))
+            .await
+            .expect(name);
+        nodes.push(node);
+    }
+    (pin, nodes[0], nodes[1])
+}
+
+/// A revision of `s`'s repository holding what its first revision holds and a link at `vendor`
+/// to `pin` of `linked`, mounting the node `source` of it.
+async fn mounting(s: &Swapping, linked: RepositoryId, pin: Hash, source: NodeID) -> Arc<State> {
+    let repository = s.repository();
+    let writer = writer(&repository);
+    let base = s.first.revision();
+    let state = in_memory::revision_state(&writer, base).await;
+    let link = Node {
+        child: source,
+        ..in_memory::link_node("vendor", linked, pin)
+    };
+    let node = in_memory::add(&state, writer.clone(), ROOT_NODE, link, "vendor").await;
+    state
+        .link_add(
+            writer.clone(),
+            linked,
+            lore_revision::lore::BranchId::default(),
+            pin,
+            node,
+            lore_revision::link::LinkFlags::NoFlags,
+        )
+        .await
+        .expect("registering the link");
+    let revision = in_memory::commit(&writer, &state, base, in_memory::branch_id()).await;
+    State::deserialize(repository, revision)
+        .await
+        .expect("the revision holding the link loads")
+}
+
+/// A swap places a link mounting a subtree of the revision it pins with that subtree, and a swap
+/// to a revision whose link differs only by the subtree it mounts places the link again.
+#[tokio::test]
+async fn a_swap_places_the_subtree_a_link_mounts() {
+    swapping(&[("keep.txt", b"k")], async |s: Swapping| {
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let (pin, a, b) = linked_directories(&s.repository(), linked).await;
+        assert!(a != b && a != ROOT_NODE && b != ROOT_NODE);
+        let mounting_a = mounting(&s, linked, pin, a).await;
+        let mounting_b = mounting(&s, linked, pin, b).await;
+
+        for (target, source, what) in [(&mounting_a, a, "a"), (&mounting_b, b, "b")] {
+            s.swap_to(target, Arc::new(RecordingSink::default())).await;
+            let held = served_node(&s, "vendor").await;
+            assert!(held.is_link(), "mounting {what}: vendor is a link");
+            assert_eq!(held.address.hash, pin, "mounting {what}: the pin");
+            assert_eq!(
+                held.mount_source(),
+                Some(source),
+                "mounting {what}: the subtree it mounts"
+            );
+        }
+    })
+    .await;
+}
+
+/// What a sync of an ordinary instance from `from` to `to`, two revisions of `s`'s repository,
+/// reports: each change of the diff between them, as `<action> <path>`, sorted.
+async fn reported_by_a_sync(s: &Swapping, from: &Arc<State>, to: &Arc<State>) -> Vec<String> {
+    let changes = state::diff_collect(
+        s.repository(),
+        from.clone(),
+        s.repository(),
+        to.clone(),
+        None,
+        FilterMode::empty(),
+    )
+    .await
+    .expect("the diff");
+    let mut reported: Vec<String> = changes
+        .iter()
+        .map(|change| {
+            let action = lore_revision::interface::LoreFileAction::from(change.action);
+            format!("{action:?} {}", change.path())
+        })
+        .collect();
+    reported.sort();
+    reported
+}
+
+/// A swap moving a served link's pin serves the link at the new pin, with the files the new pin
+/// holds below it and none the old pin alone holds. The inode the kernel held for the link at the
+/// old pin is orphaned. It reports what a sync of an ordinary instance reports: each linked file
+/// that changed, and nothing of the link node.
+#[tokio::test]
+async fn a_swap_moving_a_links_pin_serves_the_link_at_the_new_pin() {
+    swapping(&[("keep.txt", b"k")], async |s: Swapping| {
+        let writer = writer(&s.repository());
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let first_pin = in_memory::linked_revision_holding(&writer, linked, &["l.txt"]).await;
+        let moved_pin = in_memory::linked_revision_holding(&writer, linked, &["two.txt"]).await;
+        let first = mounting(&s, linked, first_pin, ROOT_NODE).await;
+        let moved = mounting(&s, linked, moved_pin, ROOT_NODE).await;
+
+        s.swap_to(&first, Arc::new(RecordingSink::default())).await;
+        let old = s.lookup(ROOT_INO, "vendor").await.expect("vendor");
+        s.lookup(old, "l.txt")
+            .await
+            .expect("the first pin's file is served");
+        let reported = s.swap_reporting(&moved).await;
+        assert_eq!(
+            reported,
+            reported_by_a_sync(&s, &first, &moved).await,
+            "the swap reports what a sync of an ordinary instance does"
+        );
+        assert_eq!(
+            reported,
+            ["Add vendor/two.txt", "Delete vendor/l.txt"],
+            "each linked file the move changes is reported, and the link node is not"
+        );
+        assert!(
+            s.fs.inodes().get(old).is_some_and(|entry| entry.orphaned),
+            "the inode of the link at the old pin is orphaned"
+        );
+
+        let held = served_node(&s, "vendor").await;
+        assert!(held.is_link(), "vendor is served as a link");
+        assert_eq!(
+            held.address.hash, moved_pin,
+            "vendor is served at the new pin"
+        );
+        let vendor = s.lookup(ROOT_INO, "vendor").await.expect("vendor");
+        s.lookup(vendor, "two.txt")
+            .await
+            .expect("the new pin's file is served");
+        assert_eq!(
+            s.lookup(vendor, "l.txt").await,
+            Err(Errno::ENOENT),
+            "the old pin's file is not"
+        );
+    })
+    .await;
+}
+
+/// A swap moving a served link's pin to a revision whose content is the first pin's reports
+/// nothing, as a sync of an ordinary instance does, and still serves the link at the new pin.
+#[tokio::test]
+async fn a_swap_moving_a_links_pin_to_the_same_content_reports_nothing_and_moves_the_pin() {
+    swapping(&[("keep.txt", b"k")], async |s: Swapping| {
+        let writer = writer(&s.repository());
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let first_pin = in_memory::linked_revision_holding(&writer, linked, &["l.txt"]).await;
+        let link_context = writer.to_link_context(linked).await;
+        let same = in_memory::revision_state(&link_context, first_pin).await;
+        let moved_pin =
+            in_memory::commit(&link_context, &same, first_pin, in_memory::branch_id()).await;
+        assert_ne!(moved_pin, first_pin);
+        let first = mounting(&s, linked, first_pin, ROOT_NODE).await;
+        let moved = mounting(&s, linked, moved_pin, ROOT_NODE).await;
+
+        s.swap_to(&first, Arc::new(RecordingSink::default())).await;
+        let reported = s.swap_reporting(&moved).await;
+        assert_eq!(
+            reported,
+            reported_by_a_sync(&s, &first, &moved).await,
+            "the swap reports what a sync of an ordinary instance does"
+        );
+        assert!(reported.is_empty(), "nothing is reported: {reported:?}");
+
+        let held = served_node(&s, "vendor").await;
+        assert_eq!(
+            held.address.hash, moved_pin,
+            "vendor is served at the new pin"
+        );
+        let vendor = s.lookup(ROOT_INO, "vendor").await.expect("vendor");
+        s.lookup(vendor, "l.txt")
+            .await
+            .expect("the pin's file is served");
+    })
+    .await;
+}
+
+/// What is served below a link is filtered by the view the mount serves, as below any directory:
+/// a view change after the mount entered the link hides below it what the new view leaves out,
+/// and shows what the new view brings in.
+#[tokio::test]
+async fn a_view_change_after_a_link_is_entered_filters_below_it_by_the_new_view() {
+    for excluding in [true, false] {
+        view_change_below_an_entered_link(excluding).await;
+    }
+}
+
+/// [`a_view_change_after_a_link_is_entered_filters_below_it_by_the_new_view`]: the link entered
+/// under the whole view, then a view leaving out `vendor/Docs/` where `excluding`, and the other
+/// way round where not.
+async fn view_change_below_an_entered_link(excluding: bool) {
+    use crate::helper::in_memory::Linked;
+
+    swapping(&[("keep.txt", b"k")], async |s: Swapping| {
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let pin = in_memory::linked_revision_storing(
+            &writer(&s.repository()),
+            linked,
+            &[
+                ("Docs/x.txt", Linked::File(b"x")),
+                ("top.txt", Linked::File(b"t")),
+            ],
+        )
+        .await;
+        let target = mounting(&s, linked, pin, ROOT_NODE).await;
+        let narrow = s.viewed(&["vendor/Docs/"]);
+        let (entered_under, changed_to) = match excluding {
+            true => (s.repository(), narrow),
+            false => (narrow, s.repository()),
+        };
+        for (view, shown) in [(entered_under, excluding), (changed_to, !excluding)] {
+            swap(
+                &s.fs,
+                &s.operation,
+                view,
+                target.clone(),
+                Arc::new(RecordingSink::default()),
+            )
+            .await
+            .expect("swap");
+            let vendor = s.lookup(ROOT_INO, "vendor").await.expect("vendor");
+            s.lookup(vendor, "top.txt")
+                .await
+                .expect("the link's file is served");
+            assert_eq!(
+                s.lookup(vendor, "Docs").await.is_ok(),
+                shown,
+                "vendor/Docs is served where the view shows it (excluding: {excluding})"
+            );
+        }
+    })
+    .await;
+}
+
+/// A link whose pinned revision the mount cannot read when it first enters the link, as while the
+/// store fails for a moment, is entered again on the next request, and serves its content once
+/// the pin reads.
+#[tokio::test]
+async fn a_link_the_mount_failed_to_enter_is_entered_again_on_the_next_request() {
+    swapping(&[("keep.txt", b"k")], async |s: Swapping| {
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let pin = in_memory::linked_revision(&writer(&s.repository()), linked).await;
+        let target = mounting(&s, linked, pin, ROOT_NODE).await;
+        let store = GatedImmutable::new(s.repository().immutable_store());
+        let fs = FuseFilesystem::new(s.through(store.clone()), target, attr_context())
+            .await
+            .expect("provider");
+        // The inode a lookup answers; 0 for a cached negative entry.
+        let lookup = async |parent: u64, name: &str| {
+            fs.lookup_at(&fs.served(), parent, name.as_bytes())
+                .await
+                .map(|entry| entry.ino)
+        };
+        let vendor = lookup(ROOT_INO, "vendor").await.expect("vendor");
+
+        store.failing.store(true, Ordering::SeqCst);
+        let failed = lookup(vendor, "l.txt").await;
+        store.failing.store(false, Ordering::SeqCst);
+        assert_eq!(
+            failed,
+            Err(Errno::ENOENT),
+            "nothing is served below the link while its pin cannot be read, and the kernel caches \
+             no negative entry, so the next lookup reaches the mount"
+        );
+        let served = lookup(vendor, "l.txt").await;
+        assert!(
+            matches!(served, Ok(ino) if ino != 0),
+            "the link's file is served once its pin reads: {served:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_kernel_caches_no_listing_of_a_link_the_mount_has_not_entered() {
+    swapping(&[("keep.txt", b"k")], async |s: Swapping| {
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let pin = in_memory::linked_revision(&writer(&s.repository()), linked).await;
+        let target = mounting(&s, linked, pin, ROOT_NODE).await;
+        let store = GatedImmutable::new(s.repository().immutable_store());
+        let fs = FuseFilesystem::new(s.through(store.clone()), target, attr_context())
+            .await
+            .expect("provider");
+        let vendor = fs
+            .lookup_at(&fs.served(), ROOT_INO, b"vendor")
+            .await
+            .expect("vendor")
+            .ino;
+        let flags = |ino| fs.opendir(&req(), ino).expect("opendir").flags;
+
+        store.failing.store(true, Ordering::SeqCst);
+        let failed = fs
+            .lookup_at(&fs.served(), vendor, b"l.txt")
+            .await
+            .map(|entry| entry.ino);
+        store.failing.store(false, Ordering::SeqCst);
+        assert!(
+            !matches!(failed, Ok(ino) if ino != 0),
+            "nothing is served below the link while its pin cannot be read: {failed:?}"
+        );
+        assert_eq!(
+            flags(vendor),
+            0,
+            "a link the mount failed to enter is opened uncached, so its next listing reaches the \
+             mount"
+        );
+        fs.lookup_at(&fs.served(), vendor, b"l.txt")
+            .await
+            .expect("the link's file, once its pin reads");
+        assert_eq!(
+            flags(vendor),
+            open_flags::CACHE_DIR | open_flags::KEEP_CACHE,
+            "an entered link is cached as any directory"
+        );
+    })
+    .await;
+}
+
+/// A READDIRPLUS stream of a directory a link serves answers each entry with its attributes and
+/// counts its lookup, as one of a directory of the instance's own tree does.
+#[tokio::test]
+async fn a_readdirplus_stream_below_a_link_answers_its_entries_with_attributes() {
+    swapping(&[("dir/a.txt", b"a")], async |s: Swapping| {
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let pin = in_memory::linked_revision(&writer(&s.repository()), linked).await;
+        let target = mounting(&s, linked, pin, ROOT_NODE).await;
+        let fs = FuseFilesystem::new(s.repository(), target, attr_context())
+            .await
+            .expect("provider");
+        let mut answered = Vec::new();
+        for dir in ["dir", "vendor"] {
+            let ino = fs
+                .lookup_at(&fs.served(), ROOT_INO, dir.as_bytes())
+                .await
+                .expect(dir)
+                .ino;
+            let fh = fs.opendir(&req(), ino).expect("opendir").fh;
+            let (counted, rows) = plus_rows(&fs, ino, fh, 0).await.expect("readdirplus");
+            let rows: Vec<(String, bool)> = rows
+                .into_iter()
+                .map(|(name, nodeid, _)| (name, nodeid != 0))
+                .collect();
+            answered.push((dir, counted, rows));
+        }
+        assert_eq!(
+            answered,
+            [
+                ("dir", 1, vec![("a.txt".to_string(), true)]),
+                ("vendor", 1, vec![("l.txt".to_string(), true)]),
+            ],
+            "each directory: the lookups counted, and each entry with whether it has an inode"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn swap_records_modified_time_for_each_added_or_modified_file() {
     swapping(
@@ -267,25 +849,19 @@ async fn swap_records_modified_time_for_each_added_or_modified_file() {
             let second = s
                 .commit(&[("a.txt", Some(b"two")), ("new.txt", Some(b"new"))])
                 .await;
-            // Read after this commit, which can record the time the first one left out for a
-            // file written in its clock tick, so that only the swap can change it.
-            let keep_before = s.stored_time("keep.txt").await;
+            let keep_before = s.recorded_time("keep.txt").await;
             let before = s.time_before_next_write().await;
             s.swap_to(&second, Arc::new(RecordingSink::default())).await;
             let after = s.time_before_next_write().await;
 
-            s.operation
-                .take_modified_times()
-                .store(s.repository())
-                .await;
             for name in ["a.txt", "new.txt"] {
-                let recorded = s.stored_time(name).await;
+                let recorded = s.recorded_time(name).await;
                 assert!(
                     (before..=after).contains(&recorded),
                     "{name}: {recorded} not in {before}..={after}"
                 );
             }
-            assert_eq!(s.stored_time("keep.txt").await, keep_before);
+            assert_eq!(s.recorded_time("keep.txt").await, keep_before);
         },
     )
     .await;
@@ -458,8 +1034,9 @@ async fn swap_with_stale_current_recomputes_diff_from_published() {
     .await;
 }
 
-/// Checks from another thread that the target revision is already published and that the
-/// inode, spelling and served-state locks the notification concerns are free.
+/// Checks, as each notification is sent, that the target revision is already published and that
+/// the shards of the inode table and of the spelling record holding the entries the notification
+/// concerns are unlocked.
 struct OrderingSink {
     fs: Arc<FuseFilesystem>,
     expected_revision: lore_base::types::Hash,
@@ -468,27 +1045,26 @@ struct OrderingSink {
 }
 
 impl OrderingSink {
+    /// Runs on the notification thread while the swap waits for the batch to be sent, and
+    /// nothing else in the test touches the tables then, so a lock found held is one the swap
+    /// holds across the send.
     fn check(&self, what: String, ino: u64, spelling: Option<(u64, u64)>) {
-        let fs = self.fs.clone();
-        let (done, finished) = mpsc::channel();
-        std::thread::spawn(move || {
-            let revision = fs.served().revision();
-            drop(fs.inodes().get_mut(ino));
-            if let Some((parent, name_hash)) = spelling {
-                drop(fs.spellings().take(parent, name_hash));
-            }
-            let _ = done.send(revision);
-        });
-        match finished.recv_timeout(Duration::from_secs(5)) {
-            Ok(revision) if revision == self.expected_revision => {}
-            Ok(revision) => self
-                .violations
-                .lock()
-                .push(format!("{what}: sent at revision {revision}")),
-            Err(_) => self
-                .violations
-                .lock()
-                .push(format!("{what}: a table lock was held while sending")),
+        let mut violations = self.violations.lock();
+        let revision = self.fs.served().revision();
+        if revision != self.expected_revision {
+            violations.push(format!("{what}: sent at revision {revision}"));
+        }
+        if self.fs.inodes().by_ino.try_get_mut(&ino).is_locked() {
+            violations.push(format!(
+                "{what}: the inode table's shard holding {ino} was locked while sending"
+            ));
+        }
+        if let Some(key) = spelling
+            && self.fs.spellings().keys.try_get_mut(&key).is_locked()
+        {
+            violations.push(format!(
+                "{what}: the spelling record's shard holding {key:?} was locked while sending"
+            ));
         }
     }
 }
@@ -553,6 +1129,25 @@ async fn notifications_are_sent_after_publish_with_no_table_lock_held() {
     .await;
 }
 
+/// An inode the kernel holds across a swap that changes its file's content reports the time the
+/// swap records for the path.
+#[tokio::test]
+async fn an_inode_held_across_a_swap_that_changes_its_content_reports_the_swaps_time() {
+    swapping(&[("a.txt", b"one")], async |s: Swapping| {
+        let ino = s.lookup(ROOT_INO, "a.txt").await.expect("lookup");
+        let second = s.commit(&[("a.txt", Some(b"two"))]).await;
+        s.swap_to(&second, Arc::new(RecordingSink::default())).await;
+
+        let attr = s.getattr(ino).await;
+        assert_eq!(attr.size, 3);
+        assert_eq!(
+            attr.mtime * 1000 + u64::from(attr.mtimensec) / 1_000_000,
+            s.recorded_time("a.txt").await
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn swap_records_modified_time_for_directories_whose_entry_set_changed() {
     swapping(
@@ -575,7 +1170,7 @@ async fn swap_records_modified_time_for_directories_whose_entry_set_changed() {
                 ])
                 .await;
 
-            let same_before = s.stored_time("same").await;
+            let same_before = s.recorded_time("same").await;
             let before = s.time_before_next_write().await;
             let sink = Arc::new(RecordingSink::default());
             s.swap_to(&second, sink.clone()).await;
@@ -592,19 +1187,15 @@ async fn swap_records_modified_time_for_directories_whose_entry_set_changed() {
             assert_eq!(s.getattr(same).await.mtime, same_mtime);
             assert!(!sink.has(&Call::Inode(same)));
 
-            s.operation
-                .take_modified_times()
-                .store(s.repository())
-                .await;
             for name in ["dir", "other"] {
-                let recorded = s.stored_time(name).await;
+                let recorded = s.recorded_time(name).await;
                 assert!(
                     (before..=after).contains(&recorded),
                     "{name}: {recorded} not in {before}..={after}"
                 );
             }
             assert_eq!(
-                s.stored_time("same").await,
+                s.recorded_time("same").await,
                 same_before,
                 "a directory whose entries did not change keeps its time"
             );
@@ -862,10 +1453,6 @@ async fn a_remounted_provider_reports_the_times_an_earlier_swap_recorded() {
                 .await
                 .expect("info")
                 .mtime();
-            s.operation
-                .take_modified_times()
-                .store(s.repository())
-                .await;
 
             let fs = FuseFilesystem::new(s.repository(), second.clone(), attr_context())
                 .await
@@ -887,7 +1474,8 @@ async fn a_remounted_provider_reports_the_times_an_earlier_swap_recorded() {
                 .await
                 .expect("lookup file");
             assert_eq!(file.attr.mtime, changed.mtime() / 1000);
-            // The fixture's commits stored scan times for every file; only a swap's count.
+            // The fixture's commits stored their times in the mutable store, which a mount does
+            // not read.
             let kept = operation
                 .file_info(&path("dir/keep.txt"))
                 .await
@@ -930,20 +1518,28 @@ async fn a_failed_time_store_leaves_the_served_state_unchanged() {
     .await;
 }
 
-/// The marker that opens the store to lookups is written only by a swap that changed a file or a
-/// directory's entries.
+/// Only a swap that changed a file or a directory's entries records a time, which opens the
+/// lookups of times, in the mount and in a later one.
 #[tokio::test]
-async fn only_a_swap_that_changes_something_writes_the_marker() {
+async fn only_a_swap_that_changes_something_records_a_time() {
     swapping(&[("a.txt", b"one")], async |s: Swapping| {
         s.swap_to(&s.first.clone(), Arc::new(RecordingSink::default()))
             .await;
         assert!(s.fs.recorded_times().none());
-        assert!(RecordedTimes::load(&s.repository()).await.none());
+        assert!(
+            RecordedTimes::load(s.repository().dot_dir_path().expect("a Lore directory"))
+                .await
+                .none()
+        );
 
         let second = s.commit(&[("a.txt", Some(b"two"))]).await;
         s.swap_to(&second, Arc::new(RecordingSink::default())).await;
         assert!(!s.fs.recorded_times().none());
-        assert!(!RecordedTimes::load(&s.repository()).await.none());
+        assert!(
+            !RecordedTimes::load(s.repository().dot_dir_path().expect("a Lore directory"))
+                .await
+                .none()
+        );
     })
     .await;
 }
@@ -984,7 +1580,11 @@ async fn first_publish_onto_an_empty_mount_records_nothing_and_invalidates_the_r
 
             assert_eq!(empty.served().revision(), s.first.revision());
             assert!(empty.recorded_times().none(), "no time is recorded");
-            assert!(RecordedTimes::load(&s.repository()).await.none());
+            assert!(
+                RecordedTimes::load(s.repository().dot_dir_path().expect("a Lore directory"))
+                    .await
+                    .none()
+            );
             assert!(sink.has(&Call::Inode(ROOT_INO)), "{:?}", sink.calls());
             assert!(
                 sink.has(&Call::Entry(ROOT_INO, b"a.txt".to_vec())),
@@ -1494,78 +2094,8 @@ async fn removing_a_large_clean_tree_reads_nothing_below_its_top() {
     .await;
 }
 
-/// A mutable store whose next load, once armed, waits to be released.
-struct GatedStore {
-    inner: Arc<dyn MutableStore>,
-    armed: AtomicBool,
-    reached: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-}
-
-#[async_trait]
-impl MutableStore for GatedStore {
-    /// Joins the claim of the store this one wraps.
-    async fn hold_for_command(
-        self: Arc<Self>,
-    ) -> Result<Option<lore_storage::local::store_lock::StoreGuard>, StoreError> {
-        self.inner.clone().hold_for_command().await
-    }
-
-    async fn load(
-        self: Arc<Self>,
-        partition: Partition,
-        key: Hash,
-        key_type: KeyType,
-    ) -> Result<Hash, StoreError> {
-        if self.armed.swap(false, Ordering::SeqCst) {
-            self.reached.notify_one();
-            self.release.notified().await;
-        }
-        self.inner.clone().load(partition, key, key_type).await
-    }
-
-    async fn store(
-        self: Arc<Self>,
-        partition: Partition,
-        key: Hash,
-        value: Hash,
-        key_type: KeyType,
-    ) -> Result<(), StoreError> {
-        self.inner
-            .clone()
-            .store(partition, key, value, key_type)
-            .await
-    }
-
-    async fn compare_and_swap(
-        self: Arc<Self>,
-        partition: Partition,
-        key: Hash,
-        expected: Hash,
-        value: Hash,
-        key_type: KeyType,
-    ) -> Result<Hash, StoreError> {
-        self.inner
-            .clone()
-            .compare_and_swap(partition, key, expected, value, key_type)
-            .await
-    }
-
-    async fn list(
-        self: Arc<Self>,
-        partition: Partition,
-        key_type: KeyType,
-    ) -> Result<KeyValueStream, StoreError> {
-        self.inner.clone().list(partition, key_type).await
-    }
-
-    async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
-        self.inner.clone().flush(options).await
-    }
-}
-
 /// A swap that runs between two entries of one READDIRPLUS page, while the page waits on the
-/// store for a new inode's time: neither entry puts the content from before the swap in an
+/// records for a new inode's time: neither entry puts the content from before the swap in an
 /// inode, and the page goes plain from the entry refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_swap_between_two_entries_of_a_readdirplus_page_leaves_no_old_content() {
@@ -1574,25 +2104,8 @@ async fn a_swap_between_two_entries_of_a_readdirplus_page_leaves_no_old_content(
         async |s: Swapping| {
             let second = s.commit(&[("c.txt", Some(b"sea"))]).await;
             s.swap_to(&second, Arc::new(RecordingSink::default())).await;
-            let repository = s.repository();
-            let gate = Arc::new(GatedStore {
-                inner: repository.try_mutable_store_arc().expect("write token"),
-                armed: AtomicBool::new(false),
-                reached: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
-            });
-            let gated = Arc::new(RepositoryContext::new(
-                fuse_fixture::default_repository_creation_args(
-                    repository.immutable_store(),
-                    gate.clone(),
-                )
-                .with_path(&s.instance.path)
-                .with_id(repository.id)
-                .with_instance_id(repository.instance_id),
-            ));
-            let fs = FuseFilesystem::new(gated, second.clone(), attr_context())
-                .await
-                .expect("provider");
+            let (fs, records) = s.provider_at(&second).await;
+            let pause = records.lookup_pause();
             let operation = InstanceOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
@@ -1618,7 +2131,7 @@ async fn a_swap_between_two_entries_of_a_readdirplus_page_leaves_no_old_content(
                 .expect("lookup")
                 .ino;
 
-            gate.armed.store(true, Ordering::SeqCst);
+            pause.arm();
             let fh = fs.opendir(&req(), ROOT_INO).expect("opendir").fh;
             let page = {
                 let fs = fs.clone();
@@ -1637,7 +2150,7 @@ async fn a_swap_between_two_entries_of_a_readdirplus_page_leaves_no_old_content(
                     (emitted, nodeids)
                 })
             };
-            gate.reached.notified().await;
+            pause.reached().await;
             let third = s
                 .commit(&[
                     (first.as_str(), Some(&b"first, rewritten"[..])),
@@ -1653,13 +2166,13 @@ async fn a_swap_between_two_entries_of_a_readdirplus_page_leaves_no_old_content(
             )
             .await
             .expect("swap");
-            gate.release.notify_one();
+            pause.resume();
             let (emitted, nodeids) = page.await.expect("the page completes");
             fs.releasedir(ROOT_INO, fh);
             assert_eq!(nodeids.len(), 3, "the page lists every entry: {nodeids:?}");
             assert_eq!(
                 nodeids[0], 0,
-                "the entry waiting on the store is refused: {nodeids:?}"
+                "the entry waiting on the records is refused: {nodeids:?}"
             );
             assert!(
                 nodeids.iter().all(|&nodeid| nodeid == 0),
@@ -1680,14 +2193,14 @@ async fn a_swap_between_two_entries_of_a_readdirplus_page_leaves_no_old_content(
             assert_eq!(
                 fs.getattr(&req(), first_ino).await.expect("attr").attr.size,
                 16,
-                "the entry waiting on the store takes no old content"
+                "the entry waiting on the records takes no old content"
             );
         },
     )
     .await;
 }
 
-/// A READDIRPLUS interrupted while a row waits on the store for its new inode's time gives back
+/// A READDIRPLUS interrupted while a row waits on the records for its new inode's time gives back
 /// the lookups it counted for the rows before it: each inode's count is back to its value before
 /// the request.
 #[tokio::test(flavor = "multi_thread")]
@@ -1699,25 +2212,8 @@ async fn an_interrupted_readdirplus_gives_back_the_rows_it_counted() {
         async |s: Swapping| {
             let second = s.commit(&[("c.txt", Some(b"sea"))]).await;
             s.swap_to(&second, Arc::new(RecordingSink::default())).await;
-            let repository = s.repository();
-            let gate = Arc::new(GatedStore {
-                inner: repository.try_mutable_store_arc().expect("write token"),
-                armed: AtomicBool::new(false),
-                reached: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
-            });
-            let gated = Arc::new(RepositoryContext::new(
-                fuse_fixture::default_repository_creation_args(
-                    repository.immutable_store(),
-                    gate.clone(),
-                )
-                .with_path(&s.instance.path)
-                .with_id(repository.id)
-                .with_instance_id(repository.instance_id),
-            ));
-            let fs = FuseFilesystem::new(gated, second.clone(), attr_context())
-                .await
-                .expect("provider");
+            let (fs, records) = s.provider_at(&second).await;
+            let pause = records.lookup_pause();
             // A plain READDIR caches the root's listing, so the READDIRPLUS answers on a worker.
             let order: Vec<String> = {
                 let mut buffer = vec![0u8; 64 * 1024];
@@ -1741,7 +2237,7 @@ async fn an_interrupted_readdirplus_gives_back_the_rows_it_counted() {
 
             let (session, transport) = fuse_test_util::mock_session(&fs, 2).await;
             let fh = fs.opendir(&req(), ROOT_INO).expect("opendir").fh;
-            gate.armed.store(true, Ordering::SeqCst);
+            pause.arm();
             let page = lore_fuse::abi::ReadIn {
                 fh,
                 size: 64 * 1024,
@@ -1753,11 +2249,11 @@ async fn an_interrupted_readdirplus_gives_back_the_rows_it_counted() {
                 ROOT_INO,
                 page.as_bytes(),
             ));
-            gate.reached.notified().await;
+            pause.reached().await;
             assert_eq!(
                 lookups(counted),
                 before + 1,
-                "the first row is counted before the page waits on the store"
+                "the first row is counted before the page waits on the records"
             );
             transport.push_request(fuse_test_util::raw_request(
                 lore_fuse::abi::Opcode::Interrupt,
@@ -1766,7 +2262,7 @@ async fn an_interrupted_readdirplus_gives_back_the_rows_it_counted() {
                 lore_fuse::abi::InterruptIn { unique: 2 }.as_bytes(),
             ));
             fuse_test_util::await_reply(&transport, 2).await;
-            gate.release.notify_one();
+            pause.resume();
             assert_eq!(session.deferred_requests(), 0, "answered on a worker");
             session.shutdown().await;
             fs.releasedir(ROOT_INO, fh);
@@ -1887,7 +2383,7 @@ async fn a_readdirplus_row_whose_lookup_fails_goes_plain_and_the_page_answers() 
     .await;
 }
 
-/// A swap that lands mid-page, while a row waits on the store for its new inode's time, makes
+/// A swap that lands mid-page, while a row waits on the records for its new inode's time, makes
 /// every row after it plain, whatever the swap did to it: a row whose node it detached, one it
 /// left alone and one it rewrote, each with an inode the kernel holds. None of them is counted,
 /// and the rewritten one keeps the swap's content.
@@ -1903,25 +2399,8 @@ async fn a_swap_landing_mid_page_makes_every_row_after_it_plain() {
         async |s: Swapping| {
             let second = s.commit(&[("g.txt", Some(b"gee"))]).await;
             s.swap_to(&second, Arc::new(RecordingSink::default())).await;
-            let repository = s.repository();
-            let gate = Arc::new(GatedStore {
-                inner: repository.try_mutable_store_arc().expect("write token"),
-                armed: AtomicBool::new(false),
-                reached: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
-            });
-            let gated = Arc::new(RepositoryContext::new(
-                fuse_fixture::default_repository_creation_args(
-                    repository.immutable_store(),
-                    gate.clone(),
-                )
-                .with_path(&s.instance.path)
-                .with_id(repository.id)
-                .with_instance_id(repository.instance_id),
-            ));
-            let fs = FuseFilesystem::new(gated, second.clone(), attr_context())
-                .await
-                .expect("provider");
+            let (fs, records) = s.provider_at(&second).await;
+            let pause = records.lookup_pause();
             let operation = InstanceOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
@@ -1939,7 +2418,7 @@ async fn a_swap_landing_mid_page_makes_every_row_after_it_plain() {
                     .collect()
             };
             assert_eq!(order.len(), 5);
-            // Every row after the first has an inode, so only the first waits on the store.
+            // Every row after the first has an inode, so only the first waits on the records.
             let mut held = Vec::new();
             for name in &order[1..] {
                 let ino = fs
@@ -1952,13 +2431,13 @@ async fn a_swap_landing_mid_page_makes_every_row_after_it_plain() {
             let lookups = |ino: u64| fs.inodes().get(ino).map_or(0, |entry| entry.nlookup);
             let before: Vec<u64> = held.iter().map(|&ino| lookups(ino)).collect();
 
-            gate.armed.store(true, Ordering::SeqCst);
+            pause.arm();
             let fh = fs.opendir(&req(), ROOT_INO).expect("opendir").fh;
             let page = {
                 let fs = fs.clone();
                 lore_base::lore_spawn!(async move { plus_rows(&fs, ROOT_INO, fh, 0).await })
             };
-            gate.reached.notified().await;
+            pause.reached().await;
             let (detached, kept, rewritten) = (&order[1], &order[2], &order[3]);
             let third = s
                 .commit(&[
@@ -1975,7 +2454,7 @@ async fn a_swap_landing_mid_page_makes_every_row_after_it_plain() {
             )
             .await
             .expect("swap");
-            gate.release.notify_one();
+            pause.resume();
             let (emitted, rows) = page
                 .await
                 .expect("the page completes")
@@ -4033,36 +4512,15 @@ async fn a_file_a_failed_apply_rewrote_is_invalidated_whatever_its_inode_holds()
     .await;
 }
 
-/// A lookup that read a file, then waited on the store while a swap replaced its content, does
-/// not revive the orphan holding what it read.
+/// A lookup that read a file, then waited on the records for its time while a swap replaced its
+/// content, does not revive the orphan holding what it read.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_orphan_is_not_revived_across_a_swap_that_replaced_its_content() {
     swapping(
         &[("a.txt", b"one"), ("keep.txt", b"k")],
         async |s: Swapping| {
-            let repository = s.repository();
-            let gate = Arc::new(GatedStore {
-                inner: repository.try_mutable_store_arc().expect("write token"),
-                armed: AtomicBool::new(false),
-                reached: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
-            });
-            let gated = Arc::new(
-                RepositoryContext::new(
-                    fuse_fixture::default_repository_creation_args(
-                        repository.immutable_store(),
-                        gate.clone(),
-                    )
-                    .with_path(&s.instance.path)
-                    .with_id(repository.id)
-                    .with_instance_id(repository.instance_id),
-                )
-                .without_command_locks()
-                .with_write_token(s.instance.write_token.share()),
-            );
-            let fs = FuseFilesystem::new(gated.clone(), s.first.clone(), attr_context())
-                .await
-                .expect("provider");
+            let (fs, records) = s.provider_at(&s.first).await;
+            let pause = records.lookup_pause();
             fs.set_swap_hook(failing_once(SwapPhase::Placed));
             let operation = InstanceOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
@@ -4073,7 +4531,7 @@ async fn an_orphan_is_not_revived_across_a_swap_that_replaced_its_content() {
             let failed = swap(
                 &fs,
                 &operation,
-                gated.clone(),
+                s.repository(),
                 rewritten.clone(),
                 Arc::new(RecordingSink::default()),
             )
@@ -4082,7 +4540,7 @@ async fn an_orphan_is_not_revived_across_a_swap_that_replaced_its_content() {
             swap(
                 &fs,
                 &operation,
-                gated.clone(),
+                s.repository(),
                 s.first.clone(),
                 Arc::new(RecordingSink::default()),
             )
@@ -4092,7 +4550,7 @@ async fn an_orphan_is_not_revived_across_a_swap_that_replaced_its_content() {
                 .await
                 .expect("keep.txt");
 
-            gate.armed.store(true, Ordering::SeqCst);
+            pause.arm();
             let lookup = {
                 let fs = fs.clone();
                 lore_base::lore_spawn!(async move {
@@ -4102,18 +4560,18 @@ async fn an_orphan_is_not_revived_across_a_swap_that_replaced_its_content() {
                         .ino
                 })
             };
-            gate.reached.notified().await;
+            pause.reached().await;
             let changed = s.commit(&[("a.txt", Some(b"changed"))]).await;
             swap(
                 &fs,
                 &operation,
-                gated.clone(),
+                s.repository(),
                 changed.clone(),
                 Arc::new(RecordingSink::default()),
             )
             .await
             .expect("change");
-            gate.release.notify_one();
+            pause.resume();
             let ino = lookup.await.expect("the lookup completes");
             assert_eq!(read_at(&fs, ino, 0, 1 << 16).await, b"changed");
         },
@@ -4166,13 +4624,11 @@ async fn adding_a_deep_tree_reads_in_proportion_to_it() {
     );
 }
 
-/// An immutable store whose reads, once `stall` is armed, wait for `release` the first time, and
+/// An immutable store whose next read, once `stall` is armed, waits to be resumed, and whose reads
 /// fail while `failing` is set.
 struct GatedImmutable {
     inner: Arc<dyn ImmutableStore>,
-    stall: AtomicBool,
-    reached: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+    stall: ArmedPause,
     failing: AtomicBool,
 }
 
@@ -4180,9 +4636,7 @@ impl GatedImmutable {
     fn new(inner: Arc<dyn ImmutableStore>) -> Arc<Self> {
         Arc::new(Self {
             inner,
-            stall: AtomicBool::new(false),
-            reached: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
+            stall: ArmedPause::default(),
             failing: AtomicBool::new(false),
         })
     }
@@ -4191,10 +4645,7 @@ impl GatedImmutable {
         if self.failing.load(Ordering::SeqCst) {
             return Err(lore_base::error::Disconnected.into());
         }
-        if self.stall.swap(false, Ordering::SeqCst) {
-            self.reached.notify_one();
-            self.release.notified().await;
-        }
+        self.stall.pass().await;
         Ok(())
     }
 }
@@ -4396,12 +4847,12 @@ async fn a_listing_built_across_a_whole_swap_is_cached() {
                 .node(gated.clone(), lore_revision::node::ROOT_NODE)
                 .await
                 .expect("root");
-            store.stall.store(true, Ordering::SeqCst);
+            store.stall.arm();
             let page = {
                 let fs = fs.clone();
                 lore_base::lore_spawn!(async move { root_page(&fs).await })
             };
-            store.reached.notified().await;
+            store.stall.reached().await;
             let second = s.commit(&[("a.txt", Some(b"two!"))]).await;
             swap(
                 &fs,
@@ -4412,7 +4863,7 @@ async fn a_listing_built_across_a_whole_swap_is_cached() {
             )
             .await
             .expect("swap");
-            store.release.notify_one();
+            store.stall.resume();
             page.await.expect("the page completes");
 
             assert!(
@@ -4677,7 +5128,8 @@ async fn a_first_publish_shares_the_pinned_charge_with_the_empty_mount_cache() {
 }
 
 /// A copy that fails once its top node attached published it whole: the nodes below went in
-/// before it was published (H22). The next swap to the target leaves it so.
+/// before it was published, so no partial directory is published clean. The next swap to the
+/// target leaves it so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_that_failed_after_its_attach_published_its_directory_whole() {
     swapping(&[("a.txt", b"one")], async |s: Swapping| {
@@ -4735,7 +5187,7 @@ async fn writable(
 /// A MKDIR of `d` landing as a swap copies the target's `d`, before the copy looks its name up,
 /// keeps the user's directory, and the target's files go into it: the copy finds the name taken
 /// and fills the directory in, so no file of the target's `d` is left out of the State that now
-/// stands at the target (H23).
+/// stands at the target.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mkdir_landing_in_a_copy_of_its_name_takes_the_targets_files() {
     a_mkdir_landing_in_a_copy_at(SwapPhase::Copy).await;
@@ -6341,8 +6793,7 @@ async fn a_create_landing_in_a_copy_of_its_file_keeps_the_users_file() {
 
 /// An UNLINK of the last file of a directory an earlier apply left unsettled, and an RMDIR of the
 /// directory, landing as a re-placement refills the file: the refill finds the file gone and the
-/// directory with it, the user's deletion, and the swap completes with the directory deleted
-/// (H11).
+/// directory with it, the user's deletion, and the swap completes with the directory deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_rmdir_landing_while_a_re_placement_refills_its_directory_leaves_it_deleted() {
     Box::pin(swapping(&[("a.txt", b"one")], async |s: Swapping| {
@@ -6410,7 +6861,7 @@ async fn an_rmdir_landing_while_a_re_placement_refills_its_directory_leaves_it_d
 
 /// An RMDIR of a directory a sync restored, landing before the sync restores a sibling below
 /// the directory's parent, which it removes too: the restore of the sibling finds its parent
-/// gone, the user's deletion, and the sync completes with both deleted (H11). The sync keeps no
+/// gone, the user's deletion, and the sync completes with both deleted. The sync keeps no
 /// local change, so it restores the files the target changes that the user deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_rmdir_landing_between_two_restores_below_one_directory_leaves_it_deleted() {
@@ -6474,7 +6925,7 @@ async fn an_rmdir_landing_between_two_restores_below_one_directory_leaves_it_del
 
 /// An RMDIR of the directory a swap copies a directory into, landing while the copy fills, before
 /// it publishes: the publish finds its parent gone, the user's deletion, the copy is freed, and
-/// the swap completes with the directory deleted (H11).
+/// the swap completes with the directory deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_rmdir_of_a_copys_parent_landing_while_it_fills_leaves_the_parent_deleted() {
     Box::pin(swapping(
@@ -6939,5 +7390,618 @@ async fn a_first_publish_onto_a_writable_provider_applies_its_local_changes_and_
             );
         },
     )
+    .await;
+}
+
+/// The names READDIR of `dir` lists past `.` and `..`.
+async fn listed_names(fs: &FuseFilesystem, dir: u64) -> Vec<String> {
+    let fh = fs.opendir(&req(), dir).expect("opendir").fh;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut writer = DirentWriter::new(&mut buffer);
+    fs.readdir(&req(), dir, fh, 0, &mut writer)
+        .await
+        .expect("readdir");
+    let used = writer.finish();
+    fs.releasedir(dir, fh);
+    fuse_test_util::dirents(&buffer[..used], false)
+        .filter(|dirent| dirent.name != b"." && dirent.name != b"..")
+        .map(|dirent| String::from_utf8_lossy(dirent.name).into_owned())
+        .collect()
+}
+
+/// Under `**`, `!/a/**/*.bat` and `!/a/b/`, a sync that gives the hidden `a/d` a kept `.bat`
+/// two levels down invalidates the kernel's listing of `a`, whose entries are unchanged, and
+/// READDIR of `a` then lists `a/d`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_giving_a_hidden_directory_a_kept_file_invalidates_its_parent() {
+    swapping(
+        &[("a/b/x.txt", b"x"), ("a/d/some.thing", b"s")],
+        async |s: Swapping| {
+            let viewed = s.viewed(&["**", "!/a/**/*.bat", "!/a/b/"]);
+            let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+                .await
+                .expect("provider construction");
+            let operation = InstanceOperationImpl::new(
+                StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+                true,
+            );
+            let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+            assert_eq!(listed_names(&fs, a).await, ["b"]);
+
+            let second = s.commit(&[("a/d/g/h/new.bat", Some(b"n"))]).await;
+            let sink = Arc::new(RecordingSink::default());
+            swap(&fs, &operation, viewed, second, sink.clone())
+                .await
+                .expect("swap");
+
+            assert!(sink.has(&Call::Inode(a)), "{:?}", sink.calls());
+            let mut names = listed_names(&fs, a).await;
+            names.sort();
+            assert_eq!(names, ["b", "d"]);
+        },
+    )
+    .await;
+}
+
+/// Under `**`, `!/a/**/*.bat` and `!/a/b/`, a READDIR stream of `a` served in pages, with a sync
+/// between its pages that changes what the hidden `a/d` holds, moving its address and leaving its
+/// answer as it was: the pages after the sync are served from what the stream read before it, so
+/// OPENDIR of `a` then lets the kernel keep no listing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_between_the_pages_of_a_stream_keeps_opendir_from_keeping_the_listing() {
+    use lore_revision::fs::fuse::inode::listed;
+
+    let mut files: Vec<(String, &[u8])> = (0..8)
+        .map(|index| (format!("a/k{index}.bat"), &b"k"[..]))
+        .collect();
+    files.push(("a/b/x.txt".to_string(), b"x"));
+    files.push(("a/d/some.thing".to_string(), b"s"));
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, body)| (name.as_str(), *body))
+        .collect();
+    swapping(&files, async |s: Swapping| {
+        let viewed = s.viewed(&["**", "!/a/**/*.bat", "!/a/b/"]);
+        let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+            .await
+            .expect("provider construction");
+        let operation = InstanceOperationImpl::new(
+            StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+            true,
+        );
+        let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+        let fh = fs.opendir(&req(), a).expect("opendir").fh;
+        let page = |offset: u64| {
+            let fs = fs.clone();
+            async move {
+                let mut buffer = vec![0u8; 128];
+                let mut writer = DirentWriter::new(&mut buffer);
+                fs.readdir(&req(), a, fh, offset, &mut writer)
+                    .await
+                    .expect("readdir");
+                let used = writer.finish();
+                fuse_test_util::dirents(&buffer[..used], false)
+                    .map(|dirent| dirent.offset)
+                    .last()
+            }
+        };
+        let resume = page(0).await.expect("the first page lists entries");
+        let bits = fs.inodes().listed(a);
+        assert_eq!(bits & listed::UNRECORDED, 0, "{bits:#b}");
+
+        let second = s.commit(&[("a/d/some.thing", Some(b"changed"))]).await;
+        swap(
+            &fs,
+            &operation,
+            viewed,
+            second,
+            Arc::new(RecordingSink::default()),
+        )
+        .await
+        .expect("swap");
+        let mut offset = resume;
+        while let Some(next) = page(offset).await {
+            offset = next;
+        }
+        fs.releasedir(a, fh);
+
+        let open = fs.opendir(&req(), a).expect("opendir");
+        fs.releasedir(a, open.fh);
+        assert_eq!(
+            open.flags & lore_fuse::abi::file::open_flags::KEEP_CACHE,
+            0,
+            "the kernel lists a again"
+        );
+    })
+    .await;
+}
+
+/// A view change clears what each directory's inode records of the kernel's listing of it: a
+/// listing served with an answer not recorded under the view before no longer keeps OPENDIR from
+/// letting the kernel keep its listing under the view after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_change_clears_what_an_inode_records_of_the_kernel_listing() {
+    swapping(&[("a/b/x.txt", b"x")], async |s: Swapping| {
+        let viewed = s.viewed(&["**", "!/a/**/*.bat"]);
+        let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+            .await
+            .expect("provider construction");
+        let operation = InstanceOperationImpl::new(
+            StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+            true,
+        );
+        let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+        fs.inodes()
+            .set_listed(a, listed::UNDECIDED | listed::UNRECORDED);
+        let keeps = |fs: &FuseFilesystem| {
+            let open = fs.opendir(&req(), a).expect("opendir");
+            fs.releasedir(a, open.fh);
+            open.flags & lore_fuse::abi::file::open_flags::KEEP_CACHE != 0
+        };
+        assert!(!keeps(&fs), "an answer is not recorded");
+
+        swap(
+            &fs,
+            &operation,
+            s.viewed(&[]),
+            s.first.clone(),
+            Arc::new(RecordingSink::default()),
+        )
+        .await
+        .expect("swap to no view");
+        assert!(keeps(&fs), "the view change forgot the unrecorded answer");
+    })
+    .await;
+}
+
+/// [`a_sync_giving_a_hidden_directory_a_kept_file_invalidates_its_parent`] with the provider's
+/// listing of `a` dropped before the sync: the settle finds no listing of `a` and drops the
+/// kernel's, as READDIR served it with `a/d` left to what lies below it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_drops_the_kernel_listing_the_provider_dropped() {
+    swapping(
+        &[("a/b/x.txt", b"x"), ("a/d/some.thing", b"s")],
+        async |s: Swapping| {
+            let viewed = s.viewed(&["**", "!/a/**/*.bat", "!/a/b/"]);
+            let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+                .await
+                .expect("provider construction");
+            let operation = InstanceOperationImpl::new(
+                StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+                true,
+            );
+            let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+            assert_eq!(listed_names(&fs, a).await, ["b"]);
+            let a_node = match fs.inodes().get(a).expect("a's inode").kind {
+                InodeKind::Dir { node, .. } => node,
+                _ => panic!("a is a directory"),
+            };
+            fs.served().listings.remove(a_node);
+
+            let second = s.commit(&[("a/d/g/h/new.bat", Some(b"n"))]).await;
+            let sink = Arc::new(RecordingSink::default());
+            swap(&fs, &operation, viewed, second, sink.clone())
+                .await
+                .expect("swap");
+
+            assert!(sink.has(&Call::Inode(a)), "{:?}", sink.calls());
+            let mut names = listed_names(&fs, a).await;
+            names.sort();
+            assert_eq!(names, ["b", "d"]);
+        },
+    )
+    .await;
+}
+
+/// Under `**`, `!/a/**/*.bat` and `!/a/b/`, a sync that changes what the hidden `a/d` holds
+/// rebuilds the listing of `a` with the answer recorded of the unchanged `a/e` kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_rebuilt_after_a_sync_keeps_the_answers_of_its_unchanged_rows() {
+    swapping(
+        &[
+            ("a/b/x.txt", b"x"),
+            ("a/d/some.thing", b"s"),
+            ("a/e/other.thing", b"o"),
+        ],
+        async |s: Swapping| {
+            let viewed = s.viewed(&["**", "!/a/**/*.bat", "!/a/b/"]);
+            let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+                .await
+                .expect("provider construction");
+            let operation = InstanceOperationImpl::new(
+                StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+                true,
+            );
+            let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+            assert_eq!(listed_names(&fs, a).await, ["b"]);
+
+            let second = s.commit(&[("a/d/more.thing", Some(b"m"))]).await;
+            swap(
+                &fs,
+                &operation,
+                viewed,
+                second,
+                Arc::new(RecordingSink::default()),
+            )
+            .await
+            .expect("swap");
+
+            let (listing, _) = fs.listing_for(&fs.served(), a).await.expect("listing");
+            let row = |name: &[u8]| listing.find(name).expect("listed");
+            assert_eq!(listing.recorded(row(b"e")), Some(false));
+            assert_eq!(listed_names(&fs, a).await, ["b"]);
+        },
+    )
+    .await;
+}
+
+/// The view the tests of answers a sync settles list under: it excludes what `a` holds and
+/// keeps the `.txt` files below it, so each directory in `a` is created only where it holds one.
+const SETTLED_VIEW: &[&str] = &["/a/*", "!/a/**/*.txt"];
+
+/// The tree the tests of answers a sync settles list under [`SETTLED_VIEW`]: in `a`, `b` and `k`
+/// hold a kept file, `d` and `e` hold only `.thing` files, and `d/f` holds one.
+const SETTLED_FILES: &[(&str, &[u8])] = &[
+    ("a/b/x.txt", b"x"),
+    ("a/d/some.thing", b"s"),
+    ("a/d/f/only.thing", b"o"),
+    ("a/e/other.thing", b"o"),
+    ("a/k/keep.txt", b"k"),
+    ("a/k/other.thing", b"o"),
+];
+
+/// Under [`SETTLED_VIEW`], lists `a` of [`SETTLED_FILES`], syncs to a revision making `edits`, and
+/// checks that the listing of `a` then records `recorded` for the row `row`, with no READDIR
+/// between, and that READDIR lists `listed` there, as a FUSE instance mounted at the new revision
+/// does.
+async fn settles_after_a_sync(
+    edits: &[(&str, Option<&[u8]>)],
+    row: &str,
+    recorded: Option<bool>,
+    listed: &[&str],
+) {
+    settles_after_a_swap(
+        (SETTLED_FILES, SETTLED_VIEW, &["b", "k"]),
+        async |s: &Swapping| s.commit(edits).await,
+        row,
+        recorded,
+        listed,
+    )
+    .await;
+}
+
+/// A tree, the view it is listed under, and what its directory `a` lists then.
+type Settling<'a> = (&'a [(&'a str, &'a [u8])], &'a [&'a str], &'a [&'a str]);
+
+/// [`settles_after_a_sync`] of the tree `files` under the view `view`, where `a` lists `before`,
+/// syncing to the revision `target` makes of the swapping fixture.
+async fn settles_after_a_swap(
+    (files, view, before): Settling<'_>,
+    target: impl AsyncFnOnce(&Swapping) -> Arc<State>,
+    row: &str,
+    recorded: Option<bool>,
+    listed: &[&str],
+) {
+    swapping(files, async |s: Swapping| {
+        let viewed = s.viewed(view);
+        let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+            .await
+            .expect("provider construction");
+        let operation = InstanceOperationImpl::new(
+            StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+            true,
+        );
+        let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+        let mut names = listed_names(&fs, a).await;
+        names.sort();
+        assert_eq!(names, before);
+
+        let second = target(&s).await;
+        swap(
+            &fs,
+            &operation,
+            viewed.clone(),
+            second.clone(),
+            Arc::new(RecordingSink::default()),
+        )
+        .await
+        .expect("swap");
+        let (listing, _) = fs.listing_for(&fs.served(), a).await.expect("listing");
+        let index = listing.find(row.as_bytes()).expect("listed");
+        assert_eq!(listing.recorded(index), recorded, "the answer of {row}");
+
+        let mut names = listed_names(&fs, a).await;
+        names.sort();
+        let fresh = FuseFilesystem::new(viewed, second, attr_context())
+            .await
+            .expect("provider construction");
+        let fresh_a = fresh.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+        let mut mounted = listed_names(&fresh, fresh_a).await;
+        mounted.sort();
+        assert_eq!(names, mounted, "as an instance mounted at the new revision");
+        assert_eq!(names, listed);
+    })
+    .await;
+}
+
+/// A sync adding a file the view excludes below the hidden `a/d` keeps it hidden, settled with no
+/// decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_below_a_hidden_directory_keeps_it_hidden_undecided() {
+    settles_after_a_sync(
+        &[("a/d/more.thing", Some(b"m"))],
+        "d",
+        Some(false),
+        &["b", "k"],
+    )
+    .await;
+}
+
+/// A sync adding a kept file below the hidden `a/e` shows it, settled with no decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_adding_a_kept_file_below_a_hidden_directory_shows_it() {
+    settles_after_a_sync(
+        &[("a/e/new.txt", Some(b"n"))],
+        "e",
+        Some(true),
+        &["b", "e", "k"],
+    )
+    .await;
+}
+
+/// A sync removing the last kept file of the shown `a/k` leaves its answer to the next READDIR,
+/// which hides it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_removing_the_last_kept_file_of_a_shown_directory_hides_it() {
+    settles_after_a_sync(&[("a/k/keep.txt", None)], "k", None, &["b"]).await;
+}
+
+/// A sync adding a directory below the hidden `a/d` that holds only an excluded file keeps it
+/// hidden, settled with no decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_adding_a_directory_of_excluded_files_below_a_hidden_directory_keeps_it_hidden() {
+    settles_after_a_sync(
+        &[("a/d/g/new.thing", Some(b"n"))],
+        "d",
+        Some(false),
+        &["b", "k"],
+    )
+    .await;
+}
+
+/// A sync adding an empty directory below the hidden `a/d`, which the view excludes and so
+/// doesn't create, keeps `a/d` hidden, settled with no decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_adding_an_empty_directory_below_a_hidden_directory_keeps_it_hidden() {
+    settles_after_a_sync(&[("a/d/g/", None)], "d", Some(false), &["b", "k"]).await;
+}
+
+/// A sync moving `a/d/some.thing`, which the view excludes, to the kept `a/e/some.txt` shows the
+/// hidden `a/e` and keeps the hidden `a/d`, which still holds only an excluded file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_moving_a_file_out_of_a_hidden_directory_keeps_it_hidden() {
+    settles_after_a_swap(
+        (SETTLED_FILES, SETTLED_VIEW, &["b", "k"]),
+        async |s: &Swapping| {
+            let instance = &s.instance;
+            let (from, to) = (
+                instance.path.join("a/d/some.thing"),
+                instance.path.join("a/e/some.txt"),
+            );
+            // A fixture edit, outside any repository write.
+            #[allow(clippy::disallowed_methods)]
+            std::fs::rename(&from, &to).expect("the move on disk");
+            lore_revision::file::stage::stage_move(
+                instance.repository.clone(),
+                &instance.write_token,
+                from.to_string_lossy().into_owned(),
+                to.to_string_lossy().into_owned(),
+                lore_revision::stage::StageOptions::default(),
+            )
+            .await
+            .expect("the staged move");
+            crate::helper::test_commit(instance, "move").await
+        },
+        "d",
+        Some(false),
+        &["b", "e", "k"],
+    )
+    .await;
+}
+
+/// [`SETTLED_VIEW`], keeping the directory `a/m/e` too.
+const KEPT_VIEW: &[&str] = &["/a/*", "!/a/**/*.txt", "!/a/m/e/"];
+
+/// [`SETTLED_FILES`] with the directory `a/m/e`, which the repository holds empty and
+/// [`KEPT_VIEW`] keeps, so that `a/m` is listed as its parent.
+const SETTLED_WITH_EMPTY: &[(&str, &[u8])] = &[
+    ("a/b/x.txt", b"x"),
+    ("a/d/some.thing", b"s"),
+    ("a/d/f/only.thing", b"o"),
+    ("a/e/other.thing", b"o"),
+    ("a/k/keep.txt", b"k"),
+    ("a/k/other.thing", b"o"),
+    ("a/m/e/", b""),
+];
+
+/// A sync moving `a/d/some.thing` into `a/m/e`, a directory the view keeps, keeps `a/m` listed,
+/// settled with no decision, as `a/m/e` is created whatever it holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_moving_a_file_into_a_kept_directory_keeps_its_parent_listed() {
+    settles_after_a_swap(
+        (SETTLED_WITH_EMPTY, KEPT_VIEW, &["b", "k", "m"]),
+        async |s: &Swapping| {
+            let instance = &s.instance;
+            let (from, to) = (
+                instance.path.join("a/d/some.thing"),
+                instance.path.join("a/m/e/some.thing"),
+            );
+            // A fixture edit, outside any repository write.
+            #[allow(clippy::disallowed_methods)]
+            std::fs::rename(&from, &to).expect("the move on disk");
+            lore_revision::file::stage::stage_move(
+                instance.repository.clone(),
+                &instance.write_token,
+                from.to_string_lossy().into_owned(),
+                to.to_string_lossy().into_owned(),
+                lore_revision::stage::StageOptions::default(),
+            )
+            .await
+            .expect("the staged move");
+            crate::helper::test_commit(instance, "move").await
+        },
+        "m",
+        Some(true),
+        &["b", "k", "m"],
+    )
+    .await;
+}
+
+/// A sync adding the empty `a/m/e/f`, which the view excludes, into `a/m/e`, which it keeps,
+/// keeps `a/m` listed, settled with no decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_adding_an_excluded_directory_into_a_kept_directory_keeps_its_parent_listed() {
+    settles_after_a_swap(
+        (
+            SETTLED_WITH_EMPTY,
+            &[
+                "/a/*",
+                "!/a/**/*.txt",
+                "!/a/m/e/",
+                "/a/m/e/f/",
+                "!/a/m/e/f/**/*.txt",
+            ],
+            &["b", "k", "m"],
+        ),
+        async |s: &Swapping| s.commit(&[("a/m/e/f/", None)]).await,
+        "m",
+        Some(true),
+        &["b", "k", "m"],
+    )
+    .await;
+}
+
+/// A sync emptying `a/d/f`, which the view excludes and so doesn't create empty, keeps the hidden
+/// `a/d` hidden, settled with no decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_emptying_a_directory_below_a_hidden_directory_keeps_it_hidden() {
+    settles_after_a_sync(&[("a/d/f/only.thing", None)], "d", Some(false), &["b", "k"]).await;
+}
+
+/// A sync moving `a/b/x.txt` to `a/k/x.thing` keeps the answer of `a/k`, which still holds its
+/// kept file, settled with no decision, and leaves `a/b`, which held the moved file, to the next
+/// READDIR, which hides it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_moving_a_file_into_a_shown_directory_keeps_its_answer() {
+    settles_after_a_swap(
+        (SETTLED_FILES, SETTLED_VIEW, &["b", "k"]),
+        async |s: &Swapping| {
+            let instance = &s.instance;
+            let (from, to) = (
+                instance.path.join("a/b/x.txt"),
+                instance.path.join("a/k/x.thing"),
+            );
+            // A fixture edit, outside any repository write.
+            #[allow(clippy::disallowed_methods)]
+            std::fs::rename(&from, &to).expect("the move on disk");
+            lore_revision::file::stage::stage_move(
+                instance.repository.clone(),
+                &instance.write_token,
+                from.to_string_lossy().into_owned(),
+                to.to_string_lossy().into_owned(),
+                lore_revision::stage::StageOptions::default(),
+            )
+            .await
+            .expect("the staged move");
+            crate::helper::test_commit(instance, "move").await
+        },
+        "k",
+        Some(true),
+        &["k"],
+    )
+    .await;
+}
+
+/// Under [`SETTLED_VIEW`], the listing of `a` records at its build that `a/g`, an excluded
+/// directory the repository holds empty, isn't created, so READDIR reads the rows it leaves out
+/// from the recorded answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_records_an_empty_excluded_directory_at_its_build() {
+    let files: Vec<(&str, &[u8])> = SETTLED_FILES
+        .iter()
+        .copied()
+        .chain([("a/g/", &b""[..])])
+        .collect();
+    swapping(&files, async |s: Swapping| {
+        let viewed = s.viewed(SETTLED_VIEW);
+        let fs = FuseFilesystem::new(viewed, s.first.clone(), attr_context())
+            .await
+            .expect("provider construction");
+        let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+        let mut names = listed_names(&fs, a).await;
+        names.sort();
+        assert_eq!(names, ["b", "k"]);
+        let (listing, left_out) = fs.listing_for(&fs.served(), a).await.expect("listing");
+        let g = listing.find(b"g").expect("a/g is listed");
+        assert_eq!(listing.recorded(g), Some(false));
+        assert!(left_out.is_ok_and(|left| left.is_recorded()));
+    })
+    .await;
+}
+
+/// Under [`SETTLED_VIEW`], a sync that changes the hidden `a/d` while `a` isn't listed carries its
+/// answer, and the next sync that settles an answer, here of `a/e`, drops it, though it deletes
+/// `a/d` and so never settles it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_settling_answers_drops_those_an_earlier_sync_carried() {
+    swapping(SETTLED_FILES, async |s: Swapping| {
+        let viewed = s.viewed(SETTLED_VIEW);
+        let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+            .await
+            .expect("provider construction");
+        let operation = InstanceOperationImpl::new(
+            StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+            true,
+        );
+        let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+        let mut names = listed_names(&fs, a).await;
+        names.sort();
+        assert_eq!(names, ["b", "k"]);
+        let d = {
+            let (listing, _) = fs.listing_for(&fs.served(), a).await.expect("listing");
+            listing.node_ids[listing.find(b"d").expect("listed")]
+        };
+        let carried = |fs: &FuseFilesystem| fs.served().listings.carried.contains_key(&d);
+
+        let second = s.commit(&[("a/d/more.thing", Some(b"m"))]).await;
+        swap(
+            &fs,
+            &operation,
+            viewed.clone(),
+            second,
+            Arc::new(RecordingSink::default()),
+        )
+        .await
+        .expect("first swap");
+        assert!(carried(&fs), "the first sync carries the answer of a/d");
+
+        // A fixture edit, outside any repository write.
+        #[allow(clippy::disallowed_methods)]
+        std::fs::remove_dir_all(s.instance.path.join("a/d")).expect("remove a/d");
+        let third = s.commit(&[("a/e/more.thing", Some(b"m"))]).await;
+        swap(
+            &fs,
+            &operation,
+            viewed,
+            third,
+            Arc::new(RecordingSink::default()),
+        )
+        .await
+        .expect("second swap");
+        assert!(
+            !carried(&fs),
+            "the second sync drops the answer of the deleted a/d"
+        );
+    })
     .await;
 }

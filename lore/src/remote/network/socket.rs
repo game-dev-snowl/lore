@@ -66,6 +66,14 @@ impl UdsListener {
         let stream = self.listener.accept().internal("accept error")?;
         Ok(UdsStream { stream })
     }
+
+    /// The same listener on the runtime this is called on.
+    pub fn into_async(self) -> Result<local_socket::AsyncListener, UdsListenerError> {
+        Ok(self
+            .listener
+            .into_async()
+            .internal("putting the service socket on the runtime")?)
+    }
 }
 
 impl UdsListenerClaim {
@@ -99,6 +107,16 @@ impl UdsStream {
     /// A second handle to the same connection.
     pub fn try_clone(&self) -> std::io::Result<Self> {
         self.stream.try_clone().map(|stream| Self { stream })
+    }
+
+    /// Shuts down the write side, reads what the peer goes on sending on the runtime, and drops
+    /// the stream, as [`local_socket::Stream::drain_before_close`] does, so that closing the
+    /// connection does not discard what the peer has yet to read.
+    pub fn drain_before_close(
+        self,
+        within: std::time::Duration,
+    ) -> impl std::future::Future<Output = ()> {
+        self.stream.drain_before_close(within)
     }
 
     /// Connects to the service listening on the socket `name` names, failing at once when none

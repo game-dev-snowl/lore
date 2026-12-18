@@ -12,7 +12,12 @@ import os
 import shutil
 
 import pytest
-from lore_parsers import parse_jsonl, parse_status_json, parse_status_summary_json
+from lore_parsers import (
+    find_status_entry,
+    parse_jsonl,
+    parse_status_json,
+    parse_status_summary_json,
+)
 from test_utils import has_staged_anchor, to_posix
 
 from lore import Lore
@@ -54,15 +59,6 @@ def get_status_files_twice(repo: Lore, **kwargs) -> list[dict]:
     return second
 
 
-def find_status_entry(entries: list[dict], path: str) -> dict | None:
-    """Find a status entry by path (posix-normalized)."""
-    target = to_posix(path)
-    for entry in entries:
-        if to_posix(entry.get("path", "")) == target:
-            return entry
-    return None
-
-
 # ===========================================================================
 # Task 18: file dirty API (modify/add/delete/dir/move/copy)
 # ===========================================================================
@@ -92,6 +88,44 @@ def test_dirty_modify(new_lore_repo):
     assert entry is not None, "file.txt should appear in status"
     assert entry["flagDirty"] is True, "file.txt should be flagDirty"
     assert entry["flagStaged"] is False, "file.txt should not be flagStaged"
+
+
+@pytest.mark.own_vfs("reads the marks a dirty walk leaves from a plain status, where a status on a virtual instance always scans")
+@pytest.mark.smoke
+def test_dirty_check_dirty_leaves_files_a_sync_wrote_unmarked(new_lore_repo):
+    """--check-dirty leaves a file a sync wrote unmarked and clears the mark it carried, and
+    marks a file written after the sync at its committed size. A dry run clears nothing."""
+    repo: Lore = new_lore_repo()
+
+    repo.write_files({"synced.txt": "first\n", "edited.txt": "first\n"})
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+    repo.write_files({"synced.txt": "second\n", "edited.txt": "second\n"})
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    repo.sync(revision="@1", offline=True)
+    repo.dirty("synced.txt", offline=True)
+    assert find_status_entry(get_status_files(repo), "synced.txt") is not None, (
+        "synced.txt should be marked before the check"
+    )
+    repo.write_files({"edited.txt": "third\n"})
+
+    repo.check_dirty("synced.txt", dry_run=True, offline=True)
+    assert find_status_entry(get_status_files(repo), "synced.txt") is not None, (
+        "synced.txt should stay marked after a dry run"
+    )
+
+    repo.check_dirty(["synced.txt", "edited.txt"], offline=True)
+
+    entries = get_status_files(repo)
+    assert find_status_entry(entries, "synced.txt") is None, (
+        f"synced.txt matches its modified-time record and should be unmarked, got: {entries}"
+    )
+    edited = find_status_entry(entries, "edited.txt")
+    assert edited is not None and edited["flagDirty"] is True, (
+        f"edited.txt was written after the sync and should be marked, got: {entries}"
+    )
 
 
 @pytest.mark.smoke
@@ -1196,6 +1230,27 @@ def test_dirty_add_in_new_directory(new_lore_repo):
     entry = find_status_entry(entries, "new_dir/sub_dir/new_file.txt")
     assert entry is not None, "new file in new dir should be dirty"
     assert entry["flagDirty"] is True
+
+
+@pytest.mark.smoke
+def test_commit_of_a_directory_replacing_a_file_marked_deleted(new_lore_repo):
+    """A file replaced by a directory holding a file, the path marked dirty and staged by name,
+    commits as the directory with its file, after which status is clean."""
+    repo: Lore = new_lore_repo()
+    repo.write_files({"existing.txt": "base\n", "replaced.txt": "file\n"})
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    repo.remove_file("replaced.txt")
+    repo.make_dirs("replaced.txt")
+    repo.write_files({"replaced.txt/x.txt": b"below\n"})
+    repo.dirty("replaced.txt", offline=True)
+    repo.stage("replaced.txt", offline=True)
+    repo.commit(offline=True)
+
+    assert get_status_files(repo) == []
+    assert get_status_files_twice(repo, scan=True) == []
+    assert repo.file_info("replaced.txt/x.txt", offline=True)
 
 
 @pytest.mark.smoke
@@ -2469,18 +2524,20 @@ def remove_view_filter(repo: Lore) -> None:
 def test_dirty_delete_respects_view_filter(new_lore_repo):
     """A dirty-delete of a directory must not mark view-filtered descendants.
 
-    Regression guard for the carry-forward dirty recursion: a view pattern like
-    `/Templates/*` excludes the *contents* of `Templates` but not the directory
-    node itself, so `dirty Templates` would previously recurse the whole subtree
-    and mark every (filtered) child as a dirty-delete in the staged anchor.
+    Regression guard for the carry-forward dirty recursion: the view names
+    `Templates` with `!/Templates/` and excludes its *contents* with
+    `/Templates/*`, so the directory is in view while everything below it is
+    not, and `dirty Templates` must not recurse the subtree and mark every
+    (filtered) child as a dirty-delete in the staged anchor.
 
     The marking is hidden by the view (and a fresh scan would re-derive the
     on-disk deletion regardless), so it is observed with `--check-dirty` after
     removing the view: that only re-examines nodes already marked dirty in the
     staged anchor, so the dirty-delete count reflects exactly what the recursion
-    wrote. With the fix only the `Templates` directory node is marked, so the
-    summary reports a single delete; without it, every filtered descendant
-    (`a.txt`, `sub`, `sub/b.txt`) would inflate the count.
+    wrote. The view names `Templates`, so the working tree holds it whatever it
+    holds, and only the `Templates` directory node is marked: the summary reports
+    a single delete. Without the fix, every filtered descendant (`a.txt`, `sub`,
+    `sub/b.txt`) would inflate the count.
     """
     repo: Lore = new_lore_repo()
 
@@ -2495,8 +2552,8 @@ def test_dirty_delete_respects_view_filter(new_lore_repo):
     repo.stage(scan=True, offline=True)
     repo.commit(offline=True)
 
-    # View excludes the contents of Templates but not the Templates node itself.
-    write_view_filter(repo, ["/Templates/*"])
+    # View names Templates and excludes its contents.
+    write_view_filter(repo, ["!/Templates/", "/Templates/*"])
 
     # Remove the now-filtered subtree from disk and mark the directory dirty,
     # reproducing the phantom dirty-delete of a view-only directory. With it
@@ -2513,8 +2570,8 @@ def test_dirty_delete_respects_view_filter(new_lore_repo):
     summary = parse_status_summary_json(output)
     assert summary is not None, "check-dirty must emit a repositoryStatusSummary event"
     assert summary["deletes"] == 1, (
-        "only the Templates directory node should be marked dirty-delete; "
-        f"filtered descendants must not be carried forward, got: {summary}"
+        "only the Templates directory node, which the view names, should be marked "
+        f"dirty-delete; filtered descendants must not be carried forward, got: {summary}"
     )
 
     # And none of the filtered descendants should appear as dirty entries.

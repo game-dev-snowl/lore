@@ -21,11 +21,13 @@ use lore::interface::LoreRevisionResolveEventData;
 use lore::interface::LoreRevisionResolveTarget;
 use lore::interface::LoreRevisionSyncProgressEventData;
 use lore::interface::LoreString;
+use lore_base::timestamp;
 use parking_lot::Mutex;
 
 use crate::eprintln;
 use crate::println;
 use crate::styling::CommonStyles;
+use crate::styling::LogStyles;
 
 /// Discover the repository root by walking up from the process working
 /// directory, when `--repository` named none.
@@ -128,23 +130,32 @@ pub fn cwd_relativizer(globals: &LoreGlobalArgs) -> impl Fn(&str) -> String + 's
     move |path: &str| relativize_for_display(&repo_root, &cwd, path)
 }
 
+/// Read the paths a `--targets` file lists, one per line, skipping lines that
+/// are empty or hold only whitespace.
+///
+/// A relative entry resolves from the directory that holds the targets file.
 pub fn read_targets_file(path: &String) -> Vec<String> {
     let targets_file = std::fs::File::open(path).unwrap();
     let reader = std::io::BufReader::new(targets_file);
+    let base_path = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
 
     reader
         .lines()
-        .map(|line| {
-            if let Ok(line) = line {
-                // TODO(mjansson): If this is a relative path it should be made absolute
-                // using the target_file path as the base path
-                line
-            } else {
-                "".to_owned()
-            }
-        })
-        .filter(|path| !path.is_empty())
+        .map(|line| line.unwrap_or_default())
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| resolve_targets_file_path(base_path, line))
         .collect()
+}
+
+/// Resolve the `target` entry of a targets file from `base_path`, the directory
+/// that holds the file. An absolute entry, or any entry when `base_path` is
+/// empty, is returned as it is.
+#[lore_macro::test_pub]
+fn resolve_targets_file_path(base_path: &Path, target: String) -> String {
+    if base_path.as_os_str().is_empty() || Path::new(&target).is_absolute() {
+        return target;
+    }
+    base_path.join(target).to_string_lossy().into_owned()
 }
 
 pub fn convert_to_lore_string_vec(paths: &[String]) -> Vec<LoreString> {
@@ -315,6 +326,13 @@ pub fn merge_result_display(progress: &LoreRevisionSyncProgressEventData) -> Str
     )
 }
 
+/// `millis`, read as signed milliseconds from the Unix epoch, as an RFC 2822 date and time in
+/// UTC, such as `Sun, 22 Nov 2026 12:45:20 +0000`, or `None` for a time outside the years 0 to
+/// 9999.
+pub fn rfc2822_display(millis: u64) -> Option<String> {
+    timestamp::from_unix_millis(millis as i64).and_then(timestamp::rfc2822)
+}
+
 /// The termination signals, registered separately from the wait on them.
 ///
 /// A signal ends the process outright until a handler is in place, so a caller
@@ -369,8 +387,8 @@ impl TerminationSignals {
     pub async fn recv(&mut self) {
         #[cfg(unix)]
         tokio::select! {
-            _ = self.interrupt.recv() => { println!(); },
-            _ = self.terminate.recv() => { println!("SIGTERM received"); },
+            _ = self.interrupt.recv() => { crate::eprint!("\n"); },
+            _ = self.terminate.recv() => { eprintln!("SIGTERM received"); },
         }
 
         #[cfg(windows)]
@@ -379,7 +397,7 @@ impl TerminationSignals {
                 _ = self.ctrl_c.recv() => {},
                 _ = self.ctrl_break.recv() => {},
             }
-            println!();
+            crate::eprint!("\n");
         }
 
         // Unreachable, since `register` yields nothing to wait on here. Pending
@@ -445,5 +463,22 @@ pub fn read_line_with_editing(buf: &mut String) -> std::io::Result<usize> {
     #[cfg(not(unix))]
     {
         std::io::stdin().read_line(buf)
+    }
+}
+
+/// Prints why the remote latest revision could not be read, followed by `consequence`.
+pub fn print_remote_unread(unauthenticated: bool, consequence: &str) {
+    let reason = if unauthenticated {
+        "Not logged in to the remote"
+    } else {
+        "Could not read the remote revision (not authorized or unavailable)"
+    };
+    println!(
+        "{}{reason}{consequence}{}",
+        LogStyles::WARNING,
+        anstyle::Reset
+    );
+    if unauthenticated {
+        println!("Log in with `lore auth login`");
     }
 }

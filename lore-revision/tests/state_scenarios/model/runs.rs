@@ -283,7 +283,7 @@ fn served_changes_beside_a_settle_replay_to_the_state() {
         landed,
         "a served change of 'b' landed in the settle's window"
     );
-    // A created file renamed over a revision's file took its path over (H20): a modified file's
+    // A created file renamed over a revision's file took its path over: a modified file's
     // `Word` in the section of its move over a holder.
     let took_over = runs.iter().any(|run| {
         let replacing: BTreeSet<(u64, u64, NodeID)> = run
@@ -305,7 +305,17 @@ fn served_changes_beside_a_settle_replay_to_the_state() {
         })
     });
     assert!(took_over, "a created file took a revision file's path over");
-    // A settle that cleared a directory, which the checkpoint held to its committed one (C11c).
+    // A claim that turned its directory dirty and one that found it dirty, each held to its level.
+    for claimed in [true, false] {
+        assert!(
+            (runs.iter().flat_map(|run| &run.calls)).any(|call| {
+                std::ptr::eq(call.kind, &crate::harness::catalogue::SERVED_CLAIM)
+                    && call.outcome == Outcome::Done(Answer::Claimed(claimed))
+            }),
+            "no claim answered {claimed}"
+        );
+    }
+    // A settle that cleared a directory, which the checkpoint held to its committed one.
     assert!(
         (runs.iter().flat_map(|run| &run.calls)).any(|call| {
             std::ptr::eq(call.kind, &crate::harness::catalogue::SETTLE)
@@ -387,7 +397,8 @@ fn listings_beside_served_changes_of_their_directories_replay_to_the_state() {
         "no listing reader's change was refused through its absence"
     );
     // A search since a mark that found a node, the task's own create among them, one made stale
-    // by a reattach since the mark, and a mark found reattached, which the model held to the count.
+    // by a reattach since the mark, a mark found reattached and one found changed, which the model
+    // held to the count.
     let answered = |answered: fn(&Answer) -> bool| {
         (runs.iter().flat_map(|run| &run.calls))
             .any(|call| matches!(&call.outcome, Outcome::Answer(answer) if answered(answer)))
@@ -403,6 +414,10 @@ fn listings_beside_served_changes_of_their_directories_replay_to_the_state() {
     assert!(
         answered(|answer| *answer == Answer::Reattached(true)),
         "no mark was found reattached"
+    );
+    assert!(
+        answered(|answer| *answer == Answer::Unchanged(false)),
+        "no mark was found changed"
     );
     // A name read, a comparison by name and a path read answered, each held to its records.
     assert!(
@@ -432,6 +447,19 @@ fn listings_beside_served_changes_of_their_directories_replay_to_the_state() {
     assert!(
         collected_some(&runs),
         "no collection of the dirty paths collected one"
+    );
+}
+
+#[test]
+fn wide_lookup_index_beside_mutations_replays_to_the_state() {
+    let runs: Vec<Run> = [2, 6, 13]
+        .into_iter()
+        .map(|seed| replayed(Mix::WideLookup, seed))
+        .collect();
+    made(on_states(&runs), Mix::WideLookup.makes());
+    assert!(
+        runs.iter().any(|run| run.indexed_dirs > 0),
+        "wide-lookup runs must actually populate LookupIndex"
     );
 }
 

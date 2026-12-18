@@ -3,13 +3,18 @@
 mod growvec;
 mod heapbox;
 mod heapbuf;
+#[cfg(not(feature = "test-util"))]
+mod reap;
+#[cfg(feature = "test-util")]
+pub mod reap;
 mod rpmalloc;
 mod tracking;
 
 use std::alloc::GlobalAlloc;
 use std::alloc::Layout;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 pub use growvec::GrowChunk;
@@ -20,9 +25,16 @@ pub use growvec::GrowVecMemoryStats;
 pub use growvec::memory_stats;
 pub use heapbox::HeapBox;
 pub use heapbuf::HeapBuf;
+pub(crate) use reap::heap_reap_enabled;
+pub(crate) use reap::start_heap_reap;
+pub(crate) use reap::stop_heap_reap;
+pub(crate) use reap::thread_idle_begin;
+pub(crate) use reap::thread_idle_end;
 pub use rpmalloc::RpmallocGlobalStatistics;
 pub use rpmalloc::RpmallocHeapAllocator;
 pub use rpmalloc::RpmallocHeapStatistics;
+#[cfg(feature = "test-util")]
+pub use rpmalloc::on_next_heap_lock_wait;
 
 /// Function that allocates a block of memory with the given alignment and size.
 pub type LoreAllocFn = unsafe extern "C" fn(align: usize, size: usize) -> *mut std::ffi::c_void;
@@ -72,21 +84,24 @@ unsafe impl GlobalAlloc for ExternalAllocator {
 
 static EXTERN_ALLOCATOR: OnceLock<ExternalAllocator> = OnceLock::new();
 static SELECTED_ALLOCATOR: OnceLock<&'static (dyn GlobalAlloc + Sync)> = OnceLock::new();
+/// Whether [`SELECTED_ALLOCATOR`] is rpmalloc, set as it is selected.
+static RPMALLOC_SELECTED: AtomicBool = AtomicBool::new(false);
 static STANDARD_ALLOCATOR: std::alloc::System = std::alloc::System;
-/// The allocation tracking options in effect, any combination of [`tracking::COUNT`],
-/// [`tracking::TRACK`] and [`MEASURE`]. `tracking` in `LORE_ALLOCATOR` enables [`tracking::TRACK`]
-/// from the first allocation through the global allocator, unless an external allocator was set
-/// before it.
+/// The allocation tracking options in effect, any combination of [`tracking::TRACK`] and
+/// [`MEASURE`], with the number of [`AllocationCounting`] guards held in [`tracking::COUNT`].
+/// `tracking` in `LORE_ALLOCATOR` enables [`tracking::TRACK`] from the first allocation through
+/// the global allocator, unless an external allocator was set before it.
 ///
 /// The global allocator's paths test the whole word before any one option, so with none enabled an
 /// allocation, a free and a reallocation each spend one branch on tracking, whatever options exist.
-static TRACKING_ALLOCATIONS: AtomicU8 = AtomicU8::new(0);
+static TRACKING_ALLOCATIONS: AtomicU32 = AtomicU32::new(0);
 
 /// Tracking bit for counting the bytes held and their peak, which `LORE_MEMORY_STATS` sets. Counts
 /// what callers request through the global allocator, whichever allocator serves it, so it reports
 /// under rpmalloc as well, whose own statistics are compiled out of release builds. The `GrowVec`
 /// and node block heaps are allocated from directly, and [`memory_summary`] reports them apart.
-const MEASURE: u8 = 4;
+#[lore_macro::test_pub]
+const MEASURE: u32 = 2;
 static LIVE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PEAK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -133,6 +148,23 @@ fn measure_from_environment() {
     }
 }
 
+/// Whether `LORE_ALLOCATOR` selects the system allocator. Reads the environment without
+/// allocating, so that the global allocator's own choice can call it.
+pub(crate) fn system_allocator_selected() -> bool {
+    // SAFETY: both strings are NUL-terminated literals.
+    unsafe {
+        let allocator = libc::getenv(c"LORE_ALLOCATOR".as_ptr().cast());
+        !allocator.is_null() && !libc::strstr(allocator, c"system".as_ptr().cast()).is_null()
+    }
+}
+
+/// Whether rpmalloc is the global allocator. Selects the global allocator if no allocation has yet,
+/// so the answer never changes.
+fn rpmalloc_selected() -> bool {
+    SELECTED_ALLOCATOR.get_or_init(default_allocator);
+    RPMALLOC_SELECTED.load(Ordering::Relaxed)
+}
+
 fn default_allocator() -> &'static (dyn GlobalAlloc + Sync) {
     measure_from_environment();
     unsafe {
@@ -140,11 +172,12 @@ fn default_allocator() -> &'static (dyn GlobalAlloc + Sync) {
         if !allocator.is_null() && !libc::strstr(allocator, c"tracking".as_ptr().cast()).is_null() {
             TRACKING_ALLOCATIONS.fetch_or(tracking::TRACK, Ordering::Relaxed);
         }
-        if !allocator.is_null() && !libc::strstr(allocator, c"system".as_ptr().cast()).is_null() {
-            &STANDARD_ALLOCATOR
-        } else {
-            &rpmalloc::RPMALLOC_ALLOCATOR
-        }
+    }
+    if system_allocator_selected() {
+        &STANDARD_ALLOCATOR
+    } else {
+        RPMALLOC_SELECTED.store(true, Ordering::Relaxed);
+        &rpmalloc::RPMALLOC_ALLOCATOR
     }
 }
 
@@ -159,14 +192,10 @@ pub fn growvec_allocator() -> &'static (dyn GlobalAlloc + Sync) {
         if let Some(allocator) = EXTERN_ALLOCATOR.get() {
             return allocator as &'static (dyn GlobalAlloc + Sync);
         }
-        unsafe {
-            let allocator = libc::getenv(c"LORE_ALLOCATOR".as_ptr().cast());
-            if !allocator.is_null() && !libc::strstr(allocator, c"system".as_ptr().cast()).is_null()
-            {
-                &STANDARD_ALLOCATOR
-            } else {
-                RPMALLOC_HEAP_ALLOCATOR.get_or_init(RpmallocHeapAllocator::default)
-            }
+        if system_allocator_selected() {
+            &STANDARD_ALLOCATOR
+        } else {
+            RPMALLOC_HEAP_ALLOCATOR.get_or_init(RpmallocHeapAllocator::default)
         }
     })
 }
@@ -208,17 +237,13 @@ pub fn node_block_allocator() -> Option<&'static (dyn GlobalAlloc + Sync)> {
         if EXTERN_ALLOCATOR.get().is_some() {
             return None;
         }
-        unsafe {
-            let allocator = libc::getenv(c"LORE_ALLOCATOR".as_ptr().cast());
-            if !allocator.is_null() && !libc::strstr(allocator, c"system".as_ptr().cast()).is_null()
-            {
-                None
-            } else {
-                Some(
-                    NODE_BLOCK_HEAP_ALLOCATOR.get_or_init(RpmallocHeapAllocator::default)
-                        as &'static (dyn GlobalAlloc + Sync),
-                )
-            }
+        if system_allocator_selected() {
+            None
+        } else {
+            Some(
+                NODE_BLOCK_HEAP_ALLOCATOR.get_or_init(RpmallocHeapAllocator::default)
+                    as &'static (dyn GlobalAlloc + Sync),
+            )
         }
     })
 }
@@ -355,9 +380,14 @@ unsafe impl GlobalAlloc for LoreAllocator {
     }
 }
 
-pub use tracking::set_allocation_counting;
+pub use tracking::AllocationCounting;
+#[cfg(feature = "test-util")]
+pub use tracking::COUNTER;
+pub use tracking::count_allocations;
 pub use tracking::spawn_allocation_file_dump;
 pub use tracking::thread_allocation_count;
+#[cfg(feature = "test-util")]
+pub use tracking::track_alloc;
 
 #[global_allocator]
 static GLOBAL: LoreAllocator = LoreAllocator;

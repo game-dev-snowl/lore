@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use lore_revision::cluster::peer::Locality;
+use lore_revision::cluster::self_address::SelfAddress;
 use lore_revision::cluster::topology::Topology;
 use lore_server::topology::FixedTopologySettings;
 use lore_server::topology::PeerSettings;
@@ -25,7 +26,7 @@ fn test_fixed_topology_from_config() {
         ],
     };
 
-    let topology = FixedTopology::from_settings(&config);
+    let topology = FixedTopology::from_settings(&config, &other_self_address());
     assert!(!topology.supports_refresh_loop());
 }
 
@@ -35,7 +36,7 @@ fn test_fixed_topology_empty_peers_succeeds() {
     // (though perhaps not useful in practice)
     let config = FixedTopologySettings { peers: vec![] };
 
-    let _ = FixedTopology::from_settings(&config);
+    let _ = FixedTopology::from_settings(&config, &other_self_address());
 }
 
 #[tokio::test]
@@ -48,7 +49,7 @@ async fn test_fixed_topology_does_not_support_refresh_loop() {
         }],
     };
 
-    let topology = FixedTopology::from_settings(&config);
+    let topology = FixedTopology::from_settings(&config, &other_self_address());
 
     assert!(!topology.supports_refresh_loop());
 
@@ -73,7 +74,7 @@ async fn test_fixed_topology_subscribe_receives_peers_immediately() {
             },
         ],
     };
-    let topology = FixedTopology::from_settings(&config);
+    let topology = FixedTopology::from_settings(&config, &other_self_address());
 
     let mut receiver = topology.subscribe_to_peer_refreshes();
 
@@ -113,7 +114,7 @@ async fn test_fixed_topology_peer_info_format() {
             locality: Locality::SameRegion,
         }],
     };
-    let topology = FixedTopology::from_settings(&config);
+    let topology = FixedTopology::from_settings(&config, &other_self_address());
 
     let mut receiver = topology.subscribe_to_peer_refreshes();
 
@@ -143,7 +144,7 @@ async fn test_fixed_topology_multiple_subscribers() {
             locality: Locality::SameRegion,
         }],
     };
-    let topology = FixedTopology::from_settings(&config);
+    let topology = FixedTopology::from_settings(&config, &other_self_address());
 
     // Create multiple subscribers
     let mut receiver1 = topology.clone().subscribe_to_peer_refreshes();
@@ -161,4 +162,57 @@ async fn test_fixed_topology_multiple_subscribers() {
         }
         _ => panic!("Both receivers should receive peers"),
     }
+}
+
+/// A self address that no peer in these tests has.
+fn other_self_address() -> SelfAddress {
+    "self.example.com:41340"
+        .parse()
+        .expect("valid self address")
+}
+
+async fn subscribed_peers(
+    config: &FixedTopologySettings,
+    self_address: &SelfAddress,
+) -> Vec<(String, u16)> {
+    let mut receiver =
+        FixedTopology::from_settings(config, self_address).subscribe_to_peer_refreshes();
+    let peers = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+        .await
+        .expect("Timeout waiting for peers")
+        .expect("Broadcast receive error");
+    let mut endpoints: Vec<(String, u16)> = peers
+        .into_iter()
+        .map(|peer| (peer.address, peer.port))
+        .collect();
+    endpoints.sort();
+    endpoints
+}
+
+fn peer(address: &str, port: u16) -> PeerSettings {
+    PeerSettings {
+        address: address.to_string(),
+        port,
+        locality: Locality::SameRegion,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_fixed_topology_top_level_self_address_leaves_out_only_that_address_and_port() {
+    let config = FixedTopologySettings {
+        peers: vec![
+            peer("lore-0.lore", 41340),
+            peer("lore-1.lore", 41340),
+            peer("lore-1.lore", 41341),
+        ],
+    };
+    let self_address: SelfAddress = "lore-1.lore:41340".parse().expect("valid self address");
+
+    assert_eq!(
+        subscribed_peers(&config, &self_address).await,
+        vec![
+            ("lore-0.lore".to_string(), 41340),
+            ("lore-1.lore".to_string(), 41341)
+        ]
+    );
 }

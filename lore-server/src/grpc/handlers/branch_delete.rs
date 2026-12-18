@@ -8,6 +8,7 @@ use lore_proto::BranchDeleteResponse;
 use lore_revision::lore::BranchId;
 use lore_revision::notification::NotificationSender;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::no_link_traversal;
 use lore_telemetry::InstrumentProvider;
 use lore_telemetry::tracing::fields::BRANCH_ID;
 use tonic::Request;
@@ -21,11 +22,13 @@ use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::BranchWriteFollowUp;
 use crate::grpc::FilterSlowDownExt;
+use crate::grpc::check_request_cancelled;
 use crate::grpc::delete_branch_detached;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::hook_error_to_status;
+use crate::grpc::hook_user_agent;
 use crate::grpc::require_action;
 use crate::hooks::HookContext;
 use crate::hooks::HookDispatcher;
@@ -46,6 +49,7 @@ pub async fn handler(
     let repository_id = get_repository(request.metadata())?;
     let user_id = get_user_id(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
+    let user_agent = hook_user_agent(&request, hook_dispatcher, HookPoint::BranchDelete);
     let req = request.into_inner();
     let branch = BranchId::from(req.branch);
 
@@ -57,6 +61,7 @@ pub async fn handler(
         immutable_store,
         mutable_store,
         repository_id,
+        no_link_traversal(),
     ));
     LORE_CONTEXT
         .scope(execution, async move {
@@ -65,6 +70,7 @@ pub async fn handler(
                 .hook_point(HookPoint::BranchDelete)
                 .repository(repository_id)
                 .user(user_id)
+                .user_agent(user_agent)
                 .branch(branch)
                 .build();
 
@@ -73,6 +79,7 @@ pub async fn handler(
                 .await
                 .map_err(hook_error_to_status)?;
 
+            check_request_cancelled()?;
             match delete_branch_detached(
                 repository,
                 branch,

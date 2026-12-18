@@ -11,12 +11,14 @@ use lore_telemetry::InstrumentProvider;
 use lore_telemetry::METRICS_OPERATION_LATENCY_METRIC_NAME;
 use lore_telemetry::create_operation_context_attribute;
 use opentelemetry::KeyValue;
+use opentelemetry::metrics::Counter;
 use opentelemetry::metrics::Histogram;
 use tokio::select;
 use tracing::error;
 
 use crate::protocol::attribute_map::AttributeMap;
 use crate::quic::QuicService;
+use crate::quic::RESPONSE_DURATION_MS_BUCKETS;
 use crate::quic::SERVICE_LABEL_KEY;
 
 #[lore_macro::test_pub]
@@ -34,9 +36,31 @@ pub struct MessageFailure {
 }
 
 pub struct MessageHandling {
+    /// Time from the request's arrival until its response was ready to send.
     pub elapsed: Duration,
     pub opcode: u8,
     pub error_info: Option<MessageFailure>,
+    pub response: ResponseWrite,
+}
+
+/// How long sending one response took.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ResponseWrite {
+    /// Time from the response being queued for its stream's writer until the writer takes it.
+    pub queue: Duration,
+    /// Time from the writer taking the response until it is written in full, including waiting
+    /// behind the responses queued before it. The transport takes data only as the peer's
+    /// flow-control credit and its own send buffer allow, so this includes waiting for both.
+    pub write: Duration,
+    /// Bytes of the response, its header included.
+    pub bytes: usize,
+}
+
+impl ResponseWrite {
+    /// Whether waiting for the writer or writing took longer than `threshold`.
+    pub fn exceeds(&self, threshold: Duration) -> bool {
+        self.queue.max(self.write) > threshold
+    }
 }
 
 pub enum ServiceMetricEvent {
@@ -65,6 +89,9 @@ pub enum StreamMetricEvent {
     /// A stall exceeding [`CHUNK_STALL_REPORT_THRESHOLD`]. Reported as it happens, so that a
     /// stream blocking repeatedly is distinguishable from one that blocked once.
     ChunkStall(Duration),
+    /// The stream held more bytes or chunks not yet framed into messages than its cap, and its
+    /// connection was closed.
+    HeldOverCap,
     /// The stream has ended. Carries the peaks reached over its lifetime, which are accumulated by
     /// the sender rather than reported as they change.
     Finished {
@@ -123,6 +150,11 @@ impl StreamMetricSender {
         }
     }
 
+    /// Records that the stream went over its held bytes or held chunks cap.
+    pub fn held_over_cap(&self) {
+        self.send(StreamMetricEvent::HeldOverCap);
+    }
+
     fn send(&self, event: StreamMetricEvent) {
         let _ = self
             .sender
@@ -150,9 +182,12 @@ impl InstrumentProvider for StreamHandlerInstrumentProvider {
 
 struct StreamHandlerInstruments {
     latency_histogram: Histogram<f64>,
+    response_queue_histogram: Histogram<f64>,
+    response_write_histogram: Histogram<f64>,
     peak_pending_chunks_histogram: Histogram<u64>,
     peak_pending_chunk_stall_histogram: Histogram<u64>,
     pending_chunk_stall_histogram: Histogram<u64>,
+    held_over_cap_counter: Counter<u64>,
 }
 
 impl StreamHandlerInstruments {
@@ -166,6 +201,14 @@ impl StreamHandlerInstruments {
 
         Self {
             latency_histogram: provider.latency_histogram_ms(METRICS_OPERATION_LATENCY_METRIC_NAME),
+            response_queue_histogram: provider.latency_histogram_ms_with_boundaries(
+                "response.queue_duration",
+                RESPONSE_DURATION_MS_BUCKETS.to_vec(),
+            ),
+            response_write_histogram: provider.latency_histogram_ms_with_boundaries(
+                "response.write_duration",
+                RESPONSE_DURATION_MS_BUCKETS.to_vec(),
+            ),
             peak_pending_chunks_histogram: provider.length_histogram(
                 "stream.peak_pending_chunks",
                 vec![
@@ -181,6 +224,7 @@ impl StreamHandlerInstruments {
                 "stream.pending_chunk_stall_duration",
                 STALL_DURATION_BUCKETS.to_vec(),
             ),
+            held_over_cap_counter: provider.counter("stream.held_over_cap"),
         }
     }
 }
@@ -254,11 +298,19 @@ where
     }
 
     fn consume_message(&self, event: MessageHandling) {
+        let instruments = StreamHandlerInstruments::instance();
         let (labels, applicable) = self.message_labels(event.opcode, event.error_info.as_ref());
-
-        StreamHandlerInstruments::instance()
+        instruments
             .latency_histogram
             .record(event.elapsed.as_millis() as f64, &labels[..applicable]);
+        instruments.response_queue_histogram.record(
+            event.response.queue.as_secs_f64() * 1_000.,
+            &labels[..applicable],
+        );
+        instruments.response_write_histogram.record(
+            event.response.write.as_secs_f64() * 1_000.,
+            &labels[..applicable],
+        );
     }
 
     /// Labels a stream's distributions are recorded under.
@@ -281,6 +333,9 @@ where
             StreamMetricEvent::ChunkStall(stall) => instruments
                 .pending_chunk_stall_histogram
                 .record(stall.as_millis() as u64, &labels),
+            StreamMetricEvent::HeldOverCap => {
+                instruments.held_over_cap_counter.add(1, &labels);
+            }
             StreamMetricEvent::Finished {
                 peak_pending,
                 peak_stall_ms,

@@ -1,14 +1,20 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use futures::FutureExt as _;
+use futures::StreamExt;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
+use lore_transport::Connection;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::join;
 use tokio::task::JoinSet;
 
 use crate::MAX_CONCURRENT_TREE_TASKS;
@@ -16,40 +22,48 @@ use crate::branch;
 use crate::branch::push::PushProgress;
 use crate::branch::push::push_fragments;
 use crate::branch::push::push_query;
+use crate::branch::push::refusal_as_internal;
 use crate::change;
 use crate::change::FileAction;
+use crate::change::Flags;
 use crate::change::NodeChange;
+use crate::change::NodeChangeState;
 use crate::commit;
 use crate::commit::CommitOptions;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::find;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::with_operation;
+use crate::fs::realize;
+use crate::infer::ConflictMarkers;
 use crate::interface::LoreArray;
-use crate::interface::LoreError;
 use crate::interface::LoreEvent;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::link;
+use crate::link::Mount;
 use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
+use crate::lore::TypedBytes;
 use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_info;
 use crate::lore_trace;
 use crate::lore_warn;
+use crate::merge::TextConflict;
+use crate::merge::TextRules;
 use crate::metadata;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataInherit;
 use crate::node;
 use crate::node::Node;
 use crate::node::NodeBlock;
+use crate::node::NodeDelta;
 use crate::node::NodeFileMetadata;
 use crate::node::NodeFileMetadataBlock;
 use crate::node::NodeFlags;
@@ -60,7 +74,9 @@ use crate::node::ROOT_NODE;
 use crate::path::emit_path_ignore;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
+use crate::revision::CarriedFolder;
 use crate::revision::DiffResult;
+use crate::revision::LinkSettlement;
 use crate::revision::cherry_pick::LoreCherryPickAbortBeginEventData;
 use crate::revision::cherry_pick::LoreCherryPickAbortEndEventData;
 use crate::revision::cherry_pick::LoreCherryPickResolveFileEventData;
@@ -79,8 +95,11 @@ use crate::revision::sync::LoreRevisionSyncProgressEventData;
 use crate::stage;
 use crate::stage::StageError;
 use crate::state;
+use crate::state::FoundNode;
 use crate::state::LinkMergeEntry;
+use crate::state::LinkMergeResolution;
 use crate::state::LinkPin;
+use crate::state::LinkReference;
 use crate::state::Mark;
 use crate::state::NodeMapping;
 use crate::state::State;
@@ -89,9 +108,13 @@ use crate::util::path::RelativePathBuf;
 use crate::util::request_tracker::StoreRequestTracker;
 use crate::util::serde::u8_as_bool;
 
+mod carry;
+#[cfg(feature = "test-util")]
+pub use carry::test_util as carry_test_util;
+
 /// Data for the event sent when a branch merge starts.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeStartBeginEventData {
     /// The source branch being merged.
@@ -104,7 +127,7 @@ pub struct LoreBranchMergeStartBeginEventData {
 
 /// Data for the event sent when a branch merge finishes.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeStartEndEventData {
     /// Progress totals collected while applying the merge.
@@ -117,7 +140,7 @@ pub struct LoreBranchMergeStartEndEventData {
 
 /// Data for the event sent when a branch merge abort starts.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeAbortBeginEventData {
     /// The staged revision being discarded.
@@ -128,7 +151,9 @@ pub struct LoreBranchMergeAbortBeginEventData {
 
 /// Data for the event sent when a branch merge abort finishes.
 #[repr(C)]
-#[derive(Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeAbortEndEventData {
     /// Placeholder field. The event carries no payload.
@@ -137,7 +162,9 @@ pub struct LoreBranchMergeAbortEndEventData {
 
 /// Data for the event sent before files are merged into the working tree.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeIntoFileBeginEventData {
     /// The number of files to merge.
@@ -146,7 +173,9 @@ pub struct LoreBranchMergeIntoFileBeginEventData {
 
 /// Data for the event sent for each file merged into the working tree.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeIntoFileEventData {
     /// The path of the file.
@@ -168,7 +197,9 @@ pub struct LoreBranchMergeIntoFileEventData {
 
 /// Data for the event sent after files are merged into the working tree.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeIntoFileEndEventData {
     /// The number of files merged.
@@ -177,7 +208,9 @@ pub struct LoreBranchMergeIntoFileEndEventData {
 
 /// Data for the event sent before the merge synchronizes revisions.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeIntoSyncBeginEventData {
     /// The number of revisions to synchronize.
@@ -186,7 +219,9 @@ pub struct LoreBranchMergeIntoSyncBeginEventData {
 
 /// Data for the event sent after the merge synchronizes revisions.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeIntoSyncEndEventData {
     /// The number of revisions synchronized.
@@ -195,7 +230,7 @@ pub struct LoreBranchMergeIntoSyncEndEventData {
 
 /// Data for the event sent before the merge transfers fragments.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeIntoFragmentBeginEventData {
     /// The number of fragments to transfer.
@@ -204,7 +239,7 @@ pub struct LoreBranchMergeIntoFragmentBeginEventData {
 
 /// Data for the event sent as the merge transfers fragments.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeIntoFragmentProgressEventData {
     /// The number of fragments transferred so far.
@@ -215,7 +250,7 @@ pub struct LoreBranchMergeIntoFragmentProgressEventData {
 
 /// Data for the event sent after the merge transfers fragments.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeIntoFragmentEndEventData {
     /// The number of fragments transferred.
@@ -224,7 +259,9 @@ pub struct LoreBranchMergeIntoFragmentEndEventData {
 
 /// Data for the event sent for each revision merged into the working tree.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeIntoRevisionEventData {
     /// The revision merged.
@@ -235,7 +272,7 @@ pub struct LoreBranchMergeIntoRevisionEventData {
 
 /// Data for the event sent for each file the merge left in conflict.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeConflictFileEventData {
     /// The path of the conflicted file.
@@ -256,11 +293,13 @@ pub enum LinkMergeSkipReason {
     AlreadyAtSource = 2,
     /// Source and current revisions agree on every file — no synthetic merge needed.
     NoContentDivergence = 3,
+    /// A branch chose the link's pin rather than moving it by work, so its row merges instead.
+    PinChosen = 4,
 }
 
 /// Data for the event sent when a link is skipped during a merge.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeLinkSkippedEventData {
     /// The mount path of the skipped link.
@@ -271,9 +310,85 @@ pub struct LoreBranchMergeLinkSkippedEventData {
     pub reason: u8,
 }
 
+/// cbindgen:prefix-with-name
+/// cbindgen:rename-all=ScreamingSnakeCase
+#[repr(C)]
+/// Which side a divergent link row was settled to.
+#[derive(
+    Copy,
+    Clone,
+    PartialEq,
+    Debug,
+    Serialize,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum LoreLinkPinResolution {
+    /// The row this branch held.
+    Mine = 0,
+    /// The row the merged branch held.
+    Theirs = 1,
+}
+
+impl From<LoreLinkPinResolution> for LinkMergeResolution {
+    fn from(resolution: LoreLinkPinResolution) -> Self {
+        match resolution {
+            LoreLinkPinResolution::Mine => Self::Mine,
+            LoreLinkPinResolution::Theirs => Self::Theirs,
+        }
+    }
+}
+
+/// One side of a link row the two branches disagree on.
+#[repr(C)]
+#[derive(
+    Clone, PartialEq, Default, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct LoreLinkPinSideData {
+    /// The branch the row resolves to.
+    pub branch: BranchId,
+    /// The revision the row pins.
+    pub revision: Hash,
+    /// The row's flags: `1` where the link does not follow the parent's branches.
+    pub flags: u32,
+    /// The path in the linked repository the row mounts, empty when it cannot be read.
+    pub source_path: LoreString,
+    /// Message of the revision the row pins, empty when it cannot be read.
+    pub message: LoreString,
+}
+
+/// Data for the event sent when a link row diverges across a merge.
+#[repr(C)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LoreBranchMergeLinkPinConflictEventData {
+    /// The mount path of the divergent link.
+    pub link_path: LoreString,
+    /// The repository both sides point at.
+    pub repository: RepositoryId,
+    /// The row this branch holds.
+    pub mine: LoreLinkPinSideData,
+    /// The row the merged branch holds.
+    pub theirs: LoreLinkPinSideData,
+}
+
+/// Data for the event sent when a divergent link row is settled.
+#[repr(C)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LoreBranchMergeLinkPinResolvedEventData {
+    /// The mount path of the settled link.
+    pub link_path: LoreString,
+    /// The side the row was settled to.
+    pub resolution: LoreLinkPinResolution,
+}
+
 /// Data for the event sent when a file in a merge is marked unresolved.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeUnresolveFileEventData {
     /// The path of the file marked unresolved.
@@ -282,7 +397,7 @@ pub struct LoreBranchMergeUnresolveFileEventData {
 
 /// Data for the event sent when a revision in a merge is marked unresolved.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeUnresolveRevisionEventData {
     /// The repository of the revision marked unresolved.
@@ -293,7 +408,7 @@ pub struct LoreBranchMergeUnresolveRevisionEventData {
 
 /// Data for the event sent when a file in a merge is marked resolved.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeResolveFileEventData {
     /// The path of the file marked resolved.
@@ -302,7 +417,7 @@ pub struct LoreBranchMergeResolveFileEventData {
 
 /// Data for the event sent when a revision in a merge is marked resolved.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchMergeResolveRevisionEventData {
     /// The repository of the revision marked resolved.
@@ -313,6 +428,8 @@ pub struct LoreBranchMergeResolveRevisionEventData {
 
 #[error_set]
 pub enum MergeError {
+    Cancelled,
+    LinkPinsDiverge,
     NodeNotFound,
     LinkNotFound,
     NotFound,
@@ -359,31 +476,6 @@ pub enum MergeError {
     MissingIdentity,
 }
 
-impl EventError for MergeError {
-    fn translated(&self) -> LoreError {
-        match self {
-            MergeError::Disconnected(_) => LoreError::Connection,
-            MergeError::SlowDown(_) => LoreError::SlowDown,
-            MergeError::Oversized(_) => LoreError::Oversized,
-            MergeError::FileNotFound(_) => LoreError::FileNotFound,
-            MergeError::NotFound(_)
-            | MergeError::BranchNotFound(_)
-            | MergeError::LayerNotFound(_)
-            | MergeError::RevisionNotFound(_) => LoreError::NotFound,
-            MergeError::AddressNotFound(_) => LoreError::AddressNotFound,
-            MergeError::PayloadNotFound(_) => LoreError::PayloadNotFound,
-            MergeError::InvalidPath(_) | MergeError::InvalidArguments(_) => {
-                LoreError::InvalidArguments
-            }
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Controls which repositories participate in a merge operation.
 #[derive(Clone, Debug)]
 pub enum MergeScope {
@@ -410,19 +502,11 @@ pub struct MergeStartOptions {
 }
 
 /// The revisions a merge's three-way diff ran between, other than the target.
-#[derive(Clone, Copy)]
-pub struct MergeDiffEndpoints {
-    pub base: Hash,
-    pub source: Hash,
-}
-
 /// Result of merging a single repository (main or linked).
 pub struct MergeRepositoryResult {
     pub signature: Hash,
     pub has_conflicts: bool,
     pub state_staged: Arc<State>,
-    /// Endpoints for reconciling state the diff does not carry, such as link pins.
-    pub endpoints: MergeDiffEndpoints,
     /// Conflict-realization context: the 3-way merge inputs and the conflict
     /// pairs from the diff. Surfaced so `merge_start_all` can spell them from
     /// the link's mount and call `realize_conflicts` without re-running
@@ -432,7 +516,7 @@ pub struct MergeRepositoryResult {
 
 /// Inputs needed to materialise conflict markers and `.mine`/`.theirs`/
 /// `.base` sidecars on disk after a merge. Produced by `merge_repository`,
-/// consumed by `merge_start_all` after `stage_link_pin` has placed the
+/// consumed by [`realize_link_conflicts`] after `stage_link_pin` has placed the
 /// link's pre-merge content on disk.
 #[derive(Clone)]
 pub struct ConflictRealizeContext {
@@ -447,13 +531,26 @@ pub struct ConflictRealizeContext {
 /// A merge of one repository worked out from its branches, with nothing written yet.
 struct PreparedMerge {
     source: MergeSource,
-    /// The revision the merge starts from, at the path the working tree holds it.
-    current: NodeMapping,
+    /// The revision the merge starts from, at the path the working tree holds it. `None` where
+    /// the working tree does not hold it.
+    current: Option<NodeMapping>,
+    /// The staged state of the merge this one resumes, whose link pins name what the mounts of the
+    /// links merged on an earlier pass show.
+    resumed: Option<Arc<State>>,
     diff: PreparedDiff,
 }
 
+impl PreparedMerge {
+    /// Whether this is the merge `link` takes: from the revision it pins, on the branch it reads.
+    fn diffs_for(&self, link: &EligibleLink) -> bool {
+        (self.source.current_branch, self.source.current_signature)
+            == (link.read_branch, link.link_reference.signature)
+    }
+}
+
 /// The revisions a merge of one repository runs between.
-#[derive(Clone, Copy)]
+#[lore_macro::test_pub]
+#[derive(Clone, Copy, PartialEq)]
 struct MergeSource {
     source_branch: BranchId,
     current_branch: BranchId,
@@ -464,8 +561,8 @@ struct MergeSource {
 }
 
 /// Merges the latest of `source_branch` into `current_signature` on `current_branch`, checked
-/// against the working tree, and stages the result. `current` is the revision the merge starts
-/// from, at the path the working tree holds it.
+/// against the working tree, and stages the result, with the states of the merge's base and source.
+/// `current` is the revision the merge starts from, at the path the working tree holds it.
 #[allow(clippy::too_many_arguments)]
 async fn merge_repository(
     repository: Arc<RepositoryContext>,
@@ -475,7 +572,7 @@ async fn merge_repository(
     current_signature: Hash,
     current: NodeMapping,
     inherit: &MetadataInherit,
-) -> Result<MergeRepositoryResult, MergeError> {
+) -> Result<(MergeRepositoryResult, Arc<State>, Arc<State>), MergeError> {
     let source = resolve_merge_source(
         &repository,
         source_branch,
@@ -483,11 +580,41 @@ async fn merge_repository(
         current_signature,
     )
     .await?;
-    let merge = prepare_merge(repository.clone(), source, current).await?;
-    apply_prepared_merge(repository, token, merge, inherit).await
+    let state_current = current.state.clone();
+    let merge = prepare_merge(
+        repository.clone(),
+        source,
+        Some(current),
+        LinkSettlement::Rows,
+    )
+    .await?;
+    let (state_base, state_source) = tokio::try_join!(
+        state::State::deserialize(repository.clone(), merge.diff.base),
+        state::State::deserialize(repository.clone(), merge.diff.source),
+    )
+    .forward::<MergeError>("deserializing the merge's states")?;
+    let left_out = links_the_diff_replaces(&repository, &state_current, &merge.diff).await?;
+    check_link_pins(
+        &repository,
+        &state_current,
+        merge.source.current_branch,
+        (&state_base, &state_source),
+        (&left_out, &[]),
+        None,
+    )
+    .await?;
+    let merged = apply_prepared_merge(repository, token, merge, inherit).await?;
+    Ok((merged, state_base, state_source))
 }
 
 /// The revision of `source_branch` a merge into `current_signature` on `current_branch` takes in.
+///
+/// Where neither the local nor the remote latest of `source_branch` holds the other on its history,
+/// a merge into `source_branch` itself takes the remote latest, as the merge joins the two; a merge
+/// from another branch fails with [`MergeError::Divergent`]: neither latest is the one to take in.
+/// Where the walk of the remote latest's history fails to read a revision, the remote latest may
+/// hold the local latest, and a merge from another branch fails with that read's error.
+#[lore_macro::test_pub]
 async fn resolve_merge_source(
     repository: &Arc<RepositoryContext>,
     source_branch: BranchId,
@@ -503,13 +630,9 @@ async fn resolve_merge_source(
             .remote()
             .await
             .forward::<MergeError>("acquiring remote")?;
-        match branch::load_remote_latest(remote, repository.id, source_branch).await {
-            Ok(remote_latest) => Some(remote_latest),
-            Err(err) if err.is_branch_not_found() => None,
-            Err(err) => {
-                return Err(err).forward::<MergeError>("loading remote branch latest");
-            }
-        }
+        branch::remote_latest_if_present(remote, repository.id, source_branch)
+            .await
+            .forward::<MergeError>("loading remote branch latest")?
     } else {
         None
     };
@@ -532,84 +655,66 @@ async fn resolve_merge_source(
             .await
             .forward::<MergeError>("deserializing remote latest state")?;
 
-        // See if remote latest revision is ahead of local latest revision
-        if find::find_revision(
+        let held_by_remote = find::try_is_on_history(
             repository.clone(),
-            current_branch,
             state_remote.revision(),
-            false,
+            state_merge.revision(),
+            state_merge.revision_number(),
             None,
-            |state, _metadata| {
-                if state.revision() == state_merge.revision()
-                    || state.parent_other() == state_merge.revision()
-                {
-                    // Remote latest revision is ahead of local latest revision and no divergence, use it
-                    lore_debug!("Local LATEST found when iterating remote branch revisions");
-                    find::FindMatchResult::Match
-                } else if state.revision_number() < state_merge.revision_number() {
-                    // Divergence, the remote branch history passed the point
-                    // where local latest revision should have been found
-                    lore_debug!("Local LATEST is not found when iterating remote branch revisions");
-                    find::FindMatchResult::Abort
-                } else {
-                    find::FindMatchResult::Continue
-                }
-            },
+        )
+        .await;
+        if matches!(held_by_remote, Ok(true)) {
+            revision = latest_remote;
+        } else if !find::try_is_on_history(
+            repository.clone(),
+            state_merge.revision(),
+            state_remote.revision(),
+            state_remote.revision_number(),
+            None,
         )
         .await
-        .is_ok()
+        .forward::<MergeError>("locating divergent source revision")?
         {
-            // Use the remote latest as we found it to be ahead of local latest
+            if current_branch != source_branch {
+                held_by_remote.forward::<MergeError>(
+                    "checking whether the remote latest holds the local latest",
+                )?;
+                return Err(MergeError::from(Divergent)).forward_with::<MergeError, _>(|| {
+                    format!(
+                        "resolving the revision of branch {source_branch} to merge, where neither the local latest {revision} nor the remote latest {latest_remote} holds the other"
+                    )
+                });
+            }
             revision = latest_remote;
-        } else {
-            // See if local latest revision is ahead of remote latest revision
-            find::find_revision(
-                repository.clone(),
-                current_branch,
-                state_merge.revision(),
-                false,
-                None,
-                |state, _metadata| {
-                    if state.revision() == state_remote.revision()
-                        || state.parent_other() == state_remote.revision()
-                    {
-                        // Local latest revision is ahead of remote latest revision and no divergence, use it (already set)
-                        lore_debug!("Remote LATEST found when iterating local branch revisions");
-                        find::FindMatchResult::Match
-                    } else if state.revision_number() < state_remote.revision_number() {
-                        // Divergence, the local branch history passed the point where remote latest revision should
-                        // have been found. If the branch is the current branch we continue, as the merge
-                        // is to join the divergence. Otherwise we error out as we do not know which revision
-                        // to use in the merge.
-                        lore_debug!(
-                            "Remote LATEST is not found when iterating local branch revisions"
-                        );
-                        if current_branch == source_branch {
-                            revision = latest_remote;
-                            find::FindMatchResult::Match
-                        } else {
-                            find::FindMatchResult::Abort
-                        }
-                    } else {
-                        find::FindMatchResult::Continue
-                    }
-                },
-            )
-            .await
-            .forward::<MergeError>("locating divergent source revision")?;
         }
     }
 
-    let revision_number = {
-        let state = state::State::deserialize(repository.clone(), revision)
-            .await
-            .forward::<MergeError>("deserializing merge revision state")?;
-        state.revision_number()
-    };
+    merge_source_at(
+        repository,
+        source_branch,
+        revision,
+        current_branch,
+        current_signature,
+    )
+    .await
+}
 
+/// The merge of `revision` on `source_branch` into `current_signature` on `current_branch`.
+async fn merge_source_at(
+    repository: &Arc<RepositoryContext>,
+    source_branch: BranchId,
+    revision: Hash,
+    current_branch: BranchId,
+    current_signature: Hash,
+) -> Result<MergeSource, MergeError> {
     if current_branch == source_branch && current_signature == revision {
         return Err(MergeError::internal("Cannot merge a branch with itself"));
     }
+
+    let revision_number = state::State::deserialize(repository.clone(), revision)
+        .await
+        .forward::<MergeError>("deserializing merge revision state")?
+        .revision_number();
 
     Ok(MergeSource {
         source_branch,
@@ -620,16 +725,19 @@ async fn resolve_merge_source(
     })
 }
 
-/// Diff `source`'s revisions for a merge that starts from `current`.
+/// Diff `source`'s revisions for a merge that starts from `current`, leaving two links both sides
+/// put at one path to `link_settlement`: [`LinkSettlement::Rows`] where the merge settles each
+/// link's row.
 async fn prepare_merge(
     repository: Arc<RepositoryContext>,
     source: MergeSource,
-    current: NodeMapping,
+    current: Option<NodeMapping>,
+    link_settlement: LinkSettlement,
 ) -> Result<PreparedMerge, MergeError> {
     // Diff over the full tree. A view-scoped diff drops the other branch's
     // out-of-view changes and leaves this branch divergent from it.
     let diff = branch::diff3_collect_with_graft(
-        full_tree_context(&repository),
+        repository.to_full_tree_context(),
         source.source_branch,
         source.revision,
         source.current_branch,
@@ -640,120 +748,159 @@ async fn prepare_merge(
         // The view decides which subtrees are out of view. The walk stays
         // full-tree.
         Some(repository.filter.clone()),
+        link_settlement,
     )
     .await
     .forward::<MergeError>("running diff3 for merge")?;
 
+    let mut diff = prepare_diff(&repository, diff);
+    diff.changes_links |=
+        leave_unread_repins_to_rows(&repository, &mut diff.changes, &mut diff.conflicts)?;
+    refuse_unread_mount_conflicts(&repository, &diff.conflicts).await?;
     Ok(PreparedMerge {
         source,
-        diff: prepare_diff(&repository, diff),
+        diff,
         current,
+        resumed: None,
     })
 }
 
-/// Work out the merge of `source_branch` into `current_signature` and check it against the
-/// working copy, refusing it where a local modification would be overwritten.
-async fn check_merge(
+/// The merge of `pin`, a revision of `repository`, into `current_signature` on `current_branch`,
+/// from the branch `pin` was made on, whose history holds the merge base, with the state of `pin`.
+async fn merge_source_of_pin(
     repository: &Arc<RepositoryContext>,
-    source_branch: BranchId,
+    pin: Hash,
     current_branch: BranchId,
     current_signature: Hash,
-    current: NodeMapping,
+) -> Result<(MergeSource, Arc<State>), MergeError> {
+    let (state, source_branch) = pin_with_branch(repository, pin).await?;
+    let source = MergeSource {
+        source_branch,
+        current_branch,
+        revision: pin,
+        revision_number: state.revision_number(),
+        current_signature,
+    };
+    Ok((source, state))
+}
+
+/// Work out the merge `source` describes and check it against the working tree, refusing it where
+/// a local modification would be overwritten. `current` is the revision the merge starts from, at
+/// the path the working tree holds it, `None` where it holds none of it. `resumed` is the staged
+/// state of the merge it resumes.
+async fn check_merge(
+    repository: &Arc<RepositoryContext>,
+    source: MergeSource,
+    current: Option<NodeMapping>,
+    resumed: Option<Arc<State>>,
+    settlement: LinkSettlement,
 ) -> Result<PreparedMerge, MergeError> {
-    let source =
-        resolve_merge_source(repository, source_branch, current_branch, current_signature).await?;
-    let mut merge = prepare_merge(repository.clone(), source, current).await?;
-    with_operation(repository.file_system(), async |operation| {
-        let PreparedDiff {
-            changes, conflicts, ..
-        } = &mut merge.diff;
-        verify_diff_against_filesystem(
-            &operation,
-            repository,
-            &merge.current,
-            changes,
-            conflicts,
-            MergeType::BranchMerge,
-        )
-        .await?;
-        // Applying checks again where it writes; clearing what this check found lets that check
-        // settle it afresh.
-        for change in changes
-            .iter_mut()
-            .chain(conflicts.iter_mut().map(|(_, change_to)| change_to))
-        {
-            change
-                .flags
-                .remove(change::Flags::LocalMode | change::Flags::HoldsContent);
-        }
-        Ok::<_, MergeError>(())
-    })
+    let mut merge = prepare_merge(repository.clone(), source, None, settlement).await?;
+    merge.resumed = resumed;
+    let Some(current) = current else {
+        return Ok(merge);
+    };
+    let PreparedDiff {
+        changes, conflicts, ..
+    } = &mut merge.diff;
+    verify_working_tree(
+        repository,
+        &current,
+        merge.resumed.as_ref(),
+        changes,
+        conflicts,
+    )
     .await?;
+    merge.current = Some(current);
     Ok(merge)
 }
 
-/// Check the pins the main repository's merge carries onto links not merged in their own right
-/// against the working copy, refusing where a local modification would be overwritten.
-///
-/// The pins are carried after the main repository's merge is written. Its diff carries no pin, so
-/// `state_current` stands in for the merged state to work them out before, except at a link the
-/// diff replaces, which lands with the tree rather than as a carried pin.
-async fn check_link_pins(
+/// The nodes of the links of `state_current` that `diff` replaces, which land with the tree rather
+/// than as a carried pin.
+async fn links_the_diff_replaces(
     repository: &Arc<RepositoryContext>,
     state_current: &Arc<State>,
     diff: &PreparedDiff,
-    merged_nodes: &[NodeID],
-) -> Result<(), MergeError> {
-    let replaced: std::collections::HashSet<&str> = diff
+) -> Result<Vec<NodeID>, MergeError> {
+    let replaced: HashSet<&str> = diff
         .changes
         .iter()
         .chain(diff.conflicts.iter().map(|(_, change_to)| change_to))
         .filter(|change| change.from.is_link() || change.to.is_link())
         .map(|change| change.path().as_lowercase_str())
         .collect();
-    let mut left_out = merged_nodes.to_vec();
-    if !replaced.is_empty() {
-        let link_list = state_current
-            .link_list(repository.clone())
+    let mut nodes = Vec::new();
+    if replaced.is_empty() {
+        return Ok(nodes);
+    }
+    let link_list = state_current
+        .link_list(repository.clone())
+        .await
+        .forward::<MergeError>("listing links")?;
+    for link_reference in &link_list {
+        let link_path = state_current
+            .node_path(repository.clone(), link_reference.local_node)
             .await
-            .forward::<MergeError>("listing links")?;
-        for link_reference in &link_list {
-            let link_path = state_current
-                .node_path(repository.clone(), link_reference.local_node)
-                .await
-                .forward::<MergeError>("resolving link node path")?;
-            if replaced.contains(link_path.to_lowercase().as_str()) {
-                left_out.push(link_reference.local_node);
-            }
+            .forward::<MergeError>("resolving link node path")?;
+        if replaced.contains(link_path.to_lowercase().as_str()) {
+            nodes.push(link_reference.local_node);
         }
     }
+    Ok(nodes)
+}
 
-    let (state_base, state_source) = tokio::try_join!(
-        state::State::deserialize(repository.clone(), diff.base),
-        state::State::deserialize(repository.clone(), diff.source),
-    )
-    .forward::<MergeError>("deserializing diff endpoint states")?;
-    let planned = link::classify_link_pins_before_merge(
+/// Check the pins a repository's merge carries onto links not merged in their own right against
+/// the working tree, which materializes the repository at `mount`, refusing where a local
+/// modification would be overwritten. `left_out` names the links the merge carries no pin to.
+/// Returns the rows both sides moved, which the merge carries no pin to either, and whether it
+/// carries a pin.
+///
+/// The pins are carried after the repository's merge is written. Its diff carries no pin, so
+/// `state_current` stands in for the merged state to work them out before.
+async fn check_link_pins(
+    repository: &Arc<RepositoryContext>,
+    state_current: &Arc<State>,
+    current_branch: BranchId,
+    (state_base, state_source): (&Arc<State>, &Arc<State>),
+    (left_out, chosen): (&[NodeID], &[NodeID]),
+    mount: Option<&Mount>,
+) -> Result<(Vec<link::LinkPinConflict>, bool), MergeError> {
+    let link::LinkPinClassification {
+        mut planned,
+        conflicts,
+    } = link::classify_link_pins_before_merge(
         repository.clone(),
         state_current,
-        &state_source,
-        link::LinkPinResolution::ThreeWay(state_base),
-        &left_out,
+        current_branch,
+        state_source,
+        link::LinkPinResolution::ThreeWay(state_base.clone()),
+        left_out,
+        chosen,
     )
     .await
     .forward::<MergeError>("comparing link pins with the merged branch")?;
-    if planned.is_empty() {
-        return Ok(());
+    let carries = !planned.is_empty();
+    let Some(mount) = mount else {
+        return Ok((conflicts, carries));
+    };
+    planned.retain_mut(|planned| {
+        mount
+            .spell_str(&planned.link_path)
+            .map(|path| planned.link_path = path.to_string())
+            .is_some()
+    });
+    if !planned.is_empty() {
+        with_operation(repository.file_system(), async |operation| {
+            link::verify_link_pins(&operation, repository, &planned)
+                .await
+                .forward::<MergeError>("checking link pins against the working tree")
+        })
+        .await?;
     }
-    with_operation(repository.file_system(), async |operation| {
-        link::verify_link_pins(&operation, repository, &planned)
-            .await
-            .forward::<MergeError>("checking link pins against the working copy")
-    })
-    .await
+    Ok((conflicts, carries))
 }
 
-/// Apply `merge` over the working copy and store its staged state.
+/// Apply `merge` over the working tree and store its staged state.
 async fn apply_prepared_merge(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -770,6 +917,7 @@ async fn apply_prepared_merge(
                 ..
             },
         current,
+        resumed,
         diff,
     } = merge;
 
@@ -796,6 +944,7 @@ async fn apply_prepared_merge(
         token,
         diff,
         current,
+        resumed,
         MergeType::BranchMerge,
         // If this merge is reconciling a remote LATEST with local LATEST of a branch
         // reverse the parent order in order to keep the remote history as the main
@@ -849,10 +998,6 @@ async fn apply_prepared_merge(
         signature,
         has_conflicts,
         state_staged,
-        endpoints: MergeDiffEndpoints {
-            base: diff_base,
-            source: diff_source,
-        },
         conflict_context,
     })
 }
@@ -864,6 +1009,7 @@ pub async fn merge_start(
     branch: BranchId,
     options: MergeStartOptions,
 ) -> Result<Hash, MergeError> {
+    let _kept = execution_context().keep_remote_branches();
     let (state_current, state_staged_opt, current_branch) =
         State::deserialize_current_and_staged(repository.clone())
             .await
@@ -880,16 +1026,16 @@ pub async fn merge_start(
             let state = state_staged_opt.unwrap_or_else(|| state_current.clone());
             validate_merge_in_progress(repository.clone()).await?;
             if !has_staged {
-                // No pre-existing staged state — set parent_self so the new staged
-                // state knows its parent for commit.
-                state.set_parent_self(state_current.revision());
+                // No pre-existing staged state: the new one stages on the current revision,
+                // whose second parent and metadata stay with it.
+                state.reparent_onto(state_current.revision());
             }
             merge_start_link(
-                repository,
+                NodeMapping::root(repository, state),
                 token,
                 branch,
                 options,
-                state,
+                state_current,
                 current_branch,
                 link_path,
             )
@@ -908,19 +1054,22 @@ pub async fn merge_start(
             )
             .await?;
             validate_merge_in_progress(repository.clone()).await?;
-            let MergeRepositoryResult {
-                mut signature,
-                has_conflicts,
-                state_staged,
-                endpoints,
-                ..
-            } = merge_repository(
+            let (
+                MergeRepositoryResult {
+                    mut signature,
+                    has_conflicts,
+                    state_staged,
+                    ..
+                },
+                state_base,
+                state_source,
+            ) = merge_repository(
                 repository.clone(),
                 token,
                 branch,
                 current_branch,
                 state_current.revision(),
-                NodeMapping::root(repository.clone(), state_current),
+                NodeMapping::root(repository.clone(), state_current.clone()),
                 &options.inherit_metadata,
             )
             .await?;
@@ -930,23 +1079,38 @@ pub async fn merge_start(
             // The parent's link list is parent state, so `--ignore-links` skips
             // merging the linked repositories, not the comparison. Carrying a
             // row would realize linked content, which the flag does suppress.
-            let state_base = state::State::deserialize(repository.clone(), endpoints.base)
-                .await
-                .forward::<MergeError>("deserializing diff base state")?;
-            let state_source = state::State::deserialize(repository.clone(), endpoints.source)
-                .await
-                .forward::<MergeError>("deserializing diff source state")?;
-            link::classify_link_pins(
+            warn_of_unmerged_links(&repository, &state_current, &state_base, &state_source).await?;
+            let classification = link::classify_link_pins(
                 repository.clone(),
                 &state_staged,
+                current_branch,
                 &state_source,
                 link::LinkPinResolution::ThreeWay(state_base),
-                &[],
+                (&[], &[]),
             )
             .await
             .forward::<MergeError>("comparing link pins")?;
+            let unresolved_pins = !classification.conflicts.is_empty();
+            send_link_pin_conflicts(&repository, current_branch, &classification.conflicts).await;
 
-            if !has_conflicts && !dry_run && !options.no_commit {
+            if unresolved_pins && !dry_run {
+                record_link_merge_state(
+                    repository.clone(),
+                    &state_staged,
+                    &[],
+                    &classification.conflicts,
+                )
+                .await?;
+                signature = state_staged
+                    .serialize(repository.clone(), token)
+                    .await
+                    .forward::<MergeError>("serializing staged state")?;
+                crate::instance::store_staged_anchor(&repository, signature)
+                    .await
+                    .forward::<MergeError>("storing staged anchor")?;
+            }
+
+            if !has_conflicts && !unresolved_pins && !dry_run && !options.no_commit {
                 signature = auto_commit_merge(repository, token, options).await?;
             }
 
@@ -968,7 +1132,9 @@ pub async fn merge_start(
                     if entries.is_empty() {
                         return Err(MergeError::internal("Cannot merge with staged state"));
                     }
-                    true
+                    // A divergent row is outstanding work, not a link a prior
+                    // pass merged, so it does not make this state resumable.
+                    entries.iter().any(|entry| !entry.is_conflict())
                 } else {
                     false
                 }
@@ -1009,37 +1175,69 @@ pub async fn merge_start(
     }
 }
 
-/// Merge a specific linked repository only (`MergeScope::Link`).
+/// Merge a specific linked repository, with the links nested in it (`MergeScope::Link`).
+///
+/// The merge's pin is staged in the state of the repository holding the link, and each repository
+/// on the way to it pins the staged state of the next. Each of these records a rollback row for
+/// the link it repins, so abort and commit reach the merge level by level. `root` is the staged
+/// state of the instance's own repository the merge starts from.
 async fn merge_start_link(
-    repository: Arc<RepositoryContext>,
+    root: NodeMapping,
     token: &RepositoryWriteToken,
     branch: BranchId,
     options: MergeStartOptions,
-    state: Arc<State>,
+    state_current: Arc<State>,
     current_branch: BranchId,
     link_path: String,
 ) -> Result<Hash, MergeError> {
-    let link_path_rel = RelativePath::from_str(&link_path)
-        .internal_with(|| format!("link not found: {link_path}"))?;
+    let not_found = || format!("link not found: {link_path}");
+    let link_path_rel = RelativePath::from_str(&link_path).internal_with(not_found)?;
+    let NodeMapping {
+        repository, state, ..
+    } = root.clone();
 
-    let link::ResolvedLink {
+    let chain =
+        link::resolve_link_chain(root, state_current, link_path_rel.clone(), current_branch)
+            .await
+            .forward_with::<MergeError, _>(|| format!("resolving the links holding {link_path}"))?;
+    refuse_chain_through_shared_mounts(&chain, &link_path_rel).await?;
+    let HeldLink {
+        link_path: holder_path,
+        mount,
         link_node,
         link_context,
         link_reference,
-        ..
-    } = link::resolve_link_at_path(&state, repository.clone(), &link_path)
+    } = held_link(&chain, link_path_rel)
         .await
-        .forward_with::<MergeError, _>(|| format!("link not found: {link_path}"))?;
+        .forward_with::<MergeError, _>(not_found)?;
+    let NodeMapping {
+        repository: holder,
+        state: holder_state,
+        ..
+    } = &chain.innermost;
 
+    let owner_branch = chain.owner_branch(current_branch);
+    let eligible_link =
+        |link_path: String, mount, link_node, row: state::LinkReference, read| EligibleLink {
+            link_path,
+            mount,
+            link_node,
+            link_context: link_context.clone(),
+            link_reference: row,
+            resolved_branch: row.resolve_branch(owner_branch),
+            read_branch: branch::row_read_branch(&row, owner_branch, read),
+        };
     match link::check_link_merge_eligible(&link_context, &link_reference, branch).await {
         link::LinkMergeEligibility::Eligible => {}
         link::LinkMergeEligibility::Skip => {
-            event::LoreEvent::BranchMergeLinkSkipped(LoreBranchMergeLinkSkippedEventData {
-                link_path: LoreString::from(link_path.as_str()),
-                repository: link_context.id,
-                reason: LinkMergeSkipReason::Inaccessible as u8,
-            })
-            .send();
+            let skipped = eligible_link(
+                holder_path.to_string(),
+                Some(mount),
+                link_node,
+                link_reference,
+                &HashMap::new(),
+            );
+            skip_link(&skipped, LinkMergeSkipReason::Inaccessible);
             return Ok(state.revision());
         }
         link::LinkMergeEligibility::AutoFollowDisabled => {
@@ -1048,77 +1246,130 @@ async fn merge_start_link(
             )));
         }
     }
-
-    let link_branch = link_reference.resolve_branch(current_branch);
-
-    // Avoid creating a synthetic merge revision when one side is simply
-    // ahead. Mirrors `merge_start_all` so `--link <path>` and the default
-    // merge behave consistently.
-    let mut source_latest = branch::load_latest(link_context.clone(), branch)
-        .await
-        .ok()
-        .unwrap_or_default();
-    if let Ok(remote) = link_context.remote().await
-        && let Ok(remote_latest) = branch::load_remote_latest(remote, link_context.id, branch).await
-        && (source_latest.is_zero() || remote_latest != source_latest)
-    {
-        source_latest = remote_latest;
+    if link_reference.foreign_branch(owner_branch).is_some() {
+        return Err(NotSupported {
+            operation: format!(
+                "merging the link at {link_path} alone, which is pinned to a revision of another \
+                 branch rather than following this one. Merge the branch whole to settle its pin"
+            ),
+        }
+        .into());
     }
-    if !source_latest.is_zero()
-        && !link::link_has_content_divergence(
-            &link_context,
-            branch,
-            source_latest,
-            link_branch,
-            link_reference.signature,
-        )
-        .await
-    {
-        lore_debug!(
-            "Skipping link merge at {link_path} — no content divergence between source and current"
-        );
-        event::LoreEvent::BranchMergeLinkSkipped(LoreBranchMergeLinkSkippedEventData {
-            link_path: LoreString::from(link_path.as_str()),
-            repository: link_context.id,
-            reason: LinkMergeSkipReason::NoContentDivergence as u8,
-        })
-        .send();
-        return Ok(state.revision());
-    }
-
-    // Deserialize the link's current state to use as the merge base
-    let link_state = state::State::deserialize(link_context.clone(), link_reference.signature)
-        .await
-        .forward::<MergeError>("deserializing link state")?;
-
-    // Save pre-merge snapshot for rollback
-    let link_merge_entry = LinkMergeEntry {
-        local_node: link_reference.local_node,
-        reserved: 0,
-        base: link_reference,
-    };
-
-    // Merge the linked repository
-    let result = merge_repository(
-        link_context.clone(),
-        token,
-        branch,
-        link_branch,
-        link_reference.signature,
-        NodeMapping {
-            repository: link_context.clone(),
-            state: link_state,
-            path: link_path_rel.clone(),
-            node: link_node.child,
-        },
-        &options.inherit_metadata,
+    let holder_ids: Vec<RepositoryId> = chain
+        .holders()
+        .map(|(repository, _)| repository.id)
+        .collect();
+    let link_path_held = holder_path.to_string();
+    let siblings = sibling_rows(holder, holder_state, &link_reference, &link_path_held).await?;
+    let holder_mount = Mount::of_link(
+        holder,
+        holder_state,
+        chain.innermost.node,
+        chain.innermost.path.clone(),
     )
     .await
-    .forward_with::<MergeError, _>(|| format!("merging link {link_path}"))?;
-
+    .forward::<MergeError>("resolving the path the repository holding the link exposes")?;
+    let sibling_mounts: Vec<Option<RelativePath>> = siblings
+        .iter()
+        .map(|(_, path, _)| holder_mount.spell(path))
+        .collect();
+    if let Some(((_, path, _), _)) = siblings
+        .iter()
+        .zip(&sibling_mounts)
+        .find(|(_, mount)| mount.is_none())
+    {
+        return Err(unheld_sibling(
+            ("merging", "Merge"),
+            &link_path,
+            path.as_ref(),
+        ));
+    }
+    let tracking =
+        link_reference.is_tracking() || siblings.iter().any(|(row, _, _)| row.is_tracking());
+    let following = if tracking {
+        branch::following_read_branches(holder, owner_branch, [&link_context])
+            .await
+            .forward_with::<MergeError, _>(|| {
+                format!("reading the branch of the link at {link_path}")
+            })?
+    } else {
+        HashMap::new()
+    };
+    let mut eligible = vec![eligible_link(
+        link_path_held,
+        Some(mount),
+        link_node,
+        link_reference,
+        &following,
+    )];
+    for ((row, path, node), mount) in siblings.iter().zip(sibling_mounts) {
+        eligible.push(eligible_link(
+            path.to_string(),
+            mount,
+            *node,
+            *row,
+            &following,
+        ));
+    }
+    let mut reached = FirstReaches::new();
     let dry_run = execution_context().globals().dry_run();
+    let scope = carry::CarryScope::new(
+        repository.clone(),
+        (state.clone(), None),
+        (branch, Some(link_context.id)),
+        dry_run,
+    );
+    let Some(planned) = plan_link_merges(
+        eligible,
+        &HashMap::new(),
+        branch,
+        &holder_ids,
+        &mut reached,
+        LinkCheck::WorkingTree(&scope),
+    )
+    .await?
+    .into_iter()
+    .next() else {
+        return Ok(state.revision());
+    };
+
+    let Some(WrittenLink {
+        signature: link_signature,
+        outcome,
+        ..
+    }) = write_link_merge(
+        MergeWrite {
+            token,
+            inherit: &options.inherit_metadata,
+            dry_run,
+        },
+        planned,
+        &mut reached,
+    )
+    .await?
+    else {
+        return Ok(state.revision());
+    };
     if dry_run {
         return Ok(state.revision());
+    }
+
+    // Each row is read before the repins below move it off its pre-merge pin.
+    let mut rollback_rows = futures::future::try_join_all(chain.levels.iter().map(|level| {
+        level.state.link_find(
+            level.repository.clone(),
+            level.child_repository_id,
+            level.link_node_id,
+        )
+    }))
+    .await
+    .forward::<MergeError>("reading the links holding the link")?;
+    rollback_rows.push(link_reference);
+    for ((repository, state), row) in chain.holders().zip(rollback_rows) {
+        add_rollback_row(repository, state, row).await?;
+    }
+    for (sibling, _, _) in &siblings {
+        add_rollback_row(holder, holder_state, *sibling).await?;
     }
 
     // The staged link state has revision_number=0; the eventual `lore
@@ -1129,24 +1380,50 @@ async fn merge_start_link(
     // Pass the raw branch value (not `link_branch`) to preserve the
     // implicit-branch convention where zero means "follow parent".
     link::stage_link_pin(
-        repository.clone(),
-        &state,
+        holder.clone(),
+        holder_state,
         &link_context,
-        link_path_rel,
+        holder_path,
         link_node,
         link_reference.signature,
-        result.signature,
+        link_signature,
         link_reference.branch,
         link::LinkMountSource::SamePath,
-        link::LinkPinRealize::WorkingTree,
+        chain.innermost_realize(),
     )
     .await
     .forward_with::<MergeError, _>(|| format!("staging link pin for {link_path}"))?;
-
-    state
-        .serialize_link_merge_state(repository.clone(), &[link_merge_entry])
+    for (sibling, sibling_path, sibling_node) in siblings {
+        link::stage_link_pin(
+            holder.clone(),
+            holder_state,
+            &link_context,
+            sibling_path.clone(),
+            sibling_node,
+            sibling.signature,
+            link_signature,
+            sibling.branch,
+            link::LinkMountSource::SamePath,
+            chain.innermost_realize(),
+        )
         .await
-        .forward::<MergeError>("serializing link merge state")?;
+        .forward_with::<MergeError, _>(|| format!("staging link pin for {sibling_path}"))?;
+    }
+    link::propagate_link_chain(&chain, token, link::LinkPinRealize::WorkingTree)
+        .await
+        .forward_with::<MergeError, _>(|| format!("staging the links holding {link_path}"))?;
+    // The markers are written over what the pin changes realized at each mount.
+    LandedConflicts(
+        conflicts_at_every_mount(
+            (&repository, &state),
+            outcome.pending_conflicts,
+            &reached,
+            &holder_ids,
+        )
+        .await?,
+    )
+    .realize()
+    .await?;
 
     // Don't set merge parents/flags here — the parent repo is not being
     // merged, only the link pin is updated. Keeping the staged state as a
@@ -1156,7 +1433,8 @@ async fn merge_start_link(
     // For a conflicted link merge we DO need the merge flags so
     // `merge resolve` / `merge abort` recognise an in-progress merge via
     // `is_merge_or_cherry_pick_or_revert()`.
-    if result.has_conflicts {
+    let has_conflicts = outcome.has_conflicts || outcome.unresolved_pins;
+    if has_conflicts {
         state.set_merge_conflict();
     }
 
@@ -1168,30 +1446,325 @@ async fn merge_start_link(
     crate::instance::store_staged_anchor(&repository, signature)
         .await
         .forward::<MergeError>("storing staged anchor")?;
+    create_nested_branches(&outcome.missing_branches, branch).await?;
 
     // Auto-commit if no conflicts
-    if !result.has_conflicts && !options.no_commit {
+    if !has_conflicts && !options.no_commit {
         return auto_commit_merge(repository, token, options).await;
     }
 
     Ok(signature)
 }
 
-/// A link the parent merge will operate on after eligibility checks pass.
+/// Refuses `chain`, the links holding the link at `link_path`, where a repository on the way is
+/// mounted several times in the repository holding it: repinning the chain's mount alone would
+/// leave its other mounts at the revision it pinned before.
+async fn refuse_chain_through_shared_mounts(
+    chain: &link::ResolvedLinkChain,
+    link_path: &RelativePath,
+) -> Result<(), MergeError> {
+    for level in &chain.levels {
+        let rows = level
+            .state
+            .link_list(level.repository.clone())
+            .await
+            .forward::<MergeError>("listing the links of a repository holding the link")?;
+        if rows
+            .iter()
+            .filter(|row| row.repository == level.child_repository_id)
+            .nth(1)
+            .is_some()
+        {
+            return Err(NotSupported {
+                operation: format!(
+                    "acting on the merge of the link at {link_path} alone through {}, whose \
+                     repository is mounted several times. Merge or abort every link instead",
+                    level.mount
+                ),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// The other links of `holder_state` to `link`'s repository, at `link_path`, with their paths in
+/// `holder` and their nodes, which one merge of the repository pins alike. Refuses one pinning
+/// another revision, as merging every link does.
+async fn sibling_rows(
+    holder: &Arc<RepositoryContext>,
+    holder_state: &Arc<State>,
+    link: &state::LinkReference,
+    link_path: &str,
+) -> Result<Vec<(state::LinkReference, RelativePath, Node)>, MergeError> {
+    let rows = holder_state
+        .link_list(holder.clone())
+        .await
+        .forward::<MergeError>("listing the links of the repository holding the link")?;
+    let mut siblings = Vec::new();
+    for row in rows
+        .into_iter()
+        .filter(|row| row.repository == link.repository && row.local_node != link.local_node)
+    {
+        let (path, node) = tokio::try_join!(
+            holder_state.node_path(holder.clone(), row.local_node),
+            holder_state.node(holder.clone(), row.local_node),
+        )
+        .forward::<MergeError>("reading a link to the same repository")?;
+        if row.signature != link.signature {
+            return Err(pinned_differently(link.repository, link_path, &path));
+        }
+        let Ok(path) = RelativePath::from_str(&path);
+        siblings.push((row, path, node));
+    }
+    Ok(siblings)
+}
+
+/// A link a merge will operate on after eligibility checks pass.
+#[derive(Clone)]
 struct EligibleLink {
+    /// The link's path in the repository holding it.
     link_path: String,
+    /// Where the working tree materializes the link, `None` where it materializes nothing of it.
+    mount: Option<RelativePath>,
     link_node: Node,
     link_context: Arc<RepositoryContext>,
     link_reference: state::LinkReference,
     resolved_branch: BranchId,
+    /// The branch its repository is merged on ([`branch::row_read_branch`]).
+    read_branch: BranchId,
 }
 
-/// A link merge checked against the working copy, waiting to be written.
-struct PlannedLinkMerge<'a> {
-    eligible: &'a EligibleLink,
+impl EligibleLink {
+    /// The path the merge reports the link at.
+    fn shown_path(&self) -> &str {
+        self.mount
+            .as_ref()
+            .map_or(self.link_path.as_str(), |mount| mount.as_str())
+    }
+}
+
+/// A link merge checked against the working tree, waiting to be written.
+struct PlannedLinkMerge {
+    eligible: EligibleLink,
+    /// `None` where a link planned before reaches the same repository, whose merge this link is
+    /// pinned at.
+    own: Option<OwnLinkMerge>,
+}
+
+/// The merge a link's repository takes in its own right.
+struct OwnLinkMerge {
     source: MergeSource,
-    /// The revision the merge starts from, at the path the working tree holds it.
-    current: NodeMapping,
+    /// The revision the merge starts from, at the path the working tree holds it. `None` where
+    /// the working tree holds none of it.
+    current: Option<NodeMapping>,
+    /// `None` where neither side of the merge holds a link, or the link is `MAX_LINK_DEPTH` deep.
+    nested: Option<NestedLinkMerges>,
+}
+
+/// Each linked repository a merge reaches, as the first link reaching it pins it, so that a
+/// repository several links reach is merged once.
+type FirstReaches = HashMap<RepositoryId, FirstReach>;
+
+/// A linked repository as the first link reaching it pins it.
+struct FirstReach {
+    /// The path the link is reported at.
+    link_path: String,
+    /// The repository holding the link, `None` for one the merged branch brings in.
+    holder: Option<RepositoryId>,
+    signature: Hash,
+    branch: BranchId,
+    /// Why the link takes no merge, where it takes none.
+    skipped: Option<LinkMergeSkipReason>,
+    /// For a link whose pin a branch chose, the pin a link the merged branch adds to its repository
+    /// lands at, where it can land.
+    lands: Option<Hash>,
+    /// Whether its merge can conflict: in it, in a merge nested in it, in a pin both sides moved
+    /// there, or in the merge of a link it brings in.
+    conflicts: bool,
+    /// Whether a later link reaches it too.
+    shared: bool,
+    /// Whether it is a repository a link the merged branch adds reaches, merged as that brings it
+    /// in, which a link planned later doesn't share.
+    brought_in: bool,
+    /// The staged revision of its merge, once written.
+    merged: Option<Hash>,
+    /// The conflicts of its merge, once written, to mark at each mount pinning it.
+    conflict: Option<ConflictRealizeContext>,
+}
+
+impl FirstReach {
+    fn of(link: &EligibleLink, holder: RepositoryId, skipped: Option<LinkMergeSkipReason>) -> Self {
+        Self {
+            link_path: link.shown_path().to_owned(),
+            holder: Some(holder),
+            signature: link.link_reference.signature,
+            branch: link.resolved_branch,
+            skipped,
+            lands: None,
+            conflicts: false,
+            shared: false,
+            brought_in: false,
+            merged: None,
+            conflict: None,
+        }
+    }
+
+    /// A repository the merged branch brings in at `link_path`, merged in its own right.
+    fn brought_in(link_path: String) -> Self {
+        Self {
+            link_path,
+            holder: None,
+            signature: Hash::default(),
+            branch: BranchId::default(),
+            skipped: None,
+            lands: None,
+            conflicts: true,
+            shared: false,
+            brought_in: true,
+            merged: None,
+            conflict: None,
+        }
+    }
+
+    /// `merged`, a link of `holder` merged on an earlier pass of a merge on `current_branch`.
+    fn resumed(merged: &MergedLink, holder: RepositoryId, current_branch: BranchId) -> Self {
+        Self {
+            link_path: merged.link_path.clone(),
+            holder: Some(holder),
+            signature: merged.link_reference.signature,
+            branch: merged.link_reference.resolve_branch(current_branch),
+            skipped: None,
+            lands: None,
+            conflicts: false,
+            shared: false,
+            brought_in: false,
+            merged: Some(merged.new_signature),
+            conflict: None,
+        }
+    }
+
+    /// Whether its merge can conflict and a repository other than `holder` holds its link, so the
+    /// two links' conflicts could not be settled at one mount.
+    fn conflicts_beyond(&self, holder: RepositoryId) -> bool {
+        self.conflicts && self.holder != Some(holder)
+    }
+}
+
+/// What a link's merge does to the links its repository holds, checked before anything is written.
+struct NestedLinkMerges {
+    planned: Vec<PlannedLinkMerge>,
+    /// Whether a merge nested in the link can conflict, as [`FirstReach::conflicts`] says.
+    conflicts: bool,
+    incoming: Vec<IncomingLinks>,
+    /// Whether the merge carries a pin onto a link not merged in its own right.
+    carries: bool,
+    /// The changes of the folders the repository's merge finds replaced with links, as
+    /// [`carry::carried_folders`] carries them, `None` where it carries none.
+    carried: Option<carry::CarriedFolders>,
+    /// Where the working tree materializes the link's repository.
+    mount: Option<Mount>,
+    /// Every mount of the repository in the working tree, which reports its conflicts.
+    mounts: Vec<Mount>,
+    /// For a repository a merge brings in, the subtree each link bringing it in mounts.
+    sources: Vec<RelativePath>,
+    /// The paths of the rows both sides moved that `mount` leaves out.
+    unheld: Vec<String>,
+    /// The links whose pin a branch chose, whose rows merge three ways.
+    chosen: Vec<NodeID>,
+    /// The base and source of the link's merge, between which the pins of the links not merged
+    /// in their own right are carried.
+    state_base: Arc<State>,
+    state_source: Arc<State>,
+    /// The path the merge reports the link's repository at.
+    shown_path: String,
+    /// The revision the repository's merge starts from.
+    link_state: Arc<State>,
+}
+
+impl NestedLinkMerges {
+    /// Refuses the merge where a folder the repository's merge leaves in conflict is shown at no
+    /// mount ([`Self::refuse_unshown_kept`]), or where the working tree, at a mount of
+    /// `link_context`, the repository whose merge this is, other than the one its merge was
+    /// checked at first, holds a local change the carries would write over. The folders left in
+    /// conflict are checked at each mount but those in `kept_checked`, whose link's check covered
+    /// them ([`carry::CarriedFolders::verify_at`]).
+    async fn verify_carries_at_other_mounts(
+        &mut self,
+        link_context: &Arc<RepositoryContext>,
+        kept_checked: &[RelativePath],
+    ) -> Result<(), MergeError> {
+        self.refuse_unshown_kept()?;
+        let mounts = self.shown_mounts();
+        let Some(carried) = &mut self.carried else {
+            return Ok(());
+        };
+        for mount in mounts.iter().skip(usize::from(self.mount.is_some())) {
+            let Some(node) = subtree_node(link_context, &self.link_state, &mount.source)
+                .await
+                .forward::<MergeError>("finding the subtree a mount shows")?
+            else {
+                continue;
+            };
+            let current = NodeMapping {
+                repository: link_context.clone(),
+                state: self.link_state.clone(),
+                path: mount.path.clone(),
+                node,
+            };
+            let holder = carry::Holder {
+                repository: link_context,
+                current: Some(&current),
+                mounts: std::slice::from_ref(mount),
+                shown_path: &self.shown_path,
+            };
+            carried
+                .verify_at(holder, kept_checked.contains(&mount.path))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Where the working tree shows the repository: the mount its merge was checked at first,
+    /// then its other mounts.
+    fn shown_mounts(&self) -> Vec<Mount> {
+        let mut shown: Vec<Mount> = self.mount.iter().cloned().collect();
+        for mount in &self.mounts {
+            if shown.iter().all(|other| other.path != mount.path) {
+                shown.push(mount.clone());
+            }
+        }
+        shown
+    }
+
+    /// The refusal of a folder the repository's merge leaves in conflict that no mount of the
+    /// repository shows, which no resolve could name.
+    fn refuse_unshown_kept(&self) -> Result<(), MergeError> {
+        let Some(carried) = &self.carried else {
+            return Ok(());
+        };
+        let mounts = self.shown_mounts();
+        match carried
+            .kept_mounts
+            .iter()
+            .find(|kept| mounts.iter().all(|mount| mount.spell(kept).is_none()))
+        {
+            Some(kept) => Err(uncarried_folder_out_of_reach(
+                &mounts,
+                &self.shown_path,
+                kept,
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether carrying the changes of the folders the repository's merge finds replaced with
+    /// links can leave a conflict.
+    fn carry_conflicts(&self) -> bool {
+        self.carried
+            .as_ref()
+            .is_some_and(carry::CarriedFolders::can_conflict)
+    }
 }
 
 /// A link whose merge produced a (possibly conflicted) staged state. Its pin
@@ -1208,6 +1781,9 @@ struct MergedLink {
     /// Whether staging the pin realizes it in the working tree. A link merged on an earlier pass
     /// of the merge is already realized there, with the resolutions made since on top.
     realize: link::LinkPinRealize,
+    /// The branches the links its merge brings in need, created where the main repository's merge
+    /// keeps the link, or where a link's merge stops on a conflict before that merge.
+    missing_branches: Vec<NestedMissingBranches>,
 }
 
 /// Inputs captured for a link merge that produced conflicts so the caller can
@@ -1218,7 +1794,27 @@ struct PendingConflictRealize {
     link_context: Arc<RepositoryContext>,
     link_path: String,
     link_node: Node,
-    context: ConflictRealizeContext,
+    context: PendingConflicts,
+}
+
+/// The conflicts a [`PendingConflictRealize`] writes: those of a linked repository's merge, or
+/// those a carry staged in it.
+#[derive(Clone)]
+enum PendingConflicts {
+    Merge(ConflictRealizeContext),
+    Carried(Arc<carry::CarriedConflicts>),
+}
+
+impl PendingConflictRealize {
+    /// `self` with its link path spelled where `mount` materializes it, or `None` outside it.
+    fn spelled(&self, mount: &Mount) -> Option<Self> {
+        Some(Self {
+            link_context: self.link_context.clone(),
+            link_path: mount.spell_str(&self.link_path)?.to_string(),
+            link_node: self.link_node,
+            context: self.context.clone(),
+        })
+    }
 }
 
 /// Where `mapping`'s node is materialized under `mount_path`, or `None` where the link exposes no
@@ -1232,24 +1828,32 @@ async fn mounted_node_path(
     mount_path: &RelativePath,
     source_path: &RelativePath,
 ) -> Option<RelativePath> {
-    let subtree_node = if source_path.is_empty() {
-        ROOT_NODE
-    } else {
-        mapping
-            .state
-            .find_node_link(mapping.repository.clone(), source_path.as_str())
-            .await
-            .ok()
-            .filter(NodeLink::is_valid)?
-            .node
-    };
-
+    let subtree = subtree_node(&mapping.repository, &mapping.state, source_path)
+        .await
+        .ok()??;
     let below = mapping
         .state
-        .node_path_below(mapping.repository.clone(), mapping.node, subtree_node)
+        .node_path_below(mapping.repository.clone(), mapping.node, subtree)
         .await
         .ok()??;
     Some(mount_path.join(below.as_str()))
+}
+
+/// The root of the subtree at `source` of `state`, a state of `repository`, `None` where `state`
+/// holds no node there or reaches it through a link.
+async fn subtree_node(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    source: &RelativePath,
+) -> Result<Option<NodeID>, state::StateError> {
+    if source.is_empty() {
+        return Ok(Some(ROOT_NODE));
+    }
+    match state.locate_node(repository.clone(), source.as_str()).await {
+        Ok(found) => Ok(found.own_node()),
+        Err(err) if err.is_node_not_found() => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Where a change is materialized under `mount_path`: the merged side where it holds a node, and
@@ -1291,7 +1895,8 @@ async fn mount_conflict_change(
     Some(change)
 }
 
-/// The conflicts a link's merge produced, spelled from the mount they are materialized at.
+/// The conflicts of `context`, the merge of the repository `link_node` links to, spelled from
+/// `mount_path`, the mount of the link they are materialized at.
 ///
 /// A merge covers the whole of the linked repository while the working tree materializes only the
 /// subtree the link exposes, so each conflict is named by its node below that subtree's root. One
@@ -1300,15 +1905,17 @@ async fn mount_conflict_change(
 /// The two sides are spelled apart: a move conflicting with a change at the path it moved from
 /// pairs two changes at different paths.
 async fn mount_conflicts(
-    pending: &PendingConflictRealize,
+    link_context: &Arc<RepositoryContext>,
+    link_node: &Node,
+    context: &ConflictRealizeContext,
     mount_path: &RelativePath,
 ) -> Result<Vec<(NodeChange, NodeChange)>, MergeError> {
-    let source_path = link::pinned_source_path(pending.link_context.clone(), &pending.link_node)
+    let source_path = link::pinned_source_path(link_context.clone(), link_node)
         .await
         .forward::<MergeError>("resolving the path a conflicted link exposes")?;
 
-    let mut mounted = Vec::with_capacity(pending.context.conflicts.len());
-    for (from, to) in pending.context.conflicts.iter() {
+    let mut mounted = Vec::with_capacity(context.conflicts.len());
+    for (from, to) in context.conflicts.iter() {
         let (Some(from_mounted), Some(to_mounted)) = (
             mount_conflict_change(from, mount_path, &source_path).await,
             mount_conflict_change(to, mount_path, &source_path).await,
@@ -1327,77 +1934,371 @@ async fn mount_conflicts(
 
 /// Run upfront eligibility checks for every link in `state_current`, returning
 /// the eligible set and emitting `BranchMergeLinkSkipped` events for the rest.
+/// `mount` is where the working tree materializes `repository`.
 async fn enumerate_eligible_links(
     repository: &Arc<RepositoryContext>,
     state_current: &Arc<State>,
     branch: BranchId,
     current_branch: BranchId,
+    mount: Option<&Mount>,
 ) -> Result<Vec<EligibleLink>, MergeError> {
     let link_list = state_current
         .link_list(repository.clone())
         .await
         .forward::<MergeError>("listing links")?;
 
-    // This loop is sequential. The per-link awaits (`node_path`, `node`,
-    // `to_link_context`, `check_link_merge_eligible`) are independent and
-    // could fan out via `JoinSet`/`MAX_CONCURRENT_TREE_TASKS` for workspaces with many
-    // links. Deferred — N is small in practice for current users.
-    let mut eligible_links = Vec::new();
-    for link_reference in &link_list {
-        let link_path = state_current
-            .node_path(repository.clone(), link_reference.local_node)
-            .await
-            .forward::<MergeError>("resolving link node path")?;
-        let link_node = state_current
-            .node(repository.clone(), link_reference.local_node)
-            .await
-            .forward::<MergeError>("loading link node")?;
-        let link_context = repository
-            .to_link_context(link_node.address.context.into())
-            .await;
-
-        match link::check_link_merge_eligible(&link_context, link_reference, branch).await {
-            link::LinkMergeEligibility::Eligible => {
-                let resolved_branch = link_reference.resolve_branch(current_branch);
-                eligible_links.push(EligibleLink {
+    let checked = link::try_join_links(
+        link_list
+            .into_iter()
+            .map(async |link_reference| {
+                let (link_path, link_node) = tokio::try_join!(
+                    state_current.node_path(repository.clone(), link_reference.local_node),
+                    state_current.node(repository.clone(), link_reference.local_node),
+                )
+                .forward::<MergeError>("reading a link")?;
+                let link_context = repository
+                    .to_link_context(link_node.address.context.into())
+                    .await;
+                let eligibility =
+                    link::check_link_merge_eligible(&link_context, &link_reference, branch).await;
+                Ok::<_, MergeError>((
                     link_path,
                     link_node,
                     link_context,
-                    link_reference: *link_reference,
-                    resolved_branch,
-                });
+                    link_reference,
+                    eligibility,
+                ))
+            })
+            .collect(),
+    )
+    .await?;
+
+    let following = branch::following_read_branches(
+        repository,
+        current_branch,
+        checked
+            .iter()
+            .filter(|(_, _, _, row, eligibility)| {
+                row.is_tracking() && matches!(eligibility, link::LinkMergeEligibility::Eligible)
+            })
+            .map(|(_, _, linked, _, _)| linked),
+    )
+    .await
+    .forward::<MergeError>("reading the branches of the links")?;
+    let mut eligible_links = Vec::with_capacity(checked.len());
+    for (link_path, link_node, link_context, link_reference, eligibility) in checked {
+        let Ok(path) = RelativePath::from_str(&link_path);
+        let eligible = EligibleLink {
+            mount: mount.and_then(|mount| mount.spell(&path)),
+            link_path,
+            link_node,
+            link_context,
+            link_reference,
+            resolved_branch: link_reference.resolve_branch(current_branch),
+            read_branch: branch::row_read_branch(&link_reference, current_branch, &following),
+        };
+        let reason = match eligibility {
+            link::LinkMergeEligibility::Eligible => {
+                eligible_links.push(eligible);
+                continue;
             }
-            link::LinkMergeEligibility::Skip => {
-                lore_debug!("Skipping inaccessible link at {link_path}");
-                event::LoreEvent::BranchMergeLinkSkipped(LoreBranchMergeLinkSkippedEventData {
-                    link_path: LoreString::from(link_path.as_str()),
-                    repository: link_context.id,
-                    reason: LinkMergeSkipReason::Inaccessible as u8,
-                })
-                .send();
-            }
+            link::LinkMergeEligibility::Skip => LinkMergeSkipReason::Inaccessible,
             link::LinkMergeEligibility::AutoFollowDisabled => {
-                lore_debug!("Skipping DisableAutoFollow link at {link_path}");
-                event::LoreEvent::BranchMergeLinkSkipped(LoreBranchMergeLinkSkippedEventData {
-                    link_path: LoreString::from(link_path.as_str()),
-                    repository: link_context.id,
-                    reason: LinkMergeSkipReason::AutoFollowDisabled as u8,
-                })
-                .send();
+                LinkMergeSkipReason::AutoFollowDisabled
             }
-        }
+        };
+        lore_debug!("Skipping link at {}: {reason:?}", eligible.shown_path());
+        skip_link(&eligible, reason);
     }
     Ok(eligible_links)
 }
 
+/// What the merge of each repository the links of `eligible`, links `holder` holds on
+/// `current_branch`, reach, takes of what `state_source`, the merged branch's state of `holder`,
+/// pins. Refuses a repository `state_source` pins at different revisions, which would merge it
+/// twice.
+///
+/// A pin moved by work holds the one `state_base`, the merge's common ancestor, has, where both
+/// rows follow their branch with the same flags. Where both pins moved by work, the repository is
+/// merged from the merged branch's pin. Any other move is a choice, such as `link update --pin` back
+/// in history or to another branch's revision, and the link's row merges three ways. So is a pin
+/// this branch moved behind the latest of the linked branch it reads. Every pin holds a repository
+/// the common ancestor doesn't link, so links both branches added are merged.
+async fn merged_pins(
+    holder: &Arc<RepositoryContext>,
+    (state_base, state_source): (&Arc<State>, &Arc<State>),
+    current_branch: BranchId,
+    eligible: &[EligibleLink],
+) -> Result<HashMap<RepositoryId, MergedPin>, MergeError> {
+    let (rows, source_branch) = tokio::try_join!(
+        async {
+            state_source
+                .link_list(holder.clone())
+                .await
+                .forward::<MergeError>("listing the merged branch's links")
+        },
+        async {
+            link::parent_branch(state_source, holder)
+                .await
+                .forward::<MergeError>("reading the merged branch")
+        },
+    )?;
+    let followed = followed_pins(&rows, source_branch);
+    let mut pins = HashMap::new();
+    let mut moved = Vec::new();
+    let mut chosen = Vec::new();
+    for link in eligible {
+        let repository = link.link_context.id;
+        let mine = &link.link_reference;
+        let mut theirs = rows.iter().filter(|row| row.repository == repository);
+        match followed.get(&repository) {
+            None if theirs.next().is_none() => {}
+            Some(None) => return Err(merged_pinned_differently(repository, link.shown_path())),
+            Some(&Some(pin))
+                if mine.foreign_branch(current_branch).is_none()
+                    && theirs.all(|row| {
+                        row.foreign_branch(source_branch).is_none() && row.flags == mine.flags
+                    }) =>
+            {
+                if pins.contains_key(&repository) {
+                    continue;
+                }
+                pins.insert(repository, MergedPin::Merge(pin));
+                if mine.signature != pin {
+                    moved.push((link, pin));
+                }
+            }
+            _ => chosen.push(link),
+        }
+    }
+    if moved.is_empty() && chosen.is_empty() {
+        return Ok(pins);
+    }
+    let base_rows = state_base
+        .link_list(holder.clone())
+        .await
+        .forward::<MergeError>("listing the merge base's links")?;
+    let base_row =
+        |repository: RepositoryId| base_rows.iter().find(|row| row.repository == repository);
+    let worked = link::try_join_links(
+        moved
+            .iter()
+            .map(async |(link, pin)| {
+                let base =
+                    base_row(link.link_context.id).map_or_else(Hash::default, |row| row.signature);
+                let mine = link.link_reference.signature;
+                Ok::<_, MergeError>(
+                    holds(&link.link_context, *pin, base).await?
+                        && holds(&link.link_context, mine, base).await?
+                        && (mine == base || holds_read_latest(link).await?),
+                )
+            })
+            .collect(),
+    )
+    .await?;
+    chosen.extend(
+        moved
+            .iter()
+            .zip(worked)
+            .filter(|(_, worked)| !worked)
+            .map(|((link, _), _)| *link),
+    );
+    for link in chosen {
+        let repository = link.link_context.id;
+        let lands = chosen_landing(link, &rows, base_row(repository));
+        let lands = match pins.get(&repository) {
+            Some(MergedPin::Chosen { lands: before }) => lands.filter(|pin| *before == Some(*pin)),
+            _ => lands,
+        };
+        pins.insert(repository, MergedPin::Chosen { lands });
+    }
+    Ok(pins)
+}
+
+/// The pin a link the merged branch adds to the repository of `link`, whose pin a branch chose,
+/// lands at: the pin of `link`, where the merged branch's rows `theirs` pin the repository as it
+/// does, or as `base`, the merge base's row, did, leaving the choice to this branch. `None`
+/// otherwise, as the merge stages the added link before the rows merge.
+fn chosen_landing(
+    link: &EligibleLink,
+    theirs: &[state::LinkReference],
+    base: Option<&state::LinkReference>,
+) -> Option<Hash> {
+    let mine = &link.link_reference;
+    let row = |row: &state::LinkReference| (row.signature, row.branch, row.flags);
+    let theirs = theirs
+        .iter()
+        .filter(|row| row.repository == link.link_context.id);
+    theirs.clone().next()?;
+    let all_pin = |pinned| theirs.clone().all(|other| row(other) == row(pinned));
+    let left = base.is_some_and(|base| base.flags == mine.flags && all_pin(base));
+    (left || all_pin(mine)).then_some(mine.signature)
+}
+
+/// Whether the pin of `link` holds the local latest of the linked branch it reads, which a pin
+/// moved back in history doesn't. The local latest, as an instance behind the remote pins no
+/// revision its local latest lacks. A branch the instance doesn't hold has nothing to hold.
+async fn holds_read_latest(link: &EligibleLink) -> Result<bool, MergeError> {
+    let latest = branch::load_latest_local(link.link_context.clone(), link.read_branch)
+        .await
+        .unwrap_or_default();
+    if latest.is_zero() {
+        return Ok(true);
+    }
+    holds(&link.link_context, link.link_reference.signature, latest).await
+}
+
+/// What a link's merge takes of the revision of its repository the merged branch pins.
+#[derive(Clone, Copy)]
+enum MergedPin {
+    /// The merge takes in this revision.
+    Merge(Hash),
+    /// A branch chose its pin: the repository takes no merge, and the link's row merges three
+    /// ways. `lands` is the pin a link the merged branch adds to the repository lands at, where it
+    /// can land ([`chosen_landing`]).
+    Chosen { lands: Option<Hash> },
+}
+
+/// Whether `revision` of `link_context` holds `ancestor`: `ancestor` is on its first-parent
+/// history ([`branch::is_on_history_of`]), or is the common ancestor of the two that a merge of them
+/// resolves, which follows merges between their branches.
+async fn holds(
+    link_context: &Arc<RepositoryContext>,
+    revision: Hash,
+    ancestor: Hash,
+) -> Result<bool, MergeError> {
+    if branch::is_on_history_of(link_context, ancestor, revision).await {
+        return Ok(true);
+    }
+    Box::pin(holds_through_merges(link_context, revision, ancestor)).await
+}
+
+/// [`holds`] by the common ancestor of `revision` and `ancestor`, where histories that share no
+/// ancestor, or branches that share no branch, hold neither. Boxed: a cold path, taken where the
+/// first-parent walk finds no `ancestor`, whose search would otherwise make every caller's future
+/// as large as its own.
+async fn holds_through_merges(
+    link_context: &Arc<RepositoryContext>,
+    revision: Hash,
+    ancestor: Hash,
+) -> Result<bool, MergeError> {
+    let ((_, branch), (_, ancestor_branch)) = tokio::try_join!(
+        pin_with_branch(link_context, revision),
+        pin_with_branch(link_context, ancestor),
+    )?;
+    match branch::resolve_diff3_base(
+        link_context.clone(),
+        ancestor_branch,
+        ancestor,
+        branch,
+        revision,
+    )
+    .await
+    {
+        Ok(base) => Ok(base == ancestor),
+        Err(branch::BranchError::Divergent(_) | branch::BranchError::InvalidArguments(_)) => {
+            Ok(false)
+        }
+        Err(err) => Err(err).forward::<MergeError>("resolving the common ancestor of two pins"),
+    }
+}
+
+/// The state of `pin`, a revision of `repository`, and the branch it was committed on.
+async fn pin_with_branch(
+    repository: &Arc<RepositoryContext>,
+    pin: Hash,
+) -> Result<(Arc<State>, BranchId), MergeError> {
+    let state = state::State::deserialize(repository.clone(), pin)
+        .await
+        .forward::<MergeError>("deserializing a pin's state")?;
+    let branch = link::parent_branch(&state, repository)
+        .await
+        .forward::<MergeError>("reading the branch a pin is on")?;
+    Ok((state, branch))
+}
+
+/// The nodes of the links of `eligible` whose pin a branch chose, as `pins` says.
+fn chosen_nodes(eligible: &[EligibleLink], pins: &HashMap<RepositoryId, MergedPin>) -> Vec<NodeID> {
+    eligible
+        .iter()
+        .filter(|link| {
+            matches!(
+                pins.get(&link.link_context.id),
+                Some(MergedPin::Chosen { .. })
+            )
+        })
+        .map(|link| link.link_reference.local_node)
+        .collect()
+}
+
+/// The pin of each repository `rows`, link rows under a parent on `parent_branch`, follow their
+/// branch to, or `None` for one they pin at different revisions.
+#[lore_macro::test_pub]
+fn followed_pins(
+    rows: &[state::LinkReference],
+    parent_branch: BranchId,
+) -> HashMap<RepositoryId, Option<Hash>> {
+    let mut pins: HashMap<RepositoryId, Option<Hash>> = HashMap::new();
+    for row in rows {
+        if let Some(pin) = row.followed_pin(parent_branch) {
+            pins.entry(row.repository)
+                .and_modify(|alike| *alike = alike.filter(|alike| *alike == pin))
+                .or_insert(Some(pin));
+        }
+    }
+    pins
+}
+
+/// Reports `path`, in the working tree, as a file a branch merge left in conflict.
+fn report_conflict_file(path: &str) {
+    event::LoreEvent::BranchMergeConflictFile(LoreBranchMergeConflictFileEventData {
+        path: LoreString::from(path),
+    })
+    .send();
+}
+
+/// Stores `entries`, the rows of the link merges written so far, on the revision `base` of the
+/// staged state, staged on `current`, and anchors it, so that a failure before the merge stores its
+/// staged state leaves `branch merge abort` the rows to roll the links back through. The state is
+/// read afresh, so the merge's own staged state takes none of this; the merge's next store
+/// overwrites it.
+async fn store_checkpoint(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    base: Hash,
+    current: Hash,
+    entries: &[LinkMergeEntry],
+) -> Result<(), MergeError> {
+    let checkpoint = state::State::deserialize(repository.clone(), base)
+        .await
+        .forward::<MergeError>("deserializing checkpoint state")?;
+    checkpoint.reparent_onto(current);
+    checkpoint
+        .serialize_link_merge_state(repository.clone(), entries)
+        .await
+        .forward::<MergeError>("serializing checkpoint link merge state")?;
+    checkpoint.set_merge_conflict();
+    let signature = checkpoint
+        .serialize(repository.clone(), token)
+        .await
+        .forward::<MergeError>("serializing checkpoint state")?;
+    crate::instance::store_staged_anchor(repository, signature)
+        .await
+        .forward::<MergeError>("storing checkpoint anchor")
+}
+
 /// Pre-populate `MergedLink`s for entries already in the staged
-/// `LinkMergeState` (from a prior resume pass) so the conflict / main-merge
+/// `LinkMergeState` (from an earlier pass) so the conflict / main-merge
 /// tail re-applies their pins instead of regressing them to `state_current`'s
 /// pre-merge values.
+///
+/// Drops from `link_merge_entries` each entry whose link the staged state still pins at its
+/// pre-merge revision. A pass that failed after checkpointing a link and before staging its pin
+/// leaves such an entry, and the caller merges that link again.
 async fn seed_resumed_merged_links(
     repository: &Arc<RepositoryContext>,
     state_staged_opt: &Option<Arc<State>>,
-    link_merge_entries: &[LinkMergeEntry],
+    link_merge_entries: &mut Vec<LinkMergeEntry>,
 ) -> Result<Vec<MergedLink>, MergeError> {
     let mut merged_links: Vec<MergedLink> = Vec::new();
     let Some(state_staged) = state_staged_opt else {
@@ -1410,12 +2311,17 @@ async fn seed_resumed_merged_links(
         .link_list(repository.clone())
         .await
         .forward::<MergeError>("listing staged links")?;
-    for entry in link_merge_entries {
-        let staged_ref = staged_link_list
+    let staged_row = |entry: &LinkMergeEntry| {
+        staged_link_list
             .iter()
             .find(|l| l.local_node == entry.local_node)
-            .copied();
-        let Some(staged_ref) = staged_ref else {
+            .copied()
+    };
+    link_merge_entries.retain(|entry| {
+        staged_row(entry).is_none_or(|staged_ref| staged_ref.signature != entry.base.signature)
+    });
+    for entry in link_merge_entries.iter() {
+        let Some(staged_ref) = staged_row(entry) else {
             continue;
         };
         let link_path = state_staged
@@ -1441,15 +2347,22 @@ async fn seed_resumed_merged_links(
             link_reference: entry.base,
             new_signature: staged_ref.signature,
             realize: link::LinkPinRealize::StateOnly,
+            missing_branches: Vec::new(),
         });
     }
     Ok(merged_links)
 }
 
 /// Reports each conflict left unresolved inside `merged_links`, the links merged on an earlier pass
-/// of the merge, and returns whether there is one.
-async fn report_unresolved_link_conflicts(merged_links: &[MergedLink]) -> Result<bool, MergeError> {
-    let unresolved = link::try_join_links(
+/// of a merge on `current_branch`, files and link rows alike, and returns whether there is one.
+///
+/// Refuses a link whose staged pin is no merge of its repository: a merge of a link nested in it
+/// alone repinned it, which left the rest of its repository unmerged.
+async fn report_unresolved_link_conflicts(
+    merged_links: &[MergedLink],
+    current_branch: BranchId,
+) -> Result<bool, MergeError> {
+    let levels = link::try_join_links(
         merged_links
             .iter()
             .map(async |merged| {
@@ -1457,29 +2370,312 @@ async fn report_unresolved_link_conflicts(merged_links: &[MergedLink]) -> Result
                     state::State::deserialize(merged.link_context.clone(), merged.new_signature)
                         .await
                         .forward::<MergeError>("deserializing resumed link state")?;
-                stage::collect_merge_paths(
+                if !link_state.is_merge() {
+                    return Err(NotSupported {
+                        operation: format!(
+                            "merging every link while the merge of a link nested in {} alone is \
+                             in progress. Commit it, or abort it with `lore branch merge abort`",
+                            merged.link_path
+                        ),
+                    }
+                    .into());
+                }
+                merged_levels(
                     merged.link_context.clone(),
                     link_state,
                     merged.link_node.child,
                     merged.link_path_rel.clone(),
-                    UNRESOLVED_CONFLICTS,
-                    None,
+                    merged.link_reference.resolve_branch(current_branch),
+                    &[None],
                 )
                 .await
-                .forward::<MergeError>("collecting the resumed link's conflicted paths")
             })
             .collect(),
     )
     .await?;
     let mut any = false;
-    for path in unresolved.into_iter().flat_map(|collected| collected.files) {
-        any = true;
-        event::LoreEvent::BranchMergeConflictFile(LoreBranchMergeConflictFileEventData {
-            path: LoreString::from(path.as_str()),
-        })
-        .send();
+    for level in levels.into_iter().flatten() {
+        let files = level
+            .conflicted_files(UNRESOLVED_CONFLICTS, |_, _| ())
+            .await?
+            .files;
+        any |= !files.is_empty() || !level.unresolved.is_empty();
+        send_merged_level_conflicts(&level, &files).await;
     }
     Ok(any)
+}
+
+/// Send an event for each of `files`, conflicts in `level`, and for each row of `level` still
+/// unresolved.
+async fn send_merged_level_conflicts(level: &MergedLevel, files: &[RelativePath]) {
+    for path in files {
+        report_conflict_file(path.as_str());
+    }
+    send_link_pin_conflicts(&level.link_context, level.branch, &level.unresolved).await;
+}
+
+/// A repository a merge merged, at its mount, with the rows of its merge still unresolved.
+pub(crate) struct MergedLevel {
+    pub(crate) link_context: Arc<RepositoryContext>,
+    pub(crate) merged: Arc<State>,
+    node: NodeID,
+    mount: RelativePath,
+    /// The branch the repository's merge is on.
+    branch: BranchId,
+    pub(crate) unresolved: Vec<link::LinkPinConflict>,
+}
+
+impl MergedLevel {
+    /// The files below the mount `walk` selects, keeping `keep` of each one's node.
+    async fn conflicted_files<T: Send + 'static>(
+        &self,
+        walk: stage::MergeWalk,
+        keep: fn(NodeID, &Node) -> T,
+    ) -> Result<stage::StagedMergePaths<T>, MergeError> {
+        stage::collect_merge_paths_keeping(
+            self.link_context.clone(),
+            self.merged.clone(),
+            self.node,
+            self.mount.clone(),
+            walk,
+            None,
+            keep,
+        )
+        .await
+        .forward::<MergeError>("collecting the merged link's conflicted paths")
+    }
+}
+
+/// The link nodes a diff of a merge's staged state reported, which [`merged_link_conflicts`] walks
+/// below. The diff also enters a link it reports for a rename, a mode change or a conflict on the
+/// link node, none of which holds a conflict below it: a merge keeps a link holding one as it is.
+#[derive(Default)]
+pub(crate) struct ReportedLinks(Vec<RelativePath>);
+
+impl ReportedLinks {
+    pub(crate) fn note<'a>(&mut self, changes: impl IntoIterator<Item = &'a change::NodeChange>) {
+        self.0.extend(
+            changes
+                .into_iter()
+                .filter(|change| change.to.is_link())
+                .map(|change| change.path().clone()),
+        );
+    }
+}
+
+/// Each repository the merge staged in `state_staged` merged, at every depth, with the rows `paths`
+/// cover, a `None` covering everything.
+pub(crate) async fn merged_link_levels(
+    repository: &Arc<RepositoryContext>,
+    state_staged: Arc<State>,
+    branch: BranchId,
+    paths: &[Option<RelativePath>],
+) -> Result<Vec<MergedLevel>, MergeError> {
+    let mut levels = merged_levels(
+        repository.clone(),
+        state_staged,
+        ROOT_NODE,
+        RelativePath::new(),
+        branch,
+        paths,
+    )
+    .await?;
+    for level in &mut levels {
+        level.unresolved.retain(|row| {
+            let Ok(mount) = RelativePath::from_str(&row.link_path);
+            paths.iter().any(|path| {
+                path.as_ref()
+                    .is_none_or(|path| path.covers_ignore_case(&mount))
+            })
+        });
+    }
+    Ok(levels)
+}
+
+/// `levels` with the files `walk` selects in each a diff did not enter, by the links it `reported`,
+/// keeping `keep` of each one's node.
+pub(crate) async fn merged_link_conflicts<T: Send + 'static>(
+    levels: Vec<MergedLevel>,
+    reported: &ReportedLinks,
+    walk: stage::MergeWalk,
+    keep: fn(NodeID, &Node) -> T,
+) -> Result<Vec<(MergedLevel, stage::StagedMergePaths<T>)>, MergeError> {
+    link::try_join_links(
+        levels
+            .into_iter()
+            .map(async |level| {
+                let unentered = !level.mount.is_empty()
+                    && reported
+                        .0
+                        .iter()
+                        .any(|link| link.covers_ignore_case(&level.mount));
+                if !unentered {
+                    return Ok((level, stage::StagedMergePaths::default()));
+                }
+                let files = level.conflicted_files(walk, keep).await?;
+                Ok((level, files))
+            })
+            .collect(),
+    )
+    .await
+}
+
+/// `merged`, the merge of `link_context` on `branch` mounting its `node` at `mount`, and each link
+/// nested in it that the merge merged too, at every depth, that `paths` reach, a `None` reaching
+/// everything.
+async fn merged_levels(
+    link_context: Arc<RepositoryContext>,
+    merged: Arc<State>,
+    node: NodeID,
+    mount: RelativePath,
+    branch: BranchId,
+    paths: &[Option<RelativePath>],
+) -> Result<Vec<MergedLevel>, MergeError> {
+    let mut levels = Vec::new();
+    let mut depth = vec![MergedLevel {
+        link_context,
+        merged,
+        node,
+        mount,
+        branch,
+        unresolved: Vec::new(),
+    }];
+    while !depth.is_empty() {
+        let read = link::try_join_links(
+            depth
+                .into_iter()
+                .map(|level| read_merged_level(level, paths))
+                .collect(),
+        )
+        .await?;
+        depth = Vec::new();
+        for (level, nested) in read {
+            levels.push(level);
+            depth.extend(nested);
+        }
+    }
+    Ok(levels)
+}
+
+/// `level` with its rows still unresolved, and the links nested in it that the merge merged too
+/// that `paths` reach, each with none read yet. A link whose repository refuses the caller is left
+/// out, as a diff leaves it.
+async fn read_merged_level(
+    mut level: MergedLevel,
+    paths: &[Option<RelativePath>],
+) -> Result<(MergedLevel, Vec<MergedLevel>), MergeError> {
+    let rows =
+        merged_link_rows(&level.link_context, &level.merged, level.node, &level.mount).await?;
+    level.unresolved = rows.unresolved;
+    let branch = level.branch;
+    let nested = link::try_join_links(
+        rows.nested
+            .into_iter()
+            .filter(|nested| {
+                paths.iter().any(|path| {
+                    path.as_ref()
+                        .is_none_or(|path| path.overlaps_ignore_case(&nested.mount))
+                })
+            })
+            .map(async |nested| {
+                let read =
+                    link::skip_denied((nested.base.repository, &nested.mount), nested.merged())
+                        .await
+                        .forward::<MergeError>("deserializing the nested link's merge")?;
+                Ok::<_, MergeError>(read.map(|merged| MergedLevel {
+                    link_context: nested.link_context,
+                    merged,
+                    node: nested.node,
+                    mount: nested.mount,
+                    branch: nested.base.resolve_branch(branch),
+                    unresolved: Vec::new(),
+                }))
+            })
+            .collect(),
+    )
+    .await?;
+    Ok((level, nested.into_iter().flatten().collect()))
+}
+
+/// A link nested in a merged link that the merge merged too.
+struct MergedNestedLink {
+    link_context: Arc<RepositoryContext>,
+    mount: RelativePath,
+    /// The signature of the merge's staged state, with its node the mount materializes.
+    signature: Hash,
+    node: NodeID,
+    /// The link's node in the repository holding it.
+    local_node: NodeID,
+    /// The link's row before the merge.
+    base: state::LinkReference,
+}
+
+impl MergedNestedLink {
+    fn merged(&self) -> impl Future<Output = Result<Arc<State>, state::StateError>> + use<> {
+        State::deserialize(self.link_context.clone(), self.signature)
+    }
+}
+
+/// The link rows of `merged`, a repository's merge mounting its `node` at `mount`.
+#[derive(Default)]
+struct MergedLinkRows {
+    /// The links nested in it that the merge merged too.
+    nested: Vec<MergedNestedLink>,
+    /// The rows both sides moved that are still unresolved, named at their mounts.
+    unresolved: Vec<link::LinkPinConflict>,
+}
+
+/// The link rows of `merged`, a repository's merge mounting its `node` at `mount`, as its link
+/// merge state records them. A link the mount leaves out of the working tree is left out.
+async fn merged_link_rows(
+    link_context: &Arc<RepositoryContext>,
+    merged: &Arc<State>,
+    node: NodeID,
+    mount: &RelativePath,
+) -> Result<MergedLinkRows, MergeError> {
+    let entries = merged
+        .deserialize_link_merge_state(link_context.clone())
+        .await
+        .forward::<MergeError>("deserializing the merged link's link merge state")?;
+    let mut rows = MergedLinkRows::default();
+    if entries.is_empty() {
+        return Ok(rows);
+    }
+    let mount = Mount::of_link(link_context, merged, node, mount.clone())
+        .await
+        .forward::<MergeError>("resolving the path the link exposes")?;
+    for entry in entries {
+        let (path, link_node) = tokio::try_join!(
+            merged.node_path(link_context.clone(), entry.local_node),
+            merged.node(link_context.clone(), entry.local_node),
+        )
+        .forward::<MergeError>("reading a nested link")?;
+        let Ok(spelled) = RelativePath::from_str(&path);
+        let Some(nested_mount) = mount.spell(&spelled) else {
+            continue;
+        };
+        if entry.is_conflict() {
+            if entry.is_unresolved() {
+                rows.unresolved.push(link::LinkPinConflict {
+                    link_path: nested_mount.to_string(),
+                    source: entry.source,
+                    source_mount: entry.source_mount,
+                    target: entry.target,
+                    target_mount: entry.target_mount,
+                });
+            }
+            continue;
+        }
+        rows.nested.push(MergedNestedLink {
+            link_context: link_context.to_link_context(entry.base.repository).await,
+            mount: nested_mount,
+            signature: link_node.address.hash,
+            node: link_node.child,
+            local_node: entry.local_node,
+            base: entry.base,
+        });
+    }
+    Ok(rows)
 }
 
 /// Merge all eligible linked repositories, then the main repository
@@ -1487,11 +2683,13 @@ async fn report_unresolved_link_conflicts(merged_links: &[MergedLink]) -> Result
 ///
 /// Reads top-down: enumerate eligible links, load existing
 /// `LinkMergeState` for resume detection, seed `merged_links` for any
-/// already-merged entries, check the main repository's merge against the
-/// working tree, skip the links its diff removes, check the merge of each remaining
-/// eligible link, write each link's merge in turn, and finalize either as a
-/// merge-in-conflict (if any link conflicted) or by writing the main
-/// repository's merge.
+/// already-merged entries and merge again those whose pin was never staged,
+/// check the main repository's merge against the working tree, skip the links
+/// its diff removes, plan the merge of the following links it brings in, check
+/// the merge of each remaining eligible link, write each link's merge in turn,
+/// and finalize either as a merge-in-conflict (if any link conflicted) or by
+/// writing the main repository's merge. A resumed merge whose main repository is merged
+/// already is refused.
 async fn merge_start_all(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1503,43 +2701,72 @@ async fn merge_start_all(
 ) -> Result<Hash, MergeError> {
     let dry_run = execution_context().globals().dry_run();
 
-    let eligible_links =
-        enumerate_eligible_links(&repository, &state_current, branch, current_branch).await?;
+    let mut eligible_links = enumerate_eligible_links(
+        &repository,
+        &state_current,
+        branch,
+        current_branch,
+        Some(&Mount::root()),
+    )
+    .await?;
 
+    // A resumed merge compares the rows again, so it keeps only the links it merged.
     let mut link_merge_entries = if let Some(ref state_staged) = state_staged_opt {
-        state_staged
+        let mut entries = state_staged
             .deserialize_link_merge_state(repository.clone())
             .await
-            .forward::<MergeError>("deserializing link merge state")?
+            .forward::<MergeError>("deserializing link merge state")?;
+        entries.retain(|entry| !entry.is_conflict());
+        entries
     } else {
         Vec::new()
     };
 
     let mut merged_links =
-        seed_resumed_merged_links(&repository, &state_staged_opt, &link_merge_entries).await?;
-    if let Some(state_staged) = &state_staged_opt
-        && report_unresolved_link_conflicts(&merged_links).await?
-    {
-        return Ok(state_staged.revision());
+        seed_resumed_merged_links(&repository, &state_staged_opt, &mut link_merge_entries).await?;
+    if let Some(state_staged) = &state_staged_opt {
+        if report_unresolved_link_conflicts(&merged_links, current_branch).await? {
+            return Ok(state_staged.revision());
+        }
+        // Only the main repository's merge gives the staged state a second parent, as the states
+        // the links' merges stage drop the one of a merge revision they are staged on, and the
+        // working tree holds what it wrote, which merging again would refuse as local
+        // modifications.
+        if !state_staged.parent_other().is_zero() {
+            return Err(NotSupported {
+                operation: "starting a merge whose main repository is merged already. Resolve \
+                            its conflicts with `lore branch merge resolve` and commit it"
+                    .into(),
+            }
+            .into());
+        }
     }
-    let mut has_link_conflicts = false;
-    let mut pending_conflict_realizes: Vec<PendingConflictRealize> = Vec::new();
 
     // The main repository's merge starts from `state_current` whatever the links' merges
     // write, so it is checked here, before any of theirs is written, and its diff decides which
-    // links the merge removes.
-    let main_merge = check_merge(
+    // links the merge removes and which it brings in.
+    let mut main_merge = check_merge(
         &repository,
-        branch,
-        current_branch,
-        state_current.revision(),
-        NodeMapping::root(repository.clone(), state_current.clone()),
+        resolve_merge_source(
+            &repository,
+            branch,
+            current_branch,
+            state_current.revision(),
+        )
+        .await?,
+        Some(NodeMapping::root(repository.clone(), state_current.clone())),
+        state_staged_opt.clone(),
+        LinkSettlement::CarryingFolders,
     )
     .await?;
     let removed_links = links_the_merge_removes(&main_merge, &eligible_links);
-
-    let mut planned_links = Vec::new();
-    for eligible in &eligible_links {
+    refuse_resumed_links_deleting_their_mount(&merged_links, &removed_links).await?;
+    let (state_base, state_source) = tokio::try_join!(
+        state::State::deserialize(repository.clone(), main_merge.diff.base),
+        state::State::deserialize(repository.clone(), main_merge.diff.source),
+    )
+    .forward::<MergeError>("deserializing diff endpoint states")?;
+    eligible_links.retain(|eligible| {
         // Resume: already merged on a prior pass.
         if link_merge_entries
             .iter()
@@ -1549,154 +2776,105 @@ async fn merge_start_all(
                 "Resuming: skipping already-merged link at {}",
                 eligible.link_path
             );
-            continue;
+            return false;
         }
-
-        if removed_links.contains(&eligible.link_reference.local_node) {
-            lore_info!(
-                "Skipping link at {}, which the merged branch removes",
-                eligible.link_path
-            );
-            continue;
-        }
-
-        // Check both local and remote: `merge_into --link` may have pushed
-        // to remote without touching the local latest.
-        let mut source_latest = branch::load_latest(eligible.link_context.clone(), branch)
-            .await
-            .ok()
-            .unwrap_or_default();
-        if let Ok(remote) = eligible.link_context.remote().await
-            && let Ok(remote_latest) =
-                branch::load_remote_latest(remote, eligible.link_context.id, branch).await
-            && (source_latest.is_zero() || remote_latest != source_latest)
-        {
-            // Prefer remote when local and remote diverge — push local-only
-            // commits before merging if you want them honored. We do not
-            // compare revision numbers here.
-            source_latest = remote_latest;
-        }
-
-        if !source_latest.is_zero() && eligible.link_reference.signature == source_latest {
-            lore_debug!(
-                "Skipping link at {} — pin already matches source branch",
-                eligible.link_path
-            );
-            event::LoreEvent::BranchMergeLinkSkipped(LoreBranchMergeLinkSkippedEventData {
-                link_path: LoreString::from(eligible.link_path.as_str()),
-                repository: eligible.link_context.id,
-                reason: LinkMergeSkipReason::AlreadyAtSource as u8,
-            })
-            .send();
-            continue;
-        }
-
-        // Avoid creating an unnecessary merge commit when one side is simply
-        // ahead of the other.
-        if !link::link_has_content_divergence(
-            &eligible.link_context,
-            branch,
-            source_latest,
-            eligible.resolved_branch,
-            eligible.link_reference.signature,
-        )
-        .await
-        {
-            lore_debug!(
-                "Skipping link at {} — no content divergence",
-                eligible.link_path
-            );
-            event::LoreEvent::BranchMergeLinkSkipped(LoreBranchMergeLinkSkippedEventData {
-                link_path: LoreString::from(eligible.link_path.as_str()),
-                repository: eligible.link_context.id,
-                reason: LinkMergeSkipReason::NoContentDivergence as u8,
-            })
-            .send();
-            continue;
-        }
-
-        let link_state = state::State::deserialize(
-            eligible.link_context.clone(),
-            eligible.link_reference.signature,
-        )
-        .await
-        .forward::<MergeError>("deserializing eligible link state")?;
-
-        let link_path_rel = RelativePath::from_str(&eligible.link_path)
-            .internal_with(|| format!("link not found: {}", eligible.link_path))?;
-        let current = NodeMapping {
-            repository: eligible.link_context.clone(),
-            state: link_state,
-            path: link_path_rel,
-            node: eligible.link_node.child,
-        };
-        // Every merge is checked before any is written, so a refused one leaves no merge
-        // started. Each link's diff is dropped once checked and worked out again from the same
-        // revisions to be written, so only one link's diff is held at a time.
-        let source = check_merge(
-            &eligible.link_context,
-            branch,
-            eligible.resolved_branch,
-            eligible.link_reference.signature,
-            current.clone(),
-        )
-        .await
-        .forward_with::<MergeError, _>(|| format!("merging link {}", eligible.link_path))?
-        .source;
-        planned_links.push(PlannedLinkMerge {
-            eligible,
-            source,
-            current,
-        });
-    }
-
-    let merged_nodes: Vec<NodeID> = merged_links
+        kept_by_the_merge(eligible, &removed_links)
+    });
+    let pins = merged_pins(
+        &repository,
+        (&state_base, &state_source),
+        current_branch,
+        &eligible_links,
+    )
+    .await?;
+    let chosen = chosen_nodes(&eligible_links, &pins);
+    let mut reached: FirstReaches = merged_links
         .iter()
-        .map(|merged| merged.link_reference.local_node)
-        .chain(
-            planned_links
-                .iter()
-                .map(|planned| planned.eligible.link_reference.local_node),
-        )
+        .map(|merged| {
+            (
+                merged.link_context.id,
+                FirstReach::resumed(merged, repository.id, current_branch),
+            )
+        })
         .collect();
-    check_link_pins(&repository, &state_current, &main_merge.diff, &merged_nodes).await?;
+    let scope = carry::CarryScope::new(
+        repository.clone(),
+        (state_current.clone(), Some(state_source.clone())),
+        (branch, None),
+        dry_run,
+    );
+    let planned_links = plan_link_merges(
+        eligible_links,
+        &pins,
+        branch,
+        &[repository.id],
+        &mut reached,
+        LinkCheck::WorkingTree(&scope),
+    )
+    .await?;
+    // Planned after the links merged in their own right, so that a link an added repository holds
+    // to a repository one of those reaches is pinned at that merge.
+    let incoming_links = plan_incoming_links(
+        &repository,
+        (&state_current, &state_base, &state_source),
+        (branch, current_branch),
+        &[repository.id],
+        Some(&Mount::root()),
+        &mut reached,
+        LinkCheck::WorkingTree(&scope),
+    )
+    .await?;
+    let root = NodeMapping::root(repository.clone(), state_current.clone());
+    let carried = carry::carried_folders(
+        carry::Holder::root(&repository, Some(&root)),
+        &mut main_merge.diff,
+        (&state_current, &state_source),
+        (&incoming_links, &reached),
+        &scope,
+    )
+    .await?;
+    // Not held across the writes below, which would grow this function's future.
+    drop(scope);
 
+    let mut left_out =
+        links_the_diff_replaces(&repository, &state_current, &main_merge.diff).await?;
+    left_out.extend(
+        merged_links
+            .iter()
+            .map(|merged| merged.link_reference.local_node)
+            .chain(
+                planned_links
+                    .iter()
+                    .map(|planned| planned.eligible.link_reference.local_node),
+            ),
+    );
+    check_link_pins(
+        &repository,
+        &state_current,
+        current_branch,
+        (&state_base, &state_source),
+        (&left_out, &chosen),
+        Some(&Mount::root()),
+    )
+    .await?;
+
+    let write = MergeWrite {
+        token,
+        inherit: &options.inherit_metadata,
+        dry_run,
+    };
+    let mut nested = LinkMergeOutcome::default();
     for planned in planned_links {
-        let PlannedLinkMerge {
+        let Some(WrittenLink {
             eligible,
-            source,
-            current,
-        } = planned;
-        let link_path_rel = current.path.clone();
-        let merge = prepare_merge(eligible.link_context.clone(), source, current)
-            .await
-            .forward_with::<MergeError, _>(|| format!("merging link {}", eligible.link_path))?;
-        let result = apply_prepared_merge(
-            eligible.link_context.clone(),
-            token,
-            merge,
-            &options.inherit_metadata,
-        )
-        .await
-        .forward_with::<MergeError, _>(|| format!("merging link {}", eligible.link_path))?;
-
-        if result.has_conflicts {
-            has_link_conflicts = true;
-
-            // Defer marker realization until after `stage_link_pin` puts the
-            // link's pre-merge content on disk; otherwise `stage_link_pin`'s
-            // file-system verify rejects the on-disk size as locally
-            // modified. The conflict event is deferred for the same reason
-            // (see `finalize_link_conflict_state`).
-            if !dry_run && let Some(ctx) = result.conflict_context.clone() {
-                pending_conflict_realizes.push(PendingConflictRealize {
-                    link_context: eligible.link_context.clone(),
-                    link_path: eligible.link_path.clone(),
-                    link_node: eligible.link_node,
-                    context: ctx,
-                });
-            }
-        }
+            signature,
+            mut outcome,
+        }) = write_link_merge(write, planned, &mut reached).await?
+        else {
+            continue;
+        };
+        let missing_branches = std::mem::take(&mut outcome.missing_branches);
+        nested.absorb(outcome);
 
         if !dry_run {
             // We pin the parent at the rev-0 link signature. The eventual
@@ -1704,67 +2882,55 @@ async fn merge_start_all(
             // `commit_link_node`, bumps the revision number, and updates the
             // parent's pin to the post-bump signature in the same commit.
 
-            let link_merge_entry = LinkMergeEntry {
-                local_node: eligible.link_reference.local_node,
-                reserved: 0,
-                base: eligible.link_reference,
-            };
+            let link_merge_entry = LinkMergeEntry::rollback(eligible.link_reference);
             link_merge_entries.push(link_merge_entry);
 
+            let Ok(link_path_rel) = RelativePath::from_str(&eligible.link_path);
             merged_links.push(MergedLink {
-                link_path: eligible.link_path.clone(),
+                link_path: eligible.link_path,
                 link_path_rel,
                 link_node: eligible.link_node,
-                link_context: eligible.link_context.clone(),
+                link_context: eligible.link_context,
                 link_reference: eligible.link_reference,
-                new_signature: result.signature,
+                new_signature: signature,
                 realize: link::LinkPinRealize::WorkingTree,
+                missing_branches,
             });
 
-            // Atomicity checkpoint: persist `link_merge_entries` onto a
-            // parent staged state so a mid-loop failure (network, panic)
-            // leaves an abortable trail. Without this, the entries live
-            // only in this function's local Vec, and a partial run leaves
-            // the link's own staged anchors orphaned with no way for
-            // `branch_merge_abort` to find them.
-            //
-            // Deserialize fresh (rather than reuse `state_current`'s Arc)
-            // so checkpoint mutations don't bleed into the parent merge's
-            // input state. The next phase overwrites this checkpoint.
-            let checkpoint =
-                state::State::deserialize(repository.clone(), state_current.revision())
-                    .await
-                    .forward::<MergeError>("deserializing checkpoint state")?;
-            checkpoint.set_parent_self(state_current.revision());
-            checkpoint
-                .serialize_link_merge_state(repository.clone(), &link_merge_entries)
-                .await
-                .forward::<MergeError>("serializing checkpoint link merge state")?;
-            checkpoint.set_merge_conflict();
-            let checkpoint_sig = checkpoint
-                .serialize(repository.clone(), token)
-                .await
-                .forward::<MergeError>("serializing checkpoint state")?;
-            crate::instance::store_staged_anchor(&repository, checkpoint_sig)
-                .await
-                .forward::<MergeError>("storing checkpoint anchor")?;
+            // A resumed merge builds on its staged state, which keeps the pins an earlier pass
+            // realized.
+            store_checkpoint(
+                &repository,
+                token,
+                state_staged_opt
+                    .as_ref()
+                    .map_or(state_current.revision(), |staged| staged.revision()),
+                state_current.revision(),
+                &link_merge_entries,
+            )
+            .await?;
         }
     }
-
     // If any link merge produced file conflicts, finalise the parent state as
     // a merge in conflict and stop. Main's merge cannot run safely against an
     // unresolved link state, which is why a resumed merge stops above while a
     // link merged on an earlier pass still holds conflicts.
-    if has_link_conflicts && !dry_run {
+    if nested.has_conflicts && !dry_run {
         let signature = finalize_link_conflict_state(
             &repository,
             token,
             &state_current,
             &merged_links,
-            &pending_conflict_realizes,
+            std::mem::take(&mut nested.pending_conflicts),
+            &reached,
             &link_merge_entries,
         )
         .await?;
+        let missing: Vec<NestedMissingBranches> = merged_links
+            .into_iter()
+            .flat_map(|merged| merged.missing_branches)
+            .collect();
+        create_nested_branches(&missing, branch).await?;
         return Ok(signature);
     }
 
@@ -1773,33 +2939,2390 @@ async fn merge_start_all(
         token,
         branch,
         options,
-        state_current,
         current_branch,
         main_merge,
-        &merged_links,
+        merged_links,
         &link_merge_entries,
+        incoming_links,
+        carried,
+        nested,
+        &mut reached,
+        (&state_base, &state_source, &chosen),
         dry_run,
     ))
     .await
 }
 
-/// The nodes of the links among `eligible` whose node `main_merge`'s diff deletes, as
+/// Reports `link` left out of the merge for `reason`.
+fn skip_link(link: &EligibleLink, reason: LinkMergeSkipReason) {
+    event::LoreEvent::BranchMergeLinkSkipped(LoreBranchMergeLinkSkippedEventData {
+        link_path: LoreString::from(link.shown_path()),
+        repository: link.link_context.id,
+        reason: reason as u8,
+    })
+    .send();
+}
+
+/// Whether `eligible` stays, given `removed`, the links the merge of the repository holding it
+/// removes. A removed link is reported.
+fn kept_by_the_merge(eligible: &EligibleLink, removed: &HashSet<NodeID>) -> bool {
+    let kept = !removed.contains(&eligible.link_reference.local_node);
+    if !kept {
+        lore_info!(
+            "Skipping link at {}, which the merged branch removes",
+            eligible.shown_path()
+        );
+    }
+    kept
+}
+
+/// What a merge's link merges are checked against, with the scope a branch merge carries the
+/// folders links replaced in.
+#[derive(Clone, Copy)]
+enum LinkCheck<'a> {
+    /// The working tree, which holds the links.
+    WorkingTree(&'a carry::CarryScope),
+    /// Nothing: the working tree holds the links only once the merge lands the repository holding
+    /// them.
+    Landing(&'a carry::CarryScope),
+    /// Nothing, for `merge into`, which commits each merge.
+    Commit,
+}
+
+impl<'a> LinkCheck<'a> {
+    /// What the links a merge brings in are checked against.
+    fn landing(self) -> Self {
+        match self {
+            Self::WorkingTree(scope) => Self::Landing(scope),
+            check => check,
+        }
+    }
+
+    /// The scope a branch merge carries the folders links replaced in, `None` for `merge into`.
+    fn scope(self) -> Option<&'a carry::CarryScope> {
+        match self {
+            Self::WorkingTree(scope) | Self::Landing(scope) => Some(scope),
+            Self::Commit => None,
+        }
+    }
+
+    fn is_commit(self) -> bool {
+        matches!(self, Self::Commit)
+    }
+
+    /// `merge into` has no resolve to settle a link's row in, so two links that differ conflict in
+    /// the tree, which it refuses. A branch merge carries a folder a link replaced into the link,
+    /// at every level ([`carry::carried_folders`]).
+    fn settlement(self) -> LinkSettlement {
+        match self {
+            Self::Commit => LinkSettlement::Tree,
+            Self::WorkingTree(_) | Self::Landing(_) => LinkSettlement::CarryingFolders,
+        }
+    }
+}
+
+/// Checks the merge of `branch` into each of `eligible` against what `check` says, with the merges
+/// of the links nested in each, leaving out each link whose merge would change nothing. A link to a
+/// repository in `pins` takes in the revision it maps to, or is left out where a branch chose its
+/// pin, and any other takes in the latest of `branch`.
+/// `holders` are the repositories holding `eligible`, the main repository first.
+///
+/// A link to a repository in `reached`, which a link planned before reaches, is checked at its
+/// own mount and pinned at that merge, skipped where that link is, and refused where the two pin
+/// it differently, or where the merge can conflict and another repository holds that link. A
+/// merge conflicting where none of the links of one holder to its repository are in the working
+/// tree is refused.
+///
+/// Every merge is checked before any is written, so a refused one leaves no merge started. The
+/// first link to each repository is worked out ahead, [`link::MAX_CONCURRENT_LINK_TASKS`] at a
+/// time, and the diff of a repository with links still to come is kept for them, each checking it
+/// at its own mount. The diffs are dropped once planned and worked out again from the same
+/// revisions to be written.
+async fn plan_link_merges(
+    eligible: Vec<EligibleLink>,
+    pins: &HashMap<RepositoryId, MergedPin>,
+    branch: BranchId,
+    holders: &[RepositoryId],
+    reached: &mut FirstReaches,
+    check: LinkCheck<'_>,
+) -> Result<Vec<PlannedLinkMerge>, MergeError> {
+    let sources = link::try_join_links(
+        eligible
+            .iter()
+            .map(async |eligible| match pins.get(&eligible.link_context.id) {
+                Some(&MergedPin::Merge(pin)) => merge_source_of_pin(
+                    &eligible.link_context,
+                    pin,
+                    eligible.read_branch,
+                    eligible.link_reference.signature,
+                )
+                .await
+                .map(|(source, _)| Some(LinkSource::Pin(source))),
+                Some(MergedPin::Chosen { .. }) => Ok(None),
+                // `merge into --link` may have pushed to the remote without touching the local
+                // latest.
+                None => branch::load_latest_preferring_remote(&eligible.link_context, branch)
+                    .await
+                    .forward_any::<MergeError>("loading the merged branch's latest")
+                    .map(|latest| Some(LinkSource::Latest(latest))),
+            })
+            .collect(),
+    )
+    .await?;
+    let mut last_link = HashMap::new();
+    let mut firsts = Vec::new();
+    for (index, (link, source)) in eligible.iter().zip(&sources).enumerate() {
+        let repository = link.link_context.id;
+        if last_link.insert(repository, index).is_none()
+            && let Some(source) = source
+            && reached
+                .get(&repository)
+                .is_none_or(|first| first.brought_in)
+        {
+            firsts.push((index, link.clone(), *source));
+        }
+    }
+    let first_links: HashSet<usize> = firsts.iter().map(|(index, ..)| *index).collect();
+    // Not spawned: the work only reads, so an early return can drop what is in flight.
+    let mut firsts = futures::stream::iter(firsts)
+        .map(|(_, link, source)| FirstLinkMerge::of(link, branch, source, check))
+        .buffered(link::MAX_CONCURRENT_LINK_TASKS);
+    let holder = holders.last().copied().unwrap_or_default();
+    let mut planned_links = Vec::with_capacity(eligible.len());
+    let mut unmounted_conflicts: Vec<(RepositoryId, String)> = Vec::new();
+    let mut mounts: HashMap<RepositoryId, Vec<Mount>> = HashMap::new();
+    let mut kept_checked: Vec<RelativePath> = Vec::new();
+    let mut kept: HashMap<RepositoryId, PreparedMerge> = HashMap::new();
+    for (index, (eligible, source)) in eligible.into_iter().zip(sources).enumerate() {
+        let repository = eligible.link_context.id;
+        let links_follow = last_link.get(&repository).is_some_and(|last| *last > index);
+        let first = if first_links.contains(&index) {
+            firsts.next().await
+        } else {
+            None
+        };
+        let Some(source) = source else {
+            let lands = match pins.get(&repository) {
+                Some(&MergedPin::Chosen { lands }) => lands,
+                _ => None,
+            };
+            skip_chosen(&eligible, holder, lands, reached)?;
+            continue;
+        };
+        if let Some(first_reach) = reached.get_mut(&repository)
+            && !first_reach.brought_in
+        {
+            refuse_reaching_again(first_reach, &eligible, holder)?;
+            refuse_choosing_apart(first_reach, &eligible, false)?;
+            if let Some(reason) = first_reach.skipped {
+                skip_link(&eligible, reason);
+                continue;
+            }
+            first_reach.shared = true;
+            if eligible.mount.is_some() {
+                unmounted_conflicts.retain(|(unmounted, _)| *unmounted != repository);
+            }
+            let reusable = match first.transpose()? {
+                Some(FirstLinkMerge::Prepared { merge, .. }) => Some(merge),
+                _ => kept
+                    .remove(&repository)
+                    .filter(|merge| merge.diffs_for(&eligible)),
+            };
+            let merge = match reusable {
+                Some(merge) => merge,
+                None => Box::pin(prepare_link_merge(&eligible, branch, source, check)).await?,
+            };
+            let checked = check_link_merge(&eligible, check, &merge).await?;
+            // A merge whose carried folders nested planning settled holds the conflicts of those
+            // it leaves, which the check covered.
+            if merge.diff.carried_folders.is_empty()
+                && let Some(current) = &checked.current
+            {
+                kept_checked.push(current.path.clone());
+            }
+            keep_mount(&eligible, check, &checked.source, &mut mounts);
+            if links_follow {
+                kept.insert(repository, merge);
+            }
+            planned_links.push(PlannedLinkMerge {
+                eligible,
+                own: None,
+            });
+            continue;
+        }
+        let first = if let Some(first) = first {
+            first?
+        } else {
+            Box::pin(FirstLinkMerge::of(eligible.clone(), branch, source, check)).await?
+        };
+        let (fast_forward, mut merge) = match first {
+            FirstLinkMerge::Skipped(reason) => {
+                reached
+                    .entry(repository)
+                    .or_insert_with(|| FirstReach::of(&eligible, holder, Some(reason)));
+                lore_debug!("Skipping link at {}: {reason:?}", eligible.shown_path());
+                skip_link(&eligible, reason);
+                continue;
+            }
+            FirstLinkMerge::Prepared {
+                fast_forward,
+                merge,
+            } => (fast_forward, merge),
+        };
+        let CheckedLinkMerge {
+            link_state,
+            source,
+            current,
+        } = check_link_merge(&eligible, check, &merge).await?;
+        // A repository brought in takes each of its links as a first link.
+        let keep = links_follow
+            && reached
+                .get(&repository)
+                .is_none_or(|first| !first.brought_in);
+        if let Some(latest) = fast_forward {
+            keep_mount(&eligible, check, &source, &mut mounts);
+            reached.entry(repository).or_insert_with(|| FirstReach {
+                merged: Some(latest),
+                ..FirstReach::of(&eligible, holder, None)
+            });
+            if keep {
+                kept.insert(repository, merge);
+            }
+            planned_links.push(PlannedLinkMerge {
+                eligible,
+                own: None,
+            });
+            continue;
+        }
+        reached
+            .entry(repository)
+            .or_insert_with(|| FirstReach::of(&eligible, holder, None));
+        keep_mount(&eligible, check, &source, &mut mounts);
+        let merge_source = merge.source;
+        let state_source =
+            state::State::deserialize(eligible.link_context.clone(), merge.diff.source)
+                .await
+                .forward::<MergeError>("deserializing the link's diff source state")?;
+        let nested =
+            if either_holds_links(&eligible.link_context, &link_state, &state_source).await? {
+                Some(
+                    Box::pin(plan_nested_link_merges(
+                        NestedRepository {
+                            link_context: &eligible.link_context,
+                            link_state: &link_state,
+                            state_source,
+                            link_branch: eligible.resolved_branch,
+                            current: current.as_ref(),
+                            mount: eligible.mount.clone().map(|path| Mount { path, source }),
+                            shown_path: eligible.shown_path(),
+                        },
+                        &mut merge,
+                        branch,
+                        holders,
+                        reached,
+                        check,
+                    ))
+                    .await?,
+                )
+            } else {
+                None
+            };
+        // Read after planning the nested merges, which adds the conflicts of the folders whose
+        // changes go into no link.
+        let conflicts = !merge.diff.conflicts.is_empty();
+        if !check.is_commit()
+            && eligible.mount.is_none()
+            && (conflicts
+                || nested
+                    .as_ref()
+                    .is_some_and(NestedLinkMerges::carry_conflicts))
+        {
+            unmounted_conflicts.push((repository, eligible.shown_path().to_owned()));
+        }
+        if keep {
+            kept.insert(repository, merge);
+        }
+        if let Some(first) = reached.get_mut(&repository) {
+            first.conflicts = conflicts || nested.as_ref().is_some_and(|nested| nested.conflicts);
+        }
+        planned_links.push(PlannedLinkMerge {
+            eligible,
+            own: Some(OwnLinkMerge {
+                source: merge_source,
+                current,
+                nested,
+            }),
+        });
+    }
+    if let Some((_, link_path)) = unmounted_conflicts.first() {
+        return Err(conflicts_out_of_the_working_tree(link_path));
+    }
+    for planned in &mut planned_links {
+        let Some(nested) = planned.own.as_mut().and_then(|own| own.nested.as_mut()) else {
+            continue;
+        };
+        nested.mounts = mounts
+            .remove(&planned.eligible.link_context.id)
+            .unwrap_or_default();
+        if let Some(link_path) = nested.unheld.iter().find(|link_path| {
+            nested
+                .mounts
+                .iter()
+                .all(|mount| mount.spell_str(link_path).is_none())
+        }) {
+            return Err(unheld_link_conflict(
+                planned.eligible.shown_path(),
+                link_path,
+            ));
+        }
+        if matches!(check, LinkCheck::WorkingTree(_)) {
+            // The carries were checked at the first mount; they write at every one.
+            Box::pin(
+                nested
+                    .verify_carries_at_other_mounts(&planned.eligible.link_context, &kept_checked),
+            )
+            .await?;
+        }
+    }
+    Ok(planned_links)
+}
+
+/// Leaves out `eligible`, whose pin a branch chose and whose row lands at `lands` where this branch
+/// left it, as a first link to its repository from `holder` that takes no merge, or as a further
+/// link that pins what the first does. Refuses a repository a link the merged branch adds brought
+/// in, whose merge the row can't land at.
+fn skip_chosen(
+    eligible: &EligibleLink,
+    holder: RepositoryId,
+    lands: Option<Hash>,
+    reached: &mut FirstReaches,
+) -> Result<(), MergeError> {
+    let reason = LinkMergeSkipReason::PinChosen;
+    match reached.get_mut(&eligible.link_context.id) {
+        Some(first_reach) if first_reach.brought_in => {
+            return Err(adding_to_a_chosen_pin(
+                eligible.link_context.id,
+                &first_reach.link_path,
+                eligible.shown_path(),
+            ));
+        }
+        Some(first_reach) => {
+            refuse_reaching_again(first_reach, eligible, holder)?;
+            refuse_choosing_apart(first_reach, eligible, true)?;
+        }
+        None => {
+            reached.insert(
+                eligible.link_context.id,
+                FirstReach {
+                    lands,
+                    ..FirstReach::of(eligible, holder, Some(reason))
+                },
+            );
+        }
+    }
+    lore_debug!("Skipping link at {}: {reason:?}", eligible.shown_path());
+    skip_link(eligible, reason);
+    Ok(())
+}
+
+/// Keeps the mount of `eligible`, which materializes `source` of its repository, in `mounts`,
+/// where `check` is [`LinkCheck::WorkingTree`].
+fn keep_mount(
+    eligible: &EligibleLink,
+    check: LinkCheck<'_>,
+    source: &RelativePath,
+    mounts: &mut HashMap<RepositoryId, Vec<Mount>>,
+) {
+    if let Some(path) = eligible
+        .mount
+        .clone()
+        .filter(|_| matches!(check, LinkCheck::WorkingTree(_)))
+    {
+        mounts
+            .entry(eligible.link_context.id)
+            .or_default()
+            .push(Mount {
+                path,
+                source: source.clone(),
+            });
+    }
+}
+
+/// What `eligible`, the first link to its repository, takes of `source`, the revision of `branch`
+/// it merges: nothing, or the merge, unchecked against the working tree, with the revision it moves
+/// to with no merge.
+#[allow(clippy::large_enum_variant)]
+enum FirstLinkMerge {
+    Skipped(LinkMergeSkipReason),
+    Prepared {
+        fast_forward: Option<Hash>,
+        merge: PreparedMerge,
+    },
+}
+
+impl FirstLinkMerge {
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn of(
+        eligible: EligibleLink,
+        branch: BranchId,
+        source: LinkSource,
+        check: LinkCheck<'_>,
+    ) -> impl Future<Output = Result<Self, MergeError>> {
+        async move {
+            let revision = source.revision();
+            let fast_forward = fast_forward(&eligible, branch, source).await;
+            if fast_forward.is_none()
+                && let Some(reason) =
+                    link_merge_skip(&eligible, source.branch(branch), revision).await
+            {
+                return Ok(Self::Skipped(reason));
+            }
+            let merge = prepare_link_merge(&eligible, branch, source, check).await?;
+            Ok(Self::Prepared {
+                fast_forward,
+                merge,
+            })
+        }
+    }
+}
+
+/// `source`, the revision of `branch` `eligible` takes in, where it was made on the branch the
+/// link reads and the link's pin is on its history: the link moves to it with no merge revision. A
+/// link whose repository lacks the branch it follows reads `branch`, and makes that branch only by
+/// a commit.
+async fn fast_forward(
+    eligible: &EligibleLink,
+    branch: BranchId,
+    source: LinkSource,
+) -> Option<Hash> {
+    let pin = eligible.link_reference.signature;
+    let revision = source.revision();
+    (source.branch(branch) == eligible.read_branch
+        && !revision.is_zero()
+        && pin != revision
+        && matches!(
+            find::try_is_on_recent_history(&eligible.link_context, revision, pin).await,
+            Ok(true)
+        ))
+    .then_some(revision)
+}
+
+/// The revision of a link's repository its merge takes in.
+#[derive(Clone, Copy)]
+enum LinkSource {
+    /// The revision the merged branch pins, merged from the branch it was made on.
+    Pin(MergeSource),
+    /// The latest of the merged branch, for a merge of the link alone and a repository the merged
+    /// branch doesn't pin.
+    Latest(Hash),
+}
+
+impl LinkSource {
+    fn revision(self) -> Hash {
+        match self {
+            Self::Pin(source) => source.revision,
+            Self::Latest(latest) => latest,
+        }
+    }
+
+    /// The branch the revision is on, where the merged branch is `merged`.
+    fn branch(self, merged: BranchId) -> BranchId {
+        match self {
+            Self::Pin(source) => source.source_branch,
+            Self::Latest(_) => merged,
+        }
+    }
+}
+
+/// Why `eligible` takes no merge of `source`, a revision of `branch`, where it takes none.
+async fn link_merge_skip(
+    eligible: &EligibleLink,
+    branch: BranchId,
+    source: Hash,
+) -> Option<LinkMergeSkipReason> {
+    if !source.is_zero() && eligible.link_reference.signature == source {
+        return Some(LinkMergeSkipReason::AlreadyAtSource);
+    }
+    // Avoid creating an unnecessary merge commit when one side is simply
+    // ahead of the other.
+    (!link::link_has_content_divergence(
+        &eligible.link_context,
+        branch,
+        source,
+        eligible.read_branch,
+        eligible.link_reference.signature,
+    )
+    .await)
+        .then_some(LinkMergeSkipReason::NoContentDivergence)
+}
+
+/// Where a link's merge is checked against the working tree.
+struct CheckedLinkMerge {
+    link_state: Arc<State>,
+    /// The subtree the link mounts.
+    source: RelativePath,
+    current: Option<NodeMapping>,
+}
+
+/// Works out the merge of `source`, a revision of `branch`, into `eligible`'s repository,
+/// unchecked against the working tree.
+async fn prepare_link_merge(
+    eligible: &EligibleLink,
+    branch: BranchId,
+    source: LinkSource,
+    check: LinkCheck<'_>,
+) -> Result<PreparedMerge, MergeError> {
+    let repository = &eligible.link_context;
+    let merge = async {
+        let source = match source {
+            LinkSource::Pin(source) => source,
+            LinkSource::Latest(_) => {
+                resolve_merge_source(
+                    repository,
+                    branch,
+                    eligible.read_branch,
+                    eligible.link_reference.signature,
+                )
+                .await?
+            }
+        };
+        prepare_merge(repository.clone(), source, None, check.settlement()).await
+    };
+    merge
+        .await
+        .forward_with::<MergeError, _>(|| format!("merging link {}", eligible.shown_path()))
+}
+
+/// Checks `merge`, the merge of `eligible`'s repository, against the working tree at its mount,
+/// where `check` is [`LinkCheck::WorkingTree`], refusing one that deletes the subtree it mounts.
+async fn check_link_merge(
+    eligible: &EligibleLink,
+    check: LinkCheck<'_>,
+    merge: &PreparedMerge,
+) -> Result<CheckedLinkMerge, MergeError> {
+    let link_state = state::State::deserialize(
+        eligible.link_context.clone(),
+        eligible.link_reference.signature,
+    )
+    .await
+    .forward::<MergeError>("deserializing eligible link state")?;
+    let source = link::link_source_path(
+        eligible.link_context.clone(),
+        &link_state,
+        eligible.link_node.child,
+    )
+    .await
+    .forward::<MergeError>("resolving the path the link exposes")?;
+    let current = eligible
+        .mount
+        .clone()
+        .filter(|_| matches!(check, LinkCheck::WorkingTree(_)))
+        .map(|path| NodeMapping {
+            repository: eligible.link_context.clone(),
+            state: link_state.clone(),
+            path,
+            node: eligible.link_node.child,
+        });
+    if let Some(current) = &current {
+        verify_link_working_tree(&eligible.link_context, current, &merge.diff)
+            .await
+            .forward_with::<MergeError, _>(|| format!("merging link {}", eligible.shown_path()))?;
+    }
+    refuse_deleting_the_mount(eligible, &source, merge)?;
+    Ok(CheckedLinkMerge {
+        link_state,
+        source,
+        current,
+    })
+}
+
+/// Refuses `again`, a later link of `holder` to the repository `first` reaches, where the two pin
+/// it at different revisions or on different branches, which would merge it twice, or where its
+/// merge can conflict and `first` is held by another repository.
+fn refuse_reaching_again(
+    first: &FirstReach,
+    again: &EligibleLink,
+    holder: RepositoryId,
+) -> Result<(), MergeError> {
+    let repository = again.link_context.id;
+    if (first.signature, first.branch) != (again.link_reference.signature, again.resolved_branch) {
+        return Err(pinned_differently(
+            repository,
+            &first.link_path,
+            again.shown_path(),
+        ));
+    }
+    if first.conflicts_beyond(holder) {
+        return Err(conflicting_in_two_holders(
+            repository,
+            &first.link_path,
+            again.shown_path(),
+        ));
+    }
+    Ok(())
+}
+
+/// The refusal of a merge that adds the link at `added` to `repository`, whose pin at `chosen` a
+/// branch chose, where the merge can't tell where the added link lands.
+fn adding_to_a_chosen_pin(repository: RepositoryId, added: &str, chosen: &str) -> MergeError {
+    InvalidArguments {
+        reason: format!(
+            "the merged branch adds the link at {} to repository {repository}, whose pin at {} a \
+             branch chose rather than moved by work, so the merge can't tell where the added link \
+             lands. Pin the links to the repository alike on one branch and merge again",
+            link::display_path(added),
+            link::display_path(chosen)
+        ),
+    }
+    .into()
+}
+
+/// Refuses `again`, a later link to the repository `first` reaches, where a branch chose the pin of
+/// one of the two, as `chosen` says of `again`, and not of the other: one would take a merge of the
+/// repository and the other its row's pin.
+fn refuse_choosing_apart(
+    first: &FirstReach,
+    again: &EligibleLink,
+    chosen: bool,
+) -> Result<(), MergeError> {
+    if (first.skipped == Some(LinkMergeSkipReason::PinChosen)) == chosen {
+        return Ok(());
+    }
+    Err(InvalidArguments {
+        reason: format!(
+            "the links at {} and {} reach repository {}, and a branch chose the pin of only one of \
+             them rather than moving it by work. Pin the repository alike under both links on each \
+             branch and merge again",
+            link::display_path(&first.link_path),
+            link::display_path(again.shown_path()),
+            again.link_context.id
+        ),
+    }
+    .into())
+}
+
+/// The refusal of a merge of `repository` into the link at `path`, which the merged branch pins at
+/// different revisions.
+fn merged_pinned_differently(repository: RepositoryId, path: &str) -> MergeError {
+    InvalidArguments {
+        reason: format!(
+            "the merged branch pins repository {repository}, linked at {}, at different \
+             revisions. Pin them alike there with `lore link update <path> --pin <revision>`, \
+             commit, and merge again",
+            link::display_path(path)
+        ),
+    }
+    .into()
+}
+
+/// The refusal of a merge of `repository`, which the links at `first_path` and `path` pin at
+/// different revisions or branches.
+fn pinned_differently(repository: RepositoryId, first_path: &str, path: &str) -> MergeError {
+    InvalidArguments {
+        reason: format!(
+            "the links at {} and {} pin repository {repository} at different revisions or \
+             branches. Pin them alike with `lore link update <path> --pin <revision>`, commit, \
+             and merge again",
+            link::display_path(first_path),
+            link::display_path(path)
+        ),
+    }
+    .into()
+}
+
+/// The refusal of a merge of `repository`, which the links at `first_path` and `path`, held by
+/// two repositories, reach, where its merge can conflict: a resolve settles the links of one
+/// holder alone.
+fn conflicting_in_two_holders(
+    repository: RepositoryId,
+    first_path: &str,
+    path: &str,
+) -> MergeError {
+    NotSupported {
+        operation: format!(
+            "merging repository {repository}, which the links at {} and {} reach, where its merge \
+             can conflict",
+            link::display_path(first_path),
+            link::display_path(path)
+        ),
+    }
+    .into()
+}
+
+/// The refusal of a merge in which the links at `first_path` and `path`, which the merged branch
+/// adds, reach `repository`: the two would take different merges of it.
+fn reaching_brought_in(repository: RepositoryId, first_path: &str, path: &str) -> MergeError {
+    NotSupported {
+        operation: format!(
+            "merging repository {repository}, which the links at {} and {} the merged branch adds \
+             reach",
+            link::display_path(first_path),
+            link::display_path(path)
+        ),
+    }
+    .into()
+}
+
+/// A linked repository whose merge [`plan_nested_link_merges`] checks the nested merges of.
+struct NestedRepository<'a> {
+    link_context: &'a Arc<RepositoryContext>,
+    /// The revision its merge starts from.
+    link_state: &'a Arc<State>,
+    /// The merged side of its merge.
+    state_source: Arc<State>,
+    link_branch: BranchId,
+    /// The revision its merge starts from, at the path the working tree holds it, `None` where
+    /// the merge is checked against no working tree.
+    current: Option<&'a NodeMapping>,
+    /// Where the working tree materializes it.
+    mount: Option<Mount>,
+    /// The path the merge reports it at.
+    shown_path: &'a str,
+}
+
+/// Checks what `checked`, the merge of `repository`, does to the links it holds: the links its
+/// diff deletes are removed, the others are merged in their own right, the links the merged branch
+/// adds are brought in, and the pins of the rest are carried. A link to a repository among
+/// `holders`, the repositories holding this one, and a link past `MAX_LINK_DEPTH` keep only their
+/// carried pins. The merges are checked against what `check` says. A row both branches moved is
+/// refused where `check` is [`LinkCheck::Commit`], and is returned as unheld where `mount` leaves
+/// it out, for the caller to check against the other mounts.
+///
+/// The changes of a folder the repository's merge finds replaced with a link are carried into
+/// the link as the scope of `check` reads ([`carry::carried_folders`]), and the folders carried
+/// into none are left in conflict in `checked`, where a resolve reaches them, and refuse the merge
+/// otherwise. Past `MAX_LINK_DEPTH` such a folder refuses the merge. `merge into` carries none:
+/// its diff leaves such a folder in conflict in the tree.
+async fn plan_nested_link_merges(
+    repository: NestedRepository<'_>,
+    checked: &mut PreparedMerge,
+    branch: BranchId,
+    holders: &[RepositoryId],
+    reached: &mut FirstReaches,
+    check: LinkCheck<'_>,
+) -> Result<NestedLinkMerges, MergeError> {
+    let NestedRepository {
+        link_context,
+        link_state,
+        state_source,
+        link_branch,
+        current,
+        mount,
+        shown_path,
+    } = repository;
+    let at_limit = holders.len() >= state::MAX_LINK_DEPTH;
+    let chain = [holders, &[link_context.id]].concat();
+    let mut eligible = if at_limit {
+        Vec::new()
+    } else {
+        enumerate_eligible_links(
+            link_context,
+            link_state,
+            branch,
+            link_branch,
+            mount.as_ref(),
+        )
+        .await?
+    };
+    let removed = links_the_merge_removes(checked, &eligible);
+    eligible.retain(|nested| {
+        if chain.contains(&nested.link_context.id) {
+            lore_debug!(
+                "Skipping link at {}, back to a repository the merge is inside",
+                nested.shown_path()
+            );
+            return false;
+        }
+        kept_by_the_merge(nested, &removed)
+    });
+    let base = checked.diff.base;
+
+    let state_base = state::State::deserialize(link_context.clone(), base)
+        .await
+        .forward::<MergeError>("deserializing the link's diff base state")?;
+    let pins = merged_pins(
+        link_context,
+        (&state_base, &state_source),
+        link_branch,
+        &eligible,
+    )
+    .await?;
+    let chosen = chosen_nodes(&eligible, &pins);
+    let planned = plan_link_merges(eligible, &pins, branch, &chain, reached, check).await?;
+    let incoming = if at_limit {
+        Vec::new()
+    } else {
+        plan_incoming_links(
+            link_context,
+            (link_state, &state_base, &state_source),
+            (branch, link_branch),
+            &chain,
+            mount.as_ref(),
+            reached,
+            check,
+        )
+        .await?
+    };
+    let carried = if let Some(scope) = check.scope().filter(|_| !at_limit) {
+        let holder = carry::Holder {
+            repository: link_context,
+            current,
+            mounts: mount.as_slice(),
+            shown_path,
+        };
+        Some(
+            Box::pin(carry::carried_folders(
+                holder,
+                &mut checked.diff,
+                (link_state, &state_source),
+                (&incoming, reached),
+                scope,
+            ))
+            .await?,
+        )
+    } else {
+        if let Some(folder) = checked.diff.carried_folders.first() {
+            return Err(uncarried_folder_out_of_reach(
+                &mount,
+                shown_path,
+                &folder.mount,
+            ));
+        }
+        None
+    };
+    // A resolve settles a folder left in conflict inside a repository the main repository links,
+    // and no deeper: `holders` holds the main repository and each linked repository above this.
+    if holders.len() > 1
+        && let Some(folder) = carried
+            .as_ref()
+            .and_then(|carried| carried.kept_mounts.first())
+    {
+        return Err(uncarried_folder_out_of_reach(&mount, shown_path, folder));
+    }
+    let mut left_out = links_the_diff_replaces(link_context, link_state, &checked.diff).await?;
+    left_out.extend(
+        planned
+            .iter()
+            .map(|planned| planned.eligible.link_reference.local_node),
+    );
+    let held = mount
+        .as_ref()
+        .filter(|_| matches!(check, LinkCheck::WorkingTree(_)));
+    let (conflicts, carries) = check_link_pins(
+        link_context,
+        link_state,
+        link_branch,
+        (&state_base, &state_source),
+        (&left_out, &chosen),
+        held,
+    )
+    .await?;
+    // A divergent row is settled at its mount, which the working tree has to hold through this
+    // mount or another mount of the repository the caller checks.
+    let unheld: Vec<String> = conflicts
+        .iter()
+        .filter(|conflict| held.is_none_or(|mount| mount.spell_str(&conflict.link_path).is_none()))
+        .map(|conflict| conflict.link_path.clone())
+        .collect();
+    if check.is_commit() && !unheld.is_empty() {
+        return Err(conflicting_link_into(shown_path));
+    }
+    let conflicts = !conflicts.is_empty()
+        || carried
+            .as_ref()
+            .is_some_and(carry::CarriedFolders::can_conflict)
+        || incoming
+            .iter()
+            .any(|incoming| matches!(incoming.merge, IncomingMerge::Merge(..)))
+        || planned.iter().any(|planned| {
+            reached
+                .get(&planned.eligible.link_context.id)
+                .is_some_and(|reached| reached.conflicts)
+        });
+    Ok(NestedLinkMerges {
+        planned,
+        conflicts,
+        incoming,
+        carries,
+        carried,
+        mount,
+        mounts: Vec::new(),
+        sources: Vec::new(),
+        unheld,
+        chosen,
+        state_base,
+        state_source,
+        shown_path: shown_path.to_owned(),
+        link_state: link_state.clone(),
+    })
+}
+
+/// The refusal of a merge leaving in conflict `folder`, a path of the repository `mounts` show,
+/// which one branch replaced with a link and the other changed, inside the link at `shown_path`,
+/// where no resolve can settle it. The folder is named as [`shown_in`] spells it.
+fn uncarried_folder_out_of_reach<'a>(
+    mounts: impl IntoIterator<Item = &'a Mount>,
+    shown_path: &str,
+    folder: &RelativePath,
+) -> MergeError {
+    let folder = shown_in(mounts, shown_path, folder);
+    NotSupported {
+        operation: format!(
+            "merging the folder {folder}, which one branch replaced with a link and the other \
+             changed, where it would stay in conflict and couldn't be resolved. Merge the \
+             branches of the linked repository at {shown_path} in an instance of it first"
+        ),
+    }
+    .into()
+}
+
+/// The refusal of a merge of the link at `shown_path`, inside which both branches moved the pin of
+/// the link at `link_path`, which no mount in the working tree holds to settle it at.
+fn unheld_link_conflict(shown_path: &str, link_path: &str) -> MergeError {
+    NotSupported {
+        operation: format!(
+            "merging the link at {shown_path}, inside which both branches moved the pin of the \
+             link at {link_path}, where the working tree holds none of it"
+        ),
+    }
+    .into()
+}
+
+/// The refusal of a merge of the link at `link_path` that conflicts where the working tree holds
+/// none of the link, so no marker can be written.
+fn conflicts_out_of_the_working_tree(link_path: &str) -> MergeError {
+    NotSupported {
+        operation: format!(
+            "merging the link at {link_path}, which conflicts where the working tree holds none of \
+             it"
+        ),
+    }
+    .into()
+}
+
+/// What writing a merge's link merges takes.
+#[derive(Clone, Copy)]
+struct MergeWrite<'a> {
+    token: &'a RepositoryWriteToken,
+    inherit: &'a MetadataInherit,
+    dry_run: bool,
+}
+
+/// What a link's merge, with the merges nested in it, leaves for the main repository's merge.
+#[derive(Default)]
+struct LinkMergeOutcome {
+    has_conflicts: bool,
+    /// Whether a row inside the link awaits the user's choice.
+    unresolved_pins: bool,
+    /// The conflicts to mark at their mounts once the main repository stages the pins.
+    pending_conflicts: Vec<PendingConflictRealize>,
+    /// Created once the merge can no longer fail.
+    missing_branches: Vec<NestedMissingBranches>,
+}
+
+impl LinkMergeOutcome {
+    fn absorb(&mut self, other: LinkMergeOutcome) {
+        self.has_conflicts |= other.has_conflicts;
+        self.unresolved_pins |= other.unresolved_pins;
+        self.pending_conflicts.extend(other.pending_conflicts);
+        self.missing_branches.extend(other.missing_branches);
+    }
+}
+
+/// A link whose merge [`write_link_merge`] wrote.
+struct WrittenLink {
+    eligible: EligibleLink,
+    /// The staged revision of the merge, which the link is pinned at.
+    signature: Hash,
+    outcome: LinkMergeOutcome,
+}
+
+/// Writes `planned`'s merge, and in it the merges of the links its repository holds, recording
+/// each in `reached`. A link pinned at the merge of a repository another link reaches takes that
+/// merge, or `None` where that link's merge wrote nothing.
+///
+/// Boxes the future because only a merge that reaches links writes a link merge. Returning a
+/// `dyn Future` stops the compiler's proof that a caller's future is `Send` at the box. With a
+/// concrete future type, boxed or not, the proof walks on through the merge's working tree writes
+/// and can exceed the compiler's default recursion limit.
+fn write_link_merge<'a>(
+    write: MergeWrite<'a>,
+    planned: PlannedLinkMerge,
+    reached: &'a mut FirstReaches,
+) -> crate::BoxFuture<'a, Result<Option<WrittenLink>, MergeError>> {
+    Box::pin(async move {
+        let PlannedLinkMerge { eligible, own } = planned;
+        let Some(OwnLinkMerge {
+            source,
+            current,
+            nested,
+        }) = own
+        else {
+            return Ok(reached
+                .get(&eligible.link_context.id)
+                .and_then(|reached| reached.merged)
+                .map(|signature| WrittenLink {
+                    eligible,
+                    signature,
+                    outcome: LinkMergeOutcome::default(),
+                }));
+        };
+        let link_context = &eligible.link_context;
+        let merge = prepare_written(
+            link_context,
+            source,
+            current,
+            nested.as_ref(),
+            write.dry_run,
+        )
+        .await
+        .forward_with::<MergeError, _>(|| format!("merging link {}", eligible.shown_path()))?;
+        let (signature, conflict_context, nested_outcome) = write_repository_merge(
+            write,
+            link_context,
+            merge,
+            nested,
+            eligible.shown_path(),
+            reached,
+        )
+        .await?;
+
+        // The markers are realized once `stage_link_pin` puts the link's pre-merge content on disk,
+        // whose file-system verify would otherwise reject the on-disk size as locally modified
+        // ([`conflicts_at_every_mount`]).
+        reached
+            .entry(eligible.link_context.id)
+            .and_modify(|reached| {
+                reached.merged = Some(signature);
+                reached.conflict = conflict_context.filter(|_| !write.dry_run);
+            });
+        Ok(Some(WrittenLink {
+            eligible,
+            signature,
+            outcome: nested_outcome,
+        }))
+    })
+}
+
+/// The merge of `link_context` from `source`, worked out again to be written, with its folders
+/// replaced with links settled as `nested`, its check, carries them ([`carry::settle_written`]).
+async fn prepare_written(
+    link_context: &Arc<RepositoryContext>,
+    source: MergeSource,
+    current: Option<NodeMapping>,
+    nested: Option<&NestedLinkMerges>,
+    dry_run: bool,
+) -> Result<PreparedMerge, MergeError> {
+    let mut merge = prepare_merge(
+        link_context.clone(),
+        source,
+        current,
+        LinkSettlement::CarryingFolders,
+    )
+    .await?;
+    let carried = nested.and_then(|nested| nested.carried.as_ref());
+    carry::settle_written(link_context, &mut merge.diff, carried, dry_run).await?;
+    Ok(merge)
+}
+
+/// Writes `merge`, of `link_context`, and in it what `nested` plans for the links the repository
+/// holds. Returns the revision to pin the repository at, the conflicts of its own merge to
+/// realize, and what the merge leaves, its own conflicts among it. `shown_path` names the
+/// repository in errors.
+async fn write_repository_merge(
+    write: MergeWrite<'_>,
+    link_context: &Arc<RepositoryContext>,
+    merge: PreparedMerge,
+    nested: Option<NestedLinkMerges>,
+    shown_path: &str,
+    reached: &mut FirstReaches,
+) -> Result<(Hash, Option<ConflictRealizeContext>, LinkMergeOutcome), MergeError> {
+    let link_branch = merge.source.current_branch;
+    let result = apply_prepared_merge(link_context.clone(), write.token, merge, write.inherit)
+        .await
+        .forward_with::<MergeError, _>(|| format!("merging link {shown_path}"))?;
+    let (signature, mut outcome) = match nested {
+        Some(nested) => {
+            Box::pin(stage_nested(
+                write,
+                link_context,
+                link_branch,
+                &result,
+                nested,
+                reached,
+            ))
+            .await?
+        }
+        None => (result.signature, LinkMergeOutcome::default()),
+    };
+    outcome.has_conflicts |= result.has_conflicts;
+    Ok((signature, result.conflict_context, outcome))
+}
+
+/// Stages in `merged`, the merge of `link_context` on `link_branch`, what `nested` plans for the
+/// links that repository holds, with the changes of the folders its merge found replaced with
+/// links carried into them, returning the merge's revision and what the nested merges leave.
+///
+/// The pins are staged in the state alone: staging the repository's pin realizes them in the
+/// working tree with the rest of its merge, and the conflicts the carries leave are written then.
+async fn stage_nested(
+    write: MergeWrite<'_>,
+    link_context: &Arc<RepositoryContext>,
+    link_branch: BranchId,
+    merged: &MergeRepositoryResult,
+    mut nested: NestedLinkMerges,
+    reached: &mut FirstReaches,
+) -> Result<(Hash, LinkMergeOutcome), MergeError> {
+    let state_staged = &merged.state_staged;
+    let rows = link::LinkRows::read(state_staged, link_context.clone())
+        .await
+        .forward::<MergeError>("listing the merged link's links")?;
+    let mut outcome = LinkMergeOutcome::default();
+    let mut merged_nodes = Vec::with_capacity(nested.planned.len());
+    let mut entries = Vec::with_capacity(nested.planned.len());
+    let mut missing = Vec::new();
+    for planned in std::mem::take(&mut nested.planned) {
+        let Some(link_path) =
+            merged_nested_link_path(link_context, &rows, &planned.eligible, link_branch).await?
+        else {
+            // A later link reaching the same repository is pinned at this merge.
+            let shared = planned.own.is_some()
+                && reached
+                    .get(&planned.eligible.link_context.id)
+                    .is_some_and(|reached| reached.shared);
+            if shared && let Some(written) = write_link_merge(write, planned, reached).await? {
+                outcome.absorb(written.outcome);
+            }
+            continue;
+        };
+        let Some(WrittenLink {
+            eligible,
+            signature,
+            outcome: link_outcome,
+        }) = write_link_merge(write, planned, reached).await?
+        else {
+            continue;
+        };
+        outcome.absorb(link_outcome);
+        merged_nodes.push(eligible.link_reference.local_node);
+        entries.push(LinkMergeEntry::rollback(eligible.link_reference));
+        if !write.dry_run {
+            stage_nested_link_pin(link_context, state_staged, &eligible, link_path, signature)
+                .await?;
+        }
+    }
+
+    for incoming in std::mem::take(&mut nested.incoming) {
+        let landed = land_incoming_links(
+            link_context,
+            write,
+            state_staged,
+            incoming,
+            link::LinkPinRealize::StateOnly,
+            nested.mount.as_ref(),
+            reached,
+        )
+        .await?;
+        merged_nodes.extend(landed.nodes);
+        entries.extend(landed.entries);
+        missing.extend(landed.missing_branch);
+        outcome.absorb(landed.outcome);
+    }
+    if !missing.is_empty() {
+        outcome.missing_branches.push(NestedMissingBranches {
+            holder: link_context.clone(),
+            holder_branch: link_branch,
+            missing,
+        });
+    }
+    if let Some(carried) = nested.carried.take() {
+        let mounts = nested.shown_mounts();
+        let holder = carry::Holder {
+            repository: link_context,
+            current: None,
+            mounts: &mounts,
+            shown_path: &nested.shown_path,
+        };
+        let (conflicted, pending) = carried
+            .carry_into(
+                holder,
+                write.token,
+                state_staged,
+                (&mut entries, &mut merged_nodes),
+                write.dry_run,
+            )
+            .await?;
+        outcome.has_conflicts |= conflicted;
+        outcome.pending_conflicts.extend(pending);
+    }
+
+    let (conflicts, carried) = carry_link_pins(
+        link_context,
+        state_staged,
+        link_branch,
+        &nested.state_source,
+        nested.state_base.clone(),
+        (&merged_nodes, &nested.chosen),
+        write.dry_run,
+    )
+    .await?;
+    let mounts = if conflicts.is_empty() {
+        Vec::new()
+    } else {
+        nested.shown_mounts()
+    };
+    let spelled: Vec<link::LinkPinConflict> = conflicts
+        .iter()
+        .filter_map(|conflict| {
+            let path = mounts
+                .iter()
+                .find_map(|mount| mount.spell_str(&conflict.link_path))?;
+            Some(link::LinkPinConflict {
+                link_path: path.to_string(),
+                ..*conflict
+            })
+        })
+        .collect();
+    send_link_pin_conflicts(link_context, link_branch, &spelled).await;
+    outcome.unresolved_pins |= !conflicts.is_empty();
+    if write.dry_run || (merged_nodes.is_empty() && !carried && conflicts.is_empty()) {
+        return Ok((merged.signature, outcome));
+    }
+    record_link_merge_state(link_context.clone(), state_staged, &entries, &conflicts).await?;
+    let signature = state_staged
+        .serialize(link_context.clone(), write.token)
+        .await
+        .forward::<MergeError>("serializing the merged link's staged state")?;
+    Ok((signature, outcome))
+}
+
+/// Carries onto `state`, the merge of `link_context` on `link_branch` from `state_base`, the pins
+/// of the links only `state_source`, the merged side, moved, but for those of `merged_nodes`,
+/// merged in their own right, and for all of them on a `dry_run`. The rows of `chosen`, whose pin
+/// a branch chose, merge three ways, pin included. Returns the rows both branches
+/// moved, and whether a pin was carried.
+#[allow(clippy::too_many_arguments)]
+async fn carry_link_pins(
+    link_context: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    link_branch: BranchId,
+    state_source: &Arc<State>,
+    state_base: Arc<State>,
+    (merged_nodes, chosen): (&[NodeID], &[NodeID]),
+    dry_run: bool,
+) -> Result<(Vec<link::LinkPinConflict>, bool), MergeError> {
+    let link::LinkPinClassification { planned, conflicts } = link::classify_link_pins(
+        link_context.clone(),
+        state,
+        link_branch,
+        state_source,
+        link::LinkPinResolution::ThreeWay(state_base),
+        (merged_nodes, chosen),
+    )
+    .await
+    .forward::<MergeError>("comparing link pins with the merged branch")?;
+    let carried = !planned.is_empty();
+    if carried && !dry_run {
+        link::apply_link_pins(
+            link_context.clone(),
+            state,
+            planned,
+            link::LinkPinRealize::StateOnly,
+        )
+        .await
+        .forward::<MergeError>("carrying link pins from the merged branch")?;
+    }
+    Ok((conflicts, carried))
+}
+
+/// Where `rows`, of the merge of `link_context` on `link_branch`, hold `link`, a link merged in its
+/// own right, or `None` where the merge removes or replaces it.
+async fn merged_nested_link_path(
+    link_context: &Arc<RepositoryContext>,
+    rows: &link::LinkRows,
+    link: &EligibleLink,
+    link_branch: BranchId,
+) -> Result<Option<RelativePath>, MergeError> {
+    let link_path = link::merged_link_path(
+        link_context,
+        rows,
+        link.link_reference.local_node,
+        link.link_context.id,
+        link.resolved_branch,
+        link_branch,
+    )
+    .await
+    .forward_with::<MergeError, _>(|| format!("locating the merged link {}", link.shown_path()))?;
+    if link_path.is_none() {
+        lore_info!(
+            "The merge removes or replaces link {}, which leaves out its pin",
+            link.shown_path()
+        );
+    }
+    Ok(link_path)
+}
+
+/// Stages `link` at `link_path` of `state`, the merge of `link_context`, pinned at `signature`, the
+/// revision its own merge produced, in the state alone.
+async fn stage_nested_link_pin(
+    link_context: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    link: &EligibleLink,
+    link_path: RelativePath,
+    signature: Hash,
+) -> Result<(), MergeError> {
+    link::stage_link_pin(
+        link_context.clone(),
+        state,
+        &link.link_context,
+        link_path,
+        link.link_node,
+        link.link_reference.signature,
+        signature,
+        link.link_reference.branch,
+        link::LinkMountSource::SamePath,
+        link::LinkPinRealize::StateOnly,
+    )
+    .await
+    .forward_with::<MergeError, _>(|| {
+        format!("staging merged link pin for {}", link.shown_path())
+    })?;
+    Ok(())
+}
+
+/// The branches a nested merge needs for the links it brings in.
+struct NestedMissingBranches {
+    /// The repository holding the links, on `holder_branch`.
+    holder: Arc<RepositoryContext>,
+    holder_branch: BranchId,
+    missing: Vec<MissingBranch>,
+}
+
+impl NestedMissingBranches {
+    fn merged_links(&self) -> link::MergedLinks<'_> {
+        link::MergedLinks {
+            holder: &self.holder,
+            incoming: &self.missing,
+            branch: self.holder_branch,
+        }
+    }
+}
+
+/// Creates the branches `merged`, needed by the links that merges of `merged_branch` bring in,
+/// all or none.
+async fn create_merged_links_branches(
+    merged: &[link::MergedLinks<'_>],
+    merged_branch: BranchId,
+) -> Result<(), MergeError> {
+    link::create_branches_for_merged_links(merged, merged_branch)
+        .await
+        .forward::<MergeError>("creating branches for merged links")
+}
+
+/// Creates the branches `missing`, needed by the links that nested merges of `merged_branch` bring
+/// in, all or none.
+async fn create_nested_branches(
+    missing: &[NestedMissingBranches],
+    merged_branch: BranchId,
+) -> Result<(), MergeError> {
+    let merged: Vec<_> = missing
+        .iter()
+        .map(NestedMissingBranches::merged_links)
+        .collect();
+    create_merged_links_branches(&merged, merged_branch).await
+}
+
+/// Refuses a merge resumed with a link among `merged_links`, merged on an earlier pass, whose merge
+/// deletes the subtree it mounts or a directory above it, unless the merge removes the link
+/// itself, as `removed_links` says.
+async fn refuse_resumed_links_deleting_their_mount(
+    merged_links: &[MergedLink],
+    removed_links: &HashSet<NodeID>,
+) -> Result<(), MergeError> {
+    for merged in merged_links {
+        if merged.link_node.child == ROOT_NODE
+            || removed_links.contains(&merged.link_reference.local_node)
+        {
+            continue;
+        }
+        let link_state =
+            state::State::deserialize(merged.link_context.clone(), merged.new_signature)
+                .await
+                .forward::<MergeError>("deserializing resumed link state")?;
+        if commit::staged_for_deletion(&merged.link_context, &link_state, merged.link_node.child)
+            .await
+            .forward::<MergeError>("reading the resumed link's mount")?
+        {
+            let mounted = link::link_source_path(
+                merged.link_context.clone(),
+                &link_state,
+                merged.link_node.child,
+            )
+            .await
+            .forward::<MergeError>("resolving the path the link exposes")?;
+            return Err(deleted_mount(&merged.link_path, &mounted));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses `merge` of `link`, which mounts `mounted`, where it deletes that subtree or a directory
+/// above it.
+fn refuse_deleting_the_mount(
+    link: &EligibleLink,
+    mounted: &RelativePath,
+    merge: &PreparedMerge,
+) -> Result<(), MergeError> {
+    if link.link_node.child != ROOT_NODE
+        && merge.diff.changes.iter().any(|change| {
+            change.action == FileAction::Delete && mounted.below(change.path()).is_some()
+        })
+    {
+        return Err(deleted_mount(link.shown_path(), mounted));
+    }
+    Ok(())
+}
+
+/// The refusal of a merge of the link at `link_path` that deletes `mounted`, the subtree it
+/// mounts, or a directory above it: the link would mount nothing.
+fn deleted_mount(link_path: &str, mounted: &RelativePath) -> MergeError {
+    NotSupported {
+        operation: format!(
+            "merging the link at {link_path}, which mounts {mounted}, a path the merged branch \
+             deletes"
+        ),
+    }
+    .into()
+}
+
+/// The nodes of the links among `eligible` whose node `merge`'s diff deletes, as
 /// [`link::merge_deletes_link`] decides it.
-fn links_the_merge_removes(
-    main_merge: &PreparedMerge,
-    eligible: &[EligibleLink],
-) -> HashSet<NodeID> {
+fn links_the_merge_removes(merge: &PreparedMerge, eligible: &[EligibleLink]) -> HashSet<NodeID> {
     eligible
         .iter()
         .filter(|link| {
-            link::merge_deletes_link(
-                &main_merge.diff.changes,
-                &link.link_path,
-                link.link_context.id,
-            )
+            link::merge_deletes_link(&merge.diff.changes, &link.link_path, link.link_context.id)
         })
         .map(|link| link.link_reference.local_node)
         .collect()
+}
+
+/// Warns of each following link a merge of `state_source` into `state_target` brings in without
+/// merging its repository, which a merge would.
+async fn warn_of_unmerged_links(
+    repository: &Arc<RepositoryContext>,
+    state_target: &Arc<State>,
+    state_base: &Arc<State>,
+    state_source: &Arc<State>,
+) -> Result<(), MergeError> {
+    let (incoming, kept) = tokio::try_join!(
+        link::incoming_following_links(repository, state_target, state_base, state_source),
+        link::repositories_the_merge_keeps(repository, state_target, state_base, state_source),
+    )
+    .forward::<MergeError>("finding the links the merge brings in")?;
+    for mount in incoming
+        .iter()
+        .filter(|(link_id, _)| !kept.contains_key(link_id))
+        .flat_map(|(_, mounts)| mounts)
+    {
+        lore_warn!(
+            "The merge brings in link {} without merging its repository, so a push of a commit \
+             inside it fails. Merge without `--ignore-links` to merge it",
+            mount.link_path
+        );
+    }
+    Ok(())
+}
+
+/// The following links a merge brings in from one linked repository, with the merge of the
+/// repository into the branch they land on.
+struct IncomingLinks {
+    link_context: Arc<RepositoryContext>,
+    mounts: Vec<link::IncomingLink>,
+    merge: IncomingMerge,
+}
+
+enum IncomingMerge {
+    /// The links land at this revision of the branch, its latest unless the target keeps linking
+    /// the repository elsewhere.
+    Latest(Hash),
+    /// The repository's merge, with what it does to the links the repository holds.
+    Merge(MergeSource, Option<Box<NestedLinkMerges>>),
+    /// The repository holds no branch for the links to land on, which the merge creates at this
+    /// revision the links land at.
+    MissingBranch(Hash),
+    /// A link planned before reaches the repository, so the links land where that link lands.
+    Joins,
+}
+
+/// The links `mounts` to `link_context`, a repository that refused the caller, landing unread,
+/// with no merge, at `pin`. Refused where a mount pins another revision, which landing it would
+/// read the repository to locate its mount in.
+fn landing_unread(
+    link_context: Arc<RepositoryContext>,
+    mounts: Vec<link::IncomingLink>,
+    pin: Hash,
+) -> Result<IncomingPlan, MergeError> {
+    if mounts
+        .iter()
+        .any(|link| link.link_reference.signature != pin)
+    {
+        return link::refuse_unread_merge()
+            .forward::<MergeError>("landing the links the merged branch adds");
+    }
+    Ok(IncomingPlan::Settled(IncomingLinks {
+        link_context,
+        mounts,
+        merge: IncomingMerge::Latest(pin),
+    }))
+}
+
+/// The pin the links of a repository this branch holds at `kept` land at, where the caller cannot
+/// read it: the merged branch's pin, carried to every link of the repository, where this branch
+/// left `kept` at `state_base`, and `kept` otherwise.
+async fn unread_landing_pin(
+    repository: &Arc<RepositoryContext>,
+    state_base: &Arc<State>,
+    link_id: RepositoryId,
+    mounts: &[link::IncomingLink],
+    kept: Hash,
+) -> Result<Hash, MergeError> {
+    let carried = state_base
+        .link_list(repository.clone())
+        .await
+        .forward::<MergeError>("listing the links the merge started from")?
+        .iter()
+        .any(|row| row.repository == link_id && row.signature == kept);
+    Ok(if carried {
+        mounts[0].link_reference.signature
+    } else {
+        kept
+    })
+}
+
+/// The following links a merge of `state_source` into `state_target` brings in, with the merge of
+/// each repository into `target_branch` they take: of the latest of `merged_branch`, or of the
+/// links' pin where the repository holds no such branch. The links to a repository the target
+/// keeps linking take no merge and land at the target's pin, as one repository's links share it.
+/// The links to a repository a link planned before reaches join that link, and are refused where
+/// they follow another branch. A link to a repository among `holders`, the repositories holding
+/// the links, is left out.
+/// `mount` is where the working tree materializes `repository`.
+///
+/// Each repository's merge is checked with the merges of the links it holds, one at a time, as
+/// [`plan_link_merges`] checks them, against what [`LinkCheck::landing`] says of `check`. A
+/// repository another link the merged branch adds merges is refused, as the two would take
+/// different merges, and one a link planned before merges is marked shared.
+async fn plan_incoming_links(
+    repository: &Arc<RepositoryContext>,
+    (state_target, state_base, state_source): (&Arc<State>, &Arc<State>, &Arc<State>),
+    (merged_branch, target_branch): (BranchId, BranchId),
+    holders: &[RepositoryId],
+    mount: Option<&Mount>,
+    reached: &mut FirstReaches,
+    check: LinkCheck<'_>,
+) -> Result<Vec<IncomingLinks>, MergeError> {
+    let (mut incoming, kept) = tokio::try_join!(
+        link::incoming_following_links(repository, state_target, state_base, state_source),
+        link::repositories_the_merge_keeps(repository, state_target, state_base, state_source),
+    )
+    .forward::<MergeError>("finding the links the merge brings in")?;
+    incoming.retain(|(link_id, _)| !holders.contains(link_id));
+    let holder = holders.last().copied().unwrap_or_default();
+    for (link_id, mounts) in &incoming {
+        let Some(first) = reached
+            .get_mut(link_id)
+            .filter(|first| !first.brought_in && !check.is_commit())
+        else {
+            continue;
+        };
+        if first.skipped == Some(LinkMergeSkipReason::PinChosen) && first.lands.is_none() {
+            return Err(adding_to_a_chosen_pin(
+                *link_id,
+                &shown_link_path(mount, &mounts[0].link_path),
+                &first.link_path,
+            ));
+        }
+        // The links land at that link's merge, which is written even where its own link goes.
+        first.shared |= first.skipped.is_none();
+        if first.conflicts_beyond(holder) {
+            return Err(conflicting_in_two_holders(
+                *link_id,
+                &first.link_path,
+                &shown_link_path(mount, &mounts[0].link_path),
+            ));
+        }
+        if let Some(other) = mounts
+            .iter()
+            .find(|link| link.link_reference.resolve_branch(target_branch) != first.branch)
+        {
+            return Err(InvalidArguments {
+                reason: format!(
+                    "the merged branch adds the link at {}, which follows another branch of \
+                     repository {link_id} than the link at {} does. Pin them alike and merge again",
+                    link::display_path(&shown_link_path(mount, &other.link_path)),
+                    link::display_path(&first.link_path)
+                ),
+            }
+            .into());
+        }
+    }
+    let joined: HashSet<RepositoryId> = reached
+        .iter()
+        .filter(|(_, first)| !first.brought_in && !check.is_commit())
+        .map(|(&link_id, _)| link_id)
+        .collect();
+    let planned = link::try_join_links(
+        incoming
+            .into_iter()
+            .map(async |(link_id, mounts)| {
+                let link_context = repository.to_link_context(link_id).await;
+                if joined.contains(&link_id) {
+                    return Ok(IncomingPlan::Settled(IncomingLinks {
+                        link_context,
+                        mounts,
+                        merge: IncomingMerge::Joins,
+                    }));
+                }
+                if let Some(&pin) = kept.get(&link_id) {
+                    let Some(target_latest) = link::skip_denied(
+                        (link_id, mounts[0].link_path.as_str()),
+                        branch::load_latest_preferring_remote(&link_context, target_branch),
+                    )
+                    .await
+                    .forward_any::<MergeError>("loading the linked branch's latest")?
+                    else {
+                        let pin = unread_landing_pin(repository, state_base, link_id, &mounts, pin)
+                            .await?;
+                        return landing_unread(link_context, mounts, pin);
+                    };
+                    let merge = if target_latest.is_zero() {
+                        IncomingMerge::MissingBranch(pin)
+                    } else {
+                        IncomingMerge::Latest(pin)
+                    };
+                    return Ok(IncomingPlan::Settled(IncomingLinks {
+                        link_context,
+                        mounts,
+                        merge,
+                    }));
+                }
+                let row = mounts[0].link_reference;
+                let pin = row.followed_pin(merged_branch);
+                let Some((target_latest, source_latest)) =
+                    link::skip_denied((link_id, mounts[0].link_path.as_str()), async {
+                        tokio::try_join!(
+                            branch::load_latest_preferring_remote(&link_context, target_branch),
+                            async {
+                                match pin {
+                                    Some(_) => Ok(Hash::default()),
+                                    None => {
+                                        branch::load_latest_preferring_remote(
+                                            &link_context,
+                                            merged_branch,
+                                        )
+                                        .await
+                                    }
+                                }
+                            },
+                        )
+                    })
+                    .await
+                    .forward_any::<MergeError>("loading the linked branches' latest")?
+                else {
+                    return landing_unread(link_context, mounts, row.signature);
+                };
+                let from_pin = pin.is_some() || source_latest.is_zero();
+                let revision = if from_pin {
+                    row.signature
+                } else {
+                    source_latest
+                };
+                let settled = if target_latest.is_zero() {
+                    Some(IncomingMerge::MissingBranch(row.signature))
+                } else {
+                    (revision == target_latest).then_some(IncomingMerge::Latest(target_latest))
+                };
+                if let Some(merge) = settled {
+                    return Ok(IncomingPlan::Settled(IncomingLinks {
+                        link_context,
+                        mounts,
+                        merge,
+                    }));
+                }
+                let merged = async {
+                    if from_pin {
+                        return merge_source_of_pin(
+                            &link_context,
+                            revision,
+                            target_branch,
+                            target_latest,
+                        )
+                        .await;
+                    }
+                    let source = merge_source_at(
+                        &link_context,
+                        merged_branch,
+                        revision,
+                        target_branch,
+                        target_latest,
+                    )
+                    .await?;
+                    let state = state::State::deserialize(link_context.clone(), revision)
+                        .await
+                        .forward::<MergeError>("deserializing the linked merge's source state")?;
+                    Ok((source, state))
+                };
+                let current = async {
+                    state::State::deserialize(link_context.clone(), target_latest)
+                        .await
+                        .forward::<MergeError>("deserializing the linked merge's current state")
+                };
+                let ((source, state_merged), link_state) = tokio::try_join!(merged, current)?;
+                let holds_links =
+                    either_holds_links(&link_context, &link_state, &state_merged).await?;
+                Ok::<_, MergeError>(IncomingPlan::Merge(IncomingCandidate {
+                    link_context,
+                    mounts,
+                    source,
+                    link_state,
+                    state_merged,
+                    holds_links,
+                }))
+            })
+            .collect(),
+    )
+    .await?;
+    let mut incoming = Vec::with_capacity(planned.len());
+    for plan in planned {
+        let candidate = match plan {
+            IncomingPlan::Settled(links) => {
+                incoming.push(links);
+                continue;
+            }
+            IncomingPlan::Merge(candidate) => candidate,
+        };
+        let link_id = candidate.link_context.id;
+        let shown_path = shown_link_path(mount, &candidate.mounts[0].link_path);
+        if let Some(first) = reached.get_mut(&link_id) {
+            if first.brought_in {
+                return Err(reaching_brought_in(link_id, &first.link_path, &shown_path));
+            }
+            first.shared |= first.skipped.is_none();
+        }
+        let links = Box::pin(plan_incoming_merge(
+            repository,
+            state_source,
+            candidate,
+            holders,
+            mount,
+            reached,
+            check.landing(),
+        ))
+        .await?;
+        if matches!(links.merge, IncomingMerge::Merge(..)) {
+            reached
+                .entry(link_id)
+                .or_insert_with(|| FirstReach::brought_in(shown_path));
+        }
+        incoming.push(links);
+    }
+    Ok(incoming)
+}
+
+/// A repository a merge brings in, before the merge it takes is checked.
+enum IncomingPlan {
+    /// It takes no merge.
+    Settled(IncomingLinks),
+    Merge(IncomingCandidate),
+}
+
+/// The links a merge brings in from a repository that takes a merge, with the merge.
+struct IncomingCandidate {
+    link_context: Arc<RepositoryContext>,
+    mounts: Vec<link::IncomingLink>,
+    source: MergeSource,
+    /// The revision the merge starts from.
+    link_state: Arc<State>,
+    /// The merged side of the merge.
+    state_merged: Arc<State>,
+    /// Whether either side holds a link.
+    holds_links: bool,
+}
+
+/// The path the merge reports `path`, a path of a repository, at: where the first of `mounts`, the
+/// mounts of the repository, showing it shows it, or below `shown_path`, the path the merge reports
+/// the repository at.
+fn shown_in<'a>(
+    mounts: impl IntoIterator<Item = &'a Mount>,
+    shown_path: &str,
+    path: &RelativePath,
+) -> RelativePath {
+    mounts
+        .into_iter()
+        .find_map(|mount| mount.spell(path))
+        .unwrap_or_else(|| {
+            let Ok(shown) = RelativePath::from_str(shown_path);
+            shown.join(path)
+        })
+}
+
+/// Where the working tree holds `link_path`, a path of the repository `holder_mount` materializes,
+/// or `link_path` itself where it holds none of it.
+fn shown_link_path(holder_mount: Option<&Mount>, link_path: &str) -> String {
+    holder_mount
+        .and_then(|mount| mount.spell_str(link_path))
+        .map_or_else(|| link_path.to_owned(), |path| path.to_string())
+}
+
+/// Whether `state` or `other`, states of `link_context`, holds a link.
+async fn either_holds_links(
+    link_context: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    other: &Arc<State>,
+) -> Result<bool, MergeError> {
+    let (links, other_links) = tokio::try_join!(
+        state.link_list(link_context.clone()),
+        other.link_list(link_context.clone()),
+    )
+    .forward::<MergeError>("listing the link's links")?;
+    Ok(!links.is_empty() || !other_links.is_empty())
+}
+
+/// Checks the merge of `candidate`'s repository, with the merges of the links that repository
+/// holds, where either side holds one. A merge that changes nothing lands at the branch's latest.
+/// `state_source` is the merged side of the merge bringing the links in from `repository`, which
+/// the working tree materializes at `holder_mount`.
+///
+/// The working tree holds none of the repository before the merge lands its links, so the nested
+/// merges are checked against nothing, and spelled at the first link as [`landing_mount`] says. A
+/// conflict no landed link would mark is refused, but by `merge into`, which marks none.
+async fn plan_incoming_merge(
+    repository: &Arc<RepositoryContext>,
+    state_source: &Arc<State>,
+    candidate: IncomingCandidate,
+    holders: &[RepositoryId],
+    holder_mount: Option<&Mount>,
+    reached: &mut FirstReaches,
+    check: LinkCheck<'_>,
+) -> Result<IncomingLinks, MergeError> {
+    let IncomingCandidate {
+        link_context,
+        mounts,
+        source,
+        link_state,
+        state_merged,
+        holds_links,
+    } = candidate;
+    let shown = holder_mount.is_some_and(|holder_mount| {
+        mounts
+            .iter()
+            .all(|mount| holder_mount.spell_str(&mount.link_path).is_some())
+    });
+    let shown_path = shown_link_path(holder_mount, &mounts[0].link_path);
+    let merge = if shown && !holds_links {
+        IncomingMerge::Merge(source, None)
+    } else {
+        let mut checked = prepare_merge(link_context.clone(), source, None, check.settlement())
+            .await
+            .forward_with::<MergeError, _>(|| format!("merging link {shown_path}"))?;
+        let unchanged = checked.diff.is_empty();
+        if unchanged && !holds_links {
+            IncomingMerge::Latest(source.current_signature)
+        } else if !check.is_commit() && !shown && !checked.diff.conflicts.is_empty() {
+            return Err(conflicts_out_of_the_working_tree(&shown_path));
+        } else if !holds_links {
+            IncomingMerge::Merge(source, None)
+        } else {
+            let (mount, sources) = if shown {
+                landing_mount(
+                    repository,
+                    state_source,
+                    &link_context,
+                    &mounts,
+                    holder_mount,
+                )
+                .await?
+            } else {
+                (None, Vec::new())
+            };
+            // Boxed: a linked repository holding links is the cold path, and its plan nests this
+            // future in itself.
+            let mut nested = Box::pin(plan_nested_link_merges(
+                NestedRepository {
+                    link_context: &link_context,
+                    link_state: &link_state,
+                    state_source: state_merged,
+                    link_branch: source.current_branch,
+                    current: None,
+                    mount,
+                    shown_path: &shown_path,
+                },
+                &mut checked,
+                source.source_branch,
+                holders,
+                reached,
+                check,
+            ))
+            .await?;
+            if !shown && nested.carry_conflicts() {
+                return Err(conflicts_out_of_the_working_tree(&shown_path));
+            }
+            nested.refuse_unshown_kept()?;
+            if let Some(link_path) = nested.unheld.first() {
+                return Err(unheld_link_conflict(&shown_path, link_path));
+            }
+            nested.sources = sources;
+            // A diff that drops the links both sides hold alike can be empty while the links
+            // still take merges.
+            if unchanged
+                && nested.planned.is_empty()
+                && nested.incoming.is_empty()
+                && !nested.carries
+            {
+                IncomingMerge::Latest(source.current_signature)
+            } else {
+                IncomingMerge::Merge(source, Some(Box::new(nested)))
+            }
+        }
+    };
+    Ok(IncomingLinks {
+        link_context,
+        mounts,
+        merge,
+    })
+}
+
+/// Where the working tree materializes the repository `link_context` once a merge lands `mounts`,
+/// its links in `repository`, which the working tree materializes at `holder_mount`: the subtree
+/// every link mounts, spelled where the first mounts it, and so every landed link marks a conflict
+/// in, or `None` where the links mount no subtree in common. Returns it with the subtree each link
+/// mounts. `state_source` is the merged side holding the links.
+async fn landing_mount(
+    repository: &Arc<RepositoryContext>,
+    state_source: &Arc<State>,
+    link_context: &Arc<RepositoryContext>,
+    mounts: &[link::IncomingLink],
+    holder_mount: Option<&Mount>,
+) -> Result<(Option<Mount>, Vec<RelativePath>), MergeError> {
+    let sources = link::try_join_links(
+        mounts
+            .iter()
+            .map(async |mount| {
+                let node = state_source
+                    .node(repository.clone(), mount.link_reference.local_node)
+                    .await
+                    .forward::<MergeError>("reading a link the merge brings in")?;
+                link::pinned_source_path(link_context.clone(), &node)
+                    .await
+                    .forward::<MergeError>("resolving the path a merged link exposes")
+            })
+            .collect(),
+    )
+    .await?;
+    let common = sources
+        .iter()
+        .max_by_key(|source| source.as_str().len())
+        .filter(|common| sources.iter().all(|source| common.below(source).is_some()));
+    let mount = common.and_then(|common| {
+        let first = Mount {
+            path: holder_mount?.spell_str(&mounts[0].link_path)?,
+            source: sources[0].clone(),
+        };
+        Some(Mount {
+            path: first.spell(common)?,
+            source: common.clone(),
+        })
+    });
+    Ok((mount, sources))
+}
+
+/// A link a merge brings in that the merge of the repository holding it holds.
+struct LandedMount<'a> {
+    /// Its position among the links the merge brings in from its repository.
+    index: usize,
+    mount: &'a link::IncomingLink,
+    node_id: NodeID,
+    node: Node,
+}
+
+/// The links among `mounts`, to `link_id`, that `state_staged`, the merge of the repository
+/// holding them, holds.
+async fn landed_mounts<'a>(
+    repository: &Arc<RepositoryContext>,
+    state_staged: &Arc<State>,
+    link_id: RepositoryId,
+    mounts: &'a [link::IncomingLink],
+) -> Result<Vec<LandedMount<'a>>, MergeError> {
+    let mut landed = Vec::with_capacity(mounts.len());
+    for (index, mount) in mounts.iter().enumerate() {
+        match link::link_node_to(state_staged, repository, &mount.link_path, link_id)
+            .await
+            .forward::<MergeError>("locating a link the merge brings in")?
+        {
+            Some((node_id, node)) => landed.push(LandedMount {
+                index,
+                mount,
+                node_id,
+                node,
+            }),
+            None => lore_info!(
+                "The merge replaces link {}, which leaves out the merge of its repository",
+                mount.link_path
+            ),
+        }
+    }
+    Ok(landed)
+}
+
+/// A linked repository with no branch for the links a merge brings in to land on, with the
+/// links.
+pub(crate) type MissingBranch = (RepositoryId, Vec<link::IncomingLink>);
+
+/// The branch `landed`, links a merge brings in to `link_id`, need, which the merge creates at
+/// `pin`, the revision they land at.
+fn missing_branch(link_id: RepositoryId, landed: &[LandedMount<'_>], pin: Hash) -> MissingBranch {
+    (
+        link_id,
+        landed
+            .iter()
+            .map(|LandedMount { mount, .. }| link::IncomingLink {
+                link_path: mount.link_path.clone(),
+                link_reference: state::LinkReference {
+                    signature: pin,
+                    ..mount.link_reference
+                },
+                source: mount.source,
+            })
+            .collect(),
+    )
+}
+
+/// The conflicts merging links leaves, to write once the working tree realizes their pins.
+#[derive(Default)]
+pub(crate) struct LandedConflicts(Vec<PendingConflictRealize>);
+
+impl LandedConflicts {
+    /// Adds the conflicts `other` holds, to write with these.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    /// Writes each conflict where the working tree shows it.
+    pub(crate) async fn realize(self) -> Result<(), MergeError> {
+        for pending in &self.0 {
+            realize_link_conflicts(pending).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Lands `mounts`, following links of `state_staged` to one repository that a resolve took from the
+/// merged branch `merged_branch`, as a merge bringing them in does ([`land_incoming_links`]): the
+/// repository merged once into the linked branch they follow on `target_branch`, at the first
+/// one's pin, in a repository `shown` shows. A linked repository's landing is staged in its state
+/// alone. Answers the branch to create where the repository holds none, once the staged state is
+/// stored, and the conflicts to write.
+pub(crate) async fn land_resolved(
+    (repository, state_staged): (&Arc<RepositoryContext>, &Arc<State>),
+    token: &RepositoryWriteToken,
+    mounts: Vec<link::IncomingLink>,
+    (merged_branch, target_branch): (BranchId, BranchId),
+    shown: &Mount,
+) -> Result<(Option<MissingBranch>, LandedConflicts), MergeError> {
+    let realize = if repository.is_link() {
+        link::LinkPinRealize::StateOnly
+    } else {
+        link::LinkPinRealize::WorkingTree
+    };
+    let row = mounts[0].link_reference;
+    let link_context = repository.to_link_context(row.repository).await;
+    let target_latest = branch::load_latest_preferring_remote(&link_context, target_branch)
+        .await
+        .forward_any::<MergeError>("loading the linked branch's latest")?;
+    let merge = if target_latest.is_zero() {
+        IncomingMerge::MissingBranch(row.signature)
+    } else if target_latest == row.signature {
+        IncomingMerge::Latest(target_latest)
+    } else {
+        IncomingMerge::Merge(
+            merge_source_at(
+                &link_context,
+                row.resolve_branch(merged_branch),
+                row.signature,
+                target_branch,
+                target_latest,
+            )
+            .await?,
+            None,
+        )
+    };
+    let inherit = MetadataInherit::default();
+    let landed = land_incoming_links(
+        repository,
+        MergeWrite {
+            token,
+            inherit: &inherit,
+            dry_run: false,
+        },
+        state_staged,
+        IncomingLinks {
+            link_context,
+            mounts,
+            merge,
+        },
+        realize,
+        Some(shown),
+        &mut FirstReaches::new(),
+    )
+    .await?;
+    if !landed.entries.is_empty() {
+        let mut entries = if state_staged.link_merge_hash().is_zero() {
+            Vec::new()
+        } else {
+            state_staged
+                .deserialize_link_merge_state(repository.clone())
+                .await
+                .forward::<MergeError>("deserializing link merge state")?
+        };
+        entries.extend(landed.entries);
+        state_staged
+            .serialize_link_merge_state(repository.clone(), &entries)
+            .await
+            .forward::<MergeError>("serializing link merge state")?;
+    }
+    if landed.outcome.has_conflicts {
+        state_staged.set_merge_conflict();
+    }
+    Ok((
+        landed.missing_branch,
+        LandedConflicts(landed.outcome.pending_conflicts),
+    ))
+}
+
+/// Stages each of `landed`, links a merge brings in, at `pin`, the revision its repository's
+/// merge lands at.
+async fn pin_landed_mounts(
+    repository: &Arc<RepositoryContext>,
+    state_staged: &Arc<State>,
+    link_context: &Arc<RepositoryContext>,
+    landed: &[LandedMount<'_>],
+    pin: Hash,
+    realize: link::LinkPinRealize,
+) -> Result<(), MergeError> {
+    for LandedMount { mount, node, .. } in landed {
+        if mount.link_reference.signature == pin {
+            continue;
+        }
+        let link_path = RelativePath::from_str(&mount.link_path)
+            .internal_with(|| format!("link not found: {}", mount.link_path))?;
+        link::stage_link_pin(
+            repository.clone(),
+            state_staged,
+            link_context,
+            link_path,
+            *node,
+            mount.link_reference.signature,
+            pin,
+            BranchId::default(),
+            link::LinkMountSource::SamePath,
+            realize,
+        )
+        .await
+        .forward_with::<MergeError, _>(|| format!("pinning merged link {}", mount.link_path))?;
+    }
+    Ok(())
+}
+
+/// The revision the links a merge brings in at `link_path` and more to `link_id`, which a link
+/// planned before reaches, land at: the merge `reached` records, or that link's pin where it takes
+/// none, with that link's pin. Refuses where the merge is written only after the links land.
+fn joined_pin(
+    reached: &FirstReaches,
+    link_id: RepositoryId,
+    link_path: &str,
+) -> Result<(Hash, Hash), MergeError> {
+    let first = reached
+        .get(&link_id)
+        .ok_or_else(|| MergeError::internal(format!("link not found: {link_path}")))?;
+    match (first.merged, first.skipped) {
+        (Some(merged), _) => Ok((merged, first.signature)),
+        (None, Some(_)) => Ok((first.lands.unwrap_or(first.signature), first.signature)),
+        (None, None) => Err(NotSupported {
+            operation: format!(
+                "merging repository {link_id}, which the link at {} the merged branch adds reaches \
+                 before the link at {} is merged",
+                link::display_path(link_path),
+                link::display_path(&first.link_path)
+            ),
+        }
+        .into()),
+    }
+}
+
+/// What landing the links a merge brings in from one repository leaves to the rest of the merge.
+#[derive(Default)]
+struct LandedIncomingLinks {
+    nodes: Vec<NodeID>,
+    entries: Vec<LinkMergeEntry>,
+    /// The branch the links need, which the repository holds none of for them to land on.
+    missing_branch: Option<MissingBranch>,
+    /// What the repository's merge leaves, its conflicts named by the links' paths in
+    /// `state_staged`.
+    outcome: LinkMergeOutcome,
+}
+
+/// Merges the repository of `incoming`, with the links it holds, into the branch its links land
+/// on, and stages each link `state_staged`, the merge of the repository holding them, holds at
+/// the result, realized as `realize` says. `holder_mount` is where the working tree materializes
+/// the repository holding them, which the conflicts are spelled through.
+///
+/// The merge holding the links realized each at its incoming pin, so the merge is staged from
+/// there. Each link's merge entry records the latest the merge is staged on.
+async fn land_incoming_links(
+    repository: &Arc<RepositoryContext>,
+    write: MergeWrite<'_>,
+    state_staged: &Arc<State>,
+    incoming: IncomingLinks,
+    realize: link::LinkPinRealize,
+    holder_mount: Option<&Mount>,
+    reached: &mut FirstReaches,
+) -> Result<LandedIncomingLinks, MergeError> {
+    let landed = landed_mounts(
+        repository,
+        state_staged,
+        incoming.link_context.id,
+        &incoming.mounts,
+    )
+    .await?;
+    let mut landed_links = LandedIncomingLinks {
+        nodes: landed.iter().map(|landed| landed.node_id).collect(),
+        ..LandedIncomingLinks::default()
+    };
+    if landed.is_empty() {
+        return Ok(landed_links);
+    }
+    let link_context = &incoming.link_context;
+    let mut planned = None;
+    let (pin, merged) = match incoming.merge {
+        IncomingMerge::Latest(pin) => (pin, None),
+        IncomingMerge::MissingBranch(pin) => {
+            landed_links.missing_branch = Some(missing_branch(link_context.id, &landed, pin));
+            (pin, None)
+        }
+        IncomingMerge::Joins => {
+            let (pin, base) = joined_pin(reached, link_context.id, &incoming.mounts[0].link_path)?;
+            // An abort rolls the links back with the link they join.
+            landed_links.entries.extend(landed.iter().map(
+                |LandedMount { mount, node_id, .. }| {
+                    LinkMergeEntry::rollback(state::LinkReference {
+                        local_node: *node_id,
+                        signature: base,
+                        ..mount.link_reference
+                    })
+                },
+            ));
+            (pin, None)
+        }
+        IncomingMerge::Merge(source, mut nested) => {
+            let shown_path = &incoming.mounts[0].link_path;
+            planned = nested.as_mut().and_then(|nested| {
+                Some((nested.mount.clone()?, std::mem::take(&mut nested.sources)))
+            });
+            let merge =
+                prepare_written(link_context, source, None, nested.as_deref(), write.dry_run)
+                    .await
+                    .forward_with::<MergeError, _>(|| format!("merging link {shown_path}"))?;
+            if nested.is_none() && merge.diff.is_empty() {
+                (source.current_signature, None)
+            } else {
+                let (signature, context, outcome) = Box::pin(write_repository_merge(
+                    write,
+                    link_context,
+                    merge,
+                    nested.map(|nested| *nested),
+                    shown_path,
+                    reached,
+                ))
+                .await?;
+                landed_links.outcome = outcome;
+                reached
+                    .entry(link_context.id)
+                    .and_modify(|reached| reached.merged = Some(signature));
+                (signature, Some((source.current_signature, context)))
+            }
+        }
+    };
+    if write.dry_run {
+        return Ok(landed_links);
+    }
+    pin_landed_mounts(
+        repository,
+        state_staged,
+        link_context,
+        &landed,
+        pin,
+        realize,
+    )
+    .await?;
+    let Some((staged_on, context)) = merged else {
+        return Ok(landed_links);
+    };
+    let nested_conflicts = std::mem::take(&mut landed_links.outcome.pending_conflicts);
+    for LandedMount {
+        index,
+        mount,
+        node_id,
+        node,
+    } in landed
+    {
+        landed_links
+            .entries
+            .push(LinkMergeEntry::rollback(state::LinkReference {
+                local_node: node_id,
+                signature: staged_on,
+                ..mount.link_reference
+            }));
+        let Some(path) = holder_mount.and_then(|holder| holder.spell_str(&mount.link_path)) else {
+            continue;
+        };
+        if let Some(context) = &context {
+            landed_links
+                .outcome
+                .pending_conflicts
+                .push(PendingConflictRealize {
+                    link_context: link_context.clone(),
+                    link_path: path.to_string(),
+                    link_node: node,
+                    context: PendingConflicts::Merge(context.clone()),
+                });
+        }
+        let Some((planned_mount, sources)) =
+            planned.as_ref().filter(|_| !nested_conflicts.is_empty())
+        else {
+            continue;
+        };
+        let landed_mount = Mount {
+            path,
+            source: sources[index].clone(),
+        };
+        // The nested conflicts are spelled where the first link mounts the subtree every link
+        // mounts, so each is spelled again where this link mounts that subtree.
+        let Some(path) = landed_mount.spell(&planned_mount.source) else {
+            continue;
+        };
+        let respelled = Mount {
+            path,
+            source: planned_mount.path.clone(),
+        };
+        landed_links.outcome.pending_conflicts.extend(
+            nested_conflicts
+                .iter()
+                .filter_map(|pending| pending.spelled(&respelled)),
+        );
+    }
+    Ok(landed_links)
 }
 
 /// Finalize the parent staged state when at least one linked merge produced
@@ -1811,7 +5334,8 @@ async fn finalize_link_conflict_state(
     token: &RepositoryWriteToken,
     state_current: &Arc<State>,
     merged_links: &[MergedLink],
-    pending_conflict_realizes: &[PendingConflictRealize],
+    pending_conflict_realizes: Vec<PendingConflictRealize>,
+    reached: &FirstReaches,
     link_merge_entries: &[LinkMergeEntry],
 ) -> Result<Hash, MergeError> {
     // `state_current.clone()` clones the `Arc`, not the `State` interior;
@@ -1819,7 +5343,7 @@ async fn finalize_link_conflict_state(
     // The caller does not read `state_current` again on the conflict path.
     // If a future caller adds such a read, deserialize a fresh `State` here.
     let conflict_state = state_current.clone();
-    conflict_state.set_parent_self(state_current.revision());
+    conflict_state.reparent_onto(state_current.revision());
 
     for merged in merged_links {
         link::stage_link_pin(
@@ -1840,47 +5364,23 @@ async fn finalize_link_conflict_state(
         })?;
     }
 
-    // Now that each conflicted link's new state has been realized at the
-    // mount path by `stage_link_pin`, write conflict markers (and
-    // `.mine`/`.theirs`/`.base` sidecars) on top. Pass the link's
-    // `RepositoryContext` — its `path` is shared with the parent (set by
-    // `to_link_context`), so absolute paths resolve to
-    // `<parent>/<mount>/<file>` while state block lookups stay in the link.
-    for pending in pending_conflict_realizes {
-        let mount_path = RelativePath::from_str(&pending.link_path)
-            .internal_with(|| format!("link not found: {}", pending.link_path))?;
-        let conflicts = Arc::new(mount_conflicts(pending, &mount_path).await?);
-        let conflict_stats = Arc::new(sync::SyncRealizeStats::default());
-        sync::realize_conflicts(
-            pending.link_context.clone(),
-            pending.context.state_base.clone(),
-            pending.context.state_from.clone(),
-            pending.context.state_to.clone(),
-            None, // staging already happened inside apply_diff for the link state
-            conflicts.clone(),
-            false,
-            conflict_stats,
-            MergeType::BranchMerge,
+    // The markers are written over what `stage_link_pin` realized at each mount.
+    LandedConflicts(
+        conflicts_at_every_mount(
+            (repository, &conflict_state),
+            pending_conflict_realizes,
+            reached,
+            &[],
         )
+        .await?,
+    )
+    .realize()
+    .await?;
+
+    conflict_state
+        .serialize_link_merge_state(repository.clone(), link_merge_entries)
         .await
-        .forward::<MergeError>("realizing link conflicts")?;
-
-        // Emit per-file conflict events at the same paths, so consumers see the
-        // same shape as for parent-level conflicts.
-        for (from, _to) in conflicts.iter() {
-            event::LoreEvent::BranchMergeConflictFile(LoreBranchMergeConflictFileEventData {
-                path: LoreString::from(from.path().as_str()),
-            })
-            .send();
-        }
-    }
-
-    if !link_merge_entries.is_empty() {
-        conflict_state
-            .serialize_link_merge_state(repository.clone(), link_merge_entries)
-            .await
-            .forward::<MergeError>("serializing link merge state")?;
-    }
+        .forward::<MergeError>("serializing link merge state")?;
     // Set both Merge and Conflict flags so `merge abort` / `merge resolve`
     // recognise this as an in-progress merge via
     // `is_merge_or_cherry_pick_or_revert()`.
@@ -1895,6 +5395,232 @@ async fn finalize_link_conflict_state(
     Ok(signature)
 }
 
+/// The path `side` mounts, a node of the revision it pins, and that revision's message, each empty
+/// when the linked repository cannot be read — a conflict stays reportable against a repository
+/// the user is offline from.
+async fn link_pin_side(
+    repository: &Arc<RepositoryContext>,
+    parent_branch: BranchId,
+    side: &LinkReference,
+    mount: NodeID,
+) -> LoreLinkPinSideData {
+    let link_context = repository.to_link_context(side.repository()).await;
+    let (source_path, message) =
+        match State::deserialize(link_context.clone(), side.signature()).await {
+            Ok(state) => {
+                let (source_path, metadata) = join!(
+                    link::link_source_path(link_context.clone(), &state, mount),
+                    state.revision_metadata(link_context.clone()),
+                );
+                (
+                    source_path
+                        .map_or_default(|path| LoreString::from(link::display_path(path.as_str()))),
+                    metadata.map_or_default(|metadata| LoreString::from(metadata.message.as_str())),
+                )
+            }
+            Err(_) => (LoreString::default(), LoreString::default()),
+        };
+
+    LoreLinkPinSideData {
+        branch: side.resolve_branch(parent_branch),
+        revision: side.signature(),
+        flags: side.flags(),
+        source_path,
+        message,
+    }
+}
+
+/// Send an event for each of `conflicts`, whose rows are as a parent on `parent_branch` stores
+/// them. Each side reads its linked repository, possibly from the remote, so the reads overlap.
+async fn send_link_pin_conflicts(
+    repository: &Arc<RepositoryContext>,
+    parent_branch: BranchId,
+    conflicts: &[link::LinkPinConflict],
+) {
+    let rows: Vec<_> = conflicts
+        .iter()
+        .map(|conflict| {
+            (
+                repository.clone(),
+                LoreString::from(conflict.link_path.as_str()),
+                (conflict.source, conflict.source_mount),
+                (conflict.target, conflict.target_mount),
+            )
+        })
+        .collect();
+    let mut events = futures::stream::iter(rows)
+        .map(|(repository, link_path, source, target)| async move {
+            let (mine, theirs) = join!(
+                link_pin_side(&repository, parent_branch, &target.0, target.1),
+                link_pin_side(&repository, parent_branch, &source.0, source.1)
+            );
+            LoreBranchMergeLinkPinConflictEventData {
+                link_path,
+                repository: target.0.repository(),
+                mine,
+                theirs,
+            }
+        })
+        .buffered(link::MAX_CONCURRENT_LINK_TASKS);
+
+    while let Some(event) = events.next().await {
+        event::LoreEvent::BranchMergeLinkPinConflict(event).send();
+    }
+}
+
+/// Persist the merge's link rows: the pre-merge snapshots abort rolls back, and
+/// the divergent rows `merge resolve` settles.
+async fn record_link_merge_state(
+    repository: Arc<RepositoryContext>,
+    state_staged: &Arc<State>,
+    rollback_entries: &[LinkMergeEntry],
+    conflicts: &[link::LinkPinConflict],
+) -> Result<(), MergeError> {
+    if !conflicts.is_empty() {
+        state_staged.set_conflict();
+    }
+
+    let entries: Vec<LinkMergeEntry> = rollback_entries
+        .iter()
+        .copied()
+        .chain(conflicts.iter().map(|conflict| {
+            LinkMergeEntry::conflict(
+                conflict.source,
+                conflict.source_mount,
+                conflict.target,
+                conflict.target_mount,
+            )
+        }))
+        .collect();
+    state_staged
+        .serialize_link_merge_state(repository, &entries)
+        .await
+        .forward::<MergeError>("serializing link merge state")
+        .map(drop)
+}
+
+/// Writes the conflict markers and sidecars of `pending` at the mount of its link, once its pin
+/// is staged, and reports each conflicted file.
+///
+/// The link's `RepositoryContext` shares its `path` with the parent, so absolute paths resolve
+/// below the mount while state block lookups stay in the link.
+async fn realize_link_conflicts(pending: &PendingConflictRealize) -> Result<(), MergeError> {
+    let mount_path = RelativePath::from_str(&pending.link_path)
+        .internal_with(|| format!("link not found: {}", pending.link_path))?;
+    let context = match &pending.context {
+        PendingConflicts::Merge(context) => context,
+        PendingConflicts::Carried(conflicts) => {
+            return carry::realize_carried_at(
+                &pending.link_context,
+                (&mount_path, &pending.link_node),
+                conflicts,
+            )
+            .await;
+        }
+    };
+    let conflicts = Arc::new(
+        mount_conflicts(
+            &pending.link_context,
+            &pending.link_node,
+            context,
+            &mount_path,
+        )
+        .await?,
+    );
+    sync::realize_conflicts(
+        pending.link_context.clone(),
+        context.state_base.clone(),
+        context.state_from.clone(),
+        context.state_to.clone(),
+        None, // staging already happened inside apply_diff for the link state
+        conflicts.clone(),
+        false,
+        Arc::new(sync::SyncRealizeStats::default()),
+        MergeType::BranchMerge,
+    )
+    .await
+    .forward::<MergeError>("realizing link conflicts")?;
+
+    for (from, _to) in conflicts.iter() {
+        report_conflict_file(from.path().as_str());
+    }
+    Ok(())
+}
+
+/// The conflicts of the merges `reached` records, at every mount pinning each merge as the working
+/// tree materializes it from `state`, the staged state of `repository`, followed by `pending`. The
+/// walk enters the links pinning a merge `reached` records and the links to `holders`, as no other
+/// link holds a merge, and reads each revision it enters once.
+///
+/// A repository several mounts pin is merged once, so each conflict of its merge is marked at each
+/// mount exposing it.
+async fn conflicts_at_every_mount(
+    (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
+    pending: Vec<PendingConflictRealize>,
+    reached: &FirstReaches,
+    holders: &[RepositoryId],
+) -> Result<Vec<PendingConflictRealize>, MergeError> {
+    if reached.values().all(|reach| reach.conflict.is_none()) {
+        return Ok(pending);
+    }
+    let mut at_mounts = Vec::with_capacity(pending.len());
+    let mut states: HashMap<(RepositoryId, Hash), Arc<State>> = HashMap::new();
+    let mut walk = vec![(repository.clone(), state.clone(), Mount::root(), 0)];
+    while let Some((holder, holder_state, holder_mount, depth)) = walk.pop() {
+        let rows = holder_state
+            .link_list(holder.clone())
+            .await
+            .forward::<MergeError>("listing the links of a merged repository")?;
+        for row in rows {
+            let reach = reached.get(&row.repository);
+            let merged = reach.and_then(|reach| reach.merged);
+            if merged.is_none() && !holders.contains(&row.repository) {
+                continue;
+            }
+            let (path, link_node) = tokio::try_join!(
+                holder_state.node_path(holder.clone(), row.local_node),
+                holder_state.node(holder.clone(), row.local_node),
+            )
+            .forward::<MergeError>("reading a link of a merged repository")?;
+            let merged = merged == Some(link_node.address.hash);
+            if !merged && !holders.contains(&row.repository) {
+                continue;
+            }
+            let Some(mount_path) = holder_mount.spell_str(&path) else {
+                continue;
+            };
+            let link_context = holder.to_link_context(row.repository).await;
+            if merged && let Some(context) = reach.and_then(|reach| reach.conflict.as_ref()) {
+                at_mounts.push(PendingConflictRealize {
+                    link_context: link_context.clone(),
+                    link_path: mount_path.to_string(),
+                    link_node,
+                    context: PendingConflicts::Merge(context.clone()),
+                });
+            }
+            if depth + 1 >= state::MAX_LINK_DEPTH {
+                continue;
+            }
+            let linked = match states.entry((row.repository, link_node.address.hash)) {
+                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::hash_map::Entry::Vacant(e) => e
+                    .insert(
+                        State::deserialize(link_context.clone(), link_node.address.hash)
+                            .await
+                            .forward::<MergeError>("deserializing a merged link")?,
+                    )
+                    .clone(),
+            };
+            let mount = Mount::of_link(&link_context, &linked, link_node.child, mount_path)
+                .await
+                .forward::<MergeError>("resolving the path a merged link exposes")?;
+            walk.push((link_context, linked, mount, depth + 1));
+        }
+    }
+    at_mounts.extend(pending);
+    Ok(at_mounts)
+}
+
 /// Finalize the parent merge: apply `main_merge`, apply collected link pin
 /// updates to its staged state, persist, and auto-commit if no conflicts.
 ///
@@ -1904,24 +5630,34 @@ async fn finalize_link_conflict_state(
 /// removed inside an out-of-view subtree the merge adopts whole, which the diff sets apart: its
 /// repository is merged first, and that merge is left out here. A per-link message for a link the
 /// merge removes is left out of the commit the merge makes.
+///
+/// The repository of each following link the merge brings in is merged into the branch the link
+/// lands on, with the links it holds, and the link staged at the result, with its conflicts
+/// realized in the mount. The changes of the folders of each carry of `carried` are carried into
+/// the links to one repository that replaced them ([`carry::CarriedFolders::carry_into`]), and the
+/// folders it leaves in conflict are reported once the merge stages them. `nested` is
+/// what the merges of the links merged above leave.
 #[allow(clippy::too_many_arguments)]
 async fn finalize_main_merge(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     branch: BranchId,
     mut options: MergeStartOptions,
-    state_current: Arc<State>,
     current_branch: BranchId,
     main_merge: PreparedMerge,
-    merged_links: &[MergedLink],
+    merged_links: Vec<MergedLink>,
     link_merge_entries: &[LinkMergeEntry],
+    incoming_links: Vec<IncomingLinks>,
+    carried: carry::CarriedFolders,
+    mut nested: LinkMergeOutcome,
+    reached: &mut FirstReaches,
+    (state_base, state_source, chosen): (&Arc<State>, &Arc<State>, &[NodeID]),
     dry_run: bool,
 ) -> Result<Hash, MergeError> {
     let MergeRepositoryResult {
         signature: _,
-        has_conflicts,
+        mut has_conflicts,
         state_staged,
-        endpoints,
         ..
     } = apply_prepared_merge(
         repository.clone(),
@@ -1930,7 +5666,6 @@ async fn finalize_main_merge(
         &options.inherit_metadata,
     )
     .await?;
-
     let staged_links = link::LinkRows::read(&state_staged, repository.clone())
         .await
         .forward::<MergeError>("listing the merged links")?;
@@ -1977,33 +5712,86 @@ async fn finalize_main_merge(
                 format!("staging merged link pin for {}", merged.link_path)
             })?;
         }
+        nested.missing_branches.extend(merged.missing_branches);
     }
     // A link the merge removes or replaces keeps no row for the link merge state to restore it
     // through, and the parent's abort restores it.
-    let link_merge_entries: Vec<LinkMergeEntry> = link_merge_entries
+    let mut link_merge_entries: Vec<LinkMergeEntry> = link_merge_entries
         .iter()
         .filter(|entry| !left_out.contains(&entry.local_node))
         .copied()
         .collect();
 
+    let mut missing_branches = Vec::new();
+    let mut pending_conflicts = Vec::new();
+    for incoming in incoming_links {
+        let mut landed = land_incoming_links(
+            &repository,
+            MergeWrite {
+                token,
+                inherit: &options.inherit_metadata,
+                dry_run,
+            },
+            &state_staged,
+            incoming,
+            link::LinkPinRealize::WorkingTree,
+            Some(&Mount::root()),
+            reached,
+        )
+        .await?;
+        pending_conflicts.append(&mut landed.outcome.pending_conflicts);
+        merged_nodes.extend(landed.nodes);
+        link_merge_entries.extend(landed.entries);
+        missing_branches.extend(landed.missing_branch);
+        has_conflicts |= landed.outcome.has_conflicts;
+        nested.absorb(landed.outcome);
+    }
+    // The main repository's carries write their conflicts themselves, and return none.
+    let (carry_conflicts, _) = carried
+        .carry_into(
+            carry::Holder::root(&repository, None),
+            token,
+            &state_staged,
+            (&mut link_merge_entries, &mut merged_nodes),
+            dry_run,
+        )
+        .await?;
+    has_conflicts |= carry_conflicts;
+    if has_conflicts && !dry_run {
+        LandedConflicts(
+            conflicts_at_every_mount(
+                (&repository, &state_staged),
+                pending_conflicts,
+                reached,
+                &[],
+            )
+            .await?,
+        )
+        .realize()
+        .await?;
+        state_staged.set_merge_conflict();
+    }
+
     // Links merged above already carry the pin their own merge produced. The
     // comparison runs on a dry run too, so `--dry-run` reports a row the real
-    // merge would refuse.
-    let state_base = state::State::deserialize(repository.clone(), endpoints.base)
-        .await
-        .forward::<MergeError>("deserializing diff base state")?;
-    let state_source = state::State::deserialize(repository.clone(), endpoints.source)
-        .await
-        .forward::<MergeError>("deserializing diff source state")?;
-    let planned = link::classify_link_pins(
+    // merge would stop on.
+    let classification = link::classify_link_pins(
         repository.clone(),
         &state_staged,
-        &state_source,
-        link::LinkPinResolution::ThreeWay(state_base),
-        &merged_nodes,
+        current_branch,
+        state_source,
+        link::LinkPinResolution::ThreeWay(state_base.clone()),
+        (&merged_nodes, chosen),
     )
     .await
     .forward::<MergeError>("comparing link pins with the merged branch")?;
+    let link::LinkPinClassification { planned, conflicts } = classification;
+    let conflicts: Vec<link::LinkPinConflict> = conflicts
+        .into_iter()
+        .filter(|conflict| !left_out.contains(&conflict.target.local_node))
+        .collect();
+    let unresolved_pins = !conflicts.is_empty() || nested.unresolved_pins;
+    send_link_pin_conflicts(&repository, current_branch, &conflicts).await;
 
     if !dry_run {
         link::apply_link_pins(
@@ -2015,12 +5803,16 @@ async fn finalize_main_merge(
         .await
         .forward::<MergeError>("carrying link pins from the merged branch")?;
 
-        if !link_merge_entries.is_empty() {
-            state_staged
-                .serialize_link_merge_state(repository.clone(), &link_merge_entries)
-                .await
-                .forward::<MergeError>("serializing link merge state")?;
+        if nested.unresolved_pins {
+            state_staged.set_conflict();
         }
+        record_link_merge_state(
+            repository.clone(),
+            &state_staged,
+            &link_merge_entries,
+            &conflicts,
+        )
+        .await?;
 
         let signature = state_staged
             .serialize(repository.clone(), token)
@@ -2032,18 +5824,22 @@ async fn finalize_main_merge(
 
         // Linked repositories are changed only once the merge cannot fail above, so a refused
         // merge leaves no branch behind.
-        link::create_branches_for_merged_links(
-            repository.clone(),
-            &state_current,
-            &state_staged,
-            current_branch,
-            branch,
+        let merged: Vec<_> = std::iter::once(link::MergedLinks {
+            holder: &repository,
+            incoming: &missing_branches,
+            branch: current_branch,
+        })
+        .chain(
+            nested
+                .missing_branches
+                .iter()
+                .map(NestedMissingBranches::merged_links),
         )
-        .await
-        .forward::<MergeError>("creating branches for merged links")?;
+        .collect();
+        create_merged_links_branches(&merged, branch).await?;
     }
 
-    if !has_conflicts && !dry_run && !options.no_commit {
+    if !has_conflicts && !unresolved_pins && !dry_run && !options.no_commit {
         if !options.link_messages.is_empty() {
             Box::pin(leave_out_messages_of_links_gone(
                 &repository,
@@ -2143,12 +5939,6 @@ impl MergeType {
     }
 }
 
-/// The same repository with no view filter, so tree operations reach every
-/// node.
-fn full_tree_context(repository: &Arc<RepositoryContext>) -> Arc<RepositoryContext> {
-    Arc::new(repository.to_filter_context(Arc::new(Filter::default())))
-}
-
 /// Node counts from reconciling one grafted subtree.
 #[derive(Default, Clone, Copy)]
 struct GraftCounts {
@@ -2177,20 +5967,10 @@ async fn graft_copy_file_metadata(
     source_id: NodeID,
     staged_id: NodeID,
 ) -> Result<(), MergeError> {
-    let source_metadata_node = node::node_to_file_metadata(source_id);
-    let source_block = state_source
-        .block_file_metadata(
-            source_repository,
-            NodeFileMetadataBlock::index(source_metadata_node),
-        )
+    let metadata_hash = state_source
+        .file_metadata_hash(source_repository, source_id)
         .await
         .forward::<MergeError>("deserializing grafted source metadata block")?;
-    let metadata_hash = {
-        let block_reader = source_block.read();
-        block_reader
-            .node(NodeFileMetadata::index(source_metadata_node))
-            .metadata
-    };
 
     let staged_metadata_node = node::node_to_file_metadata(staged_id);
     let block_index = NodeFileMetadataBlock::index(staged_metadata_node);
@@ -2213,7 +5993,9 @@ async fn graft_copy_file_metadata(
 /// Point an existing staged node at source's content, in place.
 ///
 /// An overwrite keeps the node's ID, slot and sibling position, and does not
-/// take the single-permit slot allocator that `node_add` holds.
+/// take the single-permit slot allocator that `node_add` holds. A link overwritten by a link takes
+/// the source's whole pin, its node in the linked State included, so no pin is written without its
+/// `child`.
 #[lore_macro::test_pub]
 async fn graft_overwrite_node(
     repository: Arc<RepositoryContext>,
@@ -2227,8 +6009,6 @@ async fn graft_overwrite_node(
         .block(repository.clone(), block_index)
         .await
         .forward::<MergeError>("loading graft overwrite block")?;
-    // A link overwritten by a link takes the source's whole pin, its node in the linked State
-    // included (H17); any other node the source's content.
     let (place, link, resized) = {
         let staged = block.node(node_index);
         (
@@ -2327,10 +6107,11 @@ async fn graft_add_node(
     let mut parent_path = path.clone();
     let parent_path = parent_path.pop();
     let parent = state_staged
-        .find_node_link(repository.clone(), parent_path.as_str())
+        .locate_node(repository.clone(), parent_path.as_str())
         .await
+        .and_then(FoundNode::into_own_node)
         .forward::<MergeError>("resolving adopted node parent")?;
-    if !parent.is_valid_or_root() {
+    if !parent.is_valid_or_root_node_id() {
         return Err(MergeError::internal("Invalid adopted node parent"));
     }
 
@@ -2348,10 +6129,10 @@ async fn graft_add_node(
     node.flags |= (NodeFlags::StagedAdd | NodeFlags::StagedMerge).bits();
 
     let node_id = state_staged
-        .node_add(repository.clone(), parent.node, node, path.name())
+        .node_add(repository.clone(), parent, node, path.name())
         .await
         .forward::<MergeError>("adding adopted node")?;
-    graft_stage_ancestors(repository, state_staged, parent.node).await?;
+    graft_stage_ancestors(repository, state_staged, parent).await?;
     Ok(node_id)
 }
 
@@ -2394,12 +6175,10 @@ async fn graft_unregister_deleted_links(
         .iter()
         .filter(|change| change.action == FileAction::Delete && change.from.is_link())
     {
+        let link = deleted.from.address.context.into();
+        let node = deleted.from.mapping.node;
         state_staged
-            .link_remove_if_present(
-                repository.clone(),
-                deleted.from.address.context.into(),
-                deleted.from.mapping.node,
-            )
+            .link_remove_if_present(repository.clone(), |row| row.registers(link, node))
             .await
             .forward::<MergeError>("removing adopted link")?;
     }
@@ -2432,11 +6211,12 @@ async fn apply_graft_copy(
     state_staged: Arc<State>,
     change: &NodeChange,
 ) -> Result<usize, MergeError> {
-    let link = state_staged
-        .find_node_link(repository.clone(), change.path().as_str())
+    let node_id = state_staged
+        .locate_node(repository.clone(), change.path().as_str())
         .await
+        .and_then(FoundNode::into_own_node)
         .forward::<MergeError>("resolving graft path")?;
-    if !link.is_valid_or_root() {
+    if !node_id.is_valid_or_root_node_id() {
         return Err(MergeError::internal("Invalid graft path"));
     }
 
@@ -2445,8 +6225,7 @@ async fn apply_graft_copy(
     // matches, so the result is proportional to the difference rather than to
     // the size of the subtree. No oracle here, because this walk has to descend.
     let path = change.path().clone();
-    let staged =
-        state::node_change_state(&repository, &state_staged, link.node, path.clone()).await;
+    let staged = state::node_change_state(&repository, &state_staged, node_id, path.clone()).await;
     let source = change.to.clone();
     let mut changes = state::ChangeStream::spawn(async move |changes| {
         state::diff_subtree_flagged(
@@ -2477,12 +6256,7 @@ async fn apply_graft_copy(
         }
         let source_node = adopted
             .to
-            .mapping
-            .state
-            .node(
-                adopted.to.mapping.repository.clone(),
-                adopted.to.mapping.node,
-            )
+            .get_node()
             .await
             .forward::<MergeError>("resolving adopted node")?;
 
@@ -2557,19 +6331,84 @@ async fn apply_graft_copy(
     Ok(counts.touched())
 }
 
+/// Refuses a branch merge where the working tree of `repository` holds a local modification
+/// `changes` or `conflicts`, of the repository `current` maps, would overwrite, as
+/// [`verify_diff_against_filesystem`] checks them. Applying checks again where it writes; clearing
+/// what this check found lets that check settle it afresh.
+///
+/// Not an `async fn`, which would hold the operation's future beside its own state.
+fn verify_working_tree<'a>(
+    repository: &Arc<RepositoryContext>,
+    current: &'a NodeMapping,
+    resumed: Option<&'a Arc<State>>,
+    changes: &'a mut [NodeChange],
+    conflicts: &'a mut [(NodeChange, NodeChange)],
+) -> impl Future<Output = Result<(), MergeError>> + 'a {
+    with_operation(repository.file_system(), async move |operation| {
+        verify_diff_against_filesystem(
+            &operation,
+            &current.repository,
+            current,
+            resumed,
+            changes,
+            conflicts,
+        )
+        .await?;
+        for change in changes
+            .iter_mut()
+            .chain(conflicts.iter_mut().map(|(_, change_to)| change_to))
+        {
+            change
+                .flags
+                .remove(change::Flags::LocalMode | change::Flags::HoldsContent);
+        }
+        Ok(())
+    })
+}
+
+/// [`verify_working_tree`] for the diff of a link mounted where `current` maps it, checking copies
+/// spelled from the mount: planning drops a link's diff once checked, so nothing is written back.
+fn verify_link_working_tree<'a>(
+    repository: &Arc<RepositoryContext>,
+    current: &'a NodeMapping,
+    diff: &'a PreparedDiff,
+) -> impl Future<Output = Result<(), MergeError>> + 'a {
+    with_operation(repository.file_system(), async move |operation| {
+        let mount = Mount::of_link(
+            &current.repository,
+            &current.state,
+            current.node,
+            current.path.clone(),
+        )
+        .await
+        .forward::<MergeError>("resolving the path the link exposes")?;
+        let mut changes = spell_from_mount(diff.changes.iter(), &mount);
+        let mut conflicts = spell_from_mount(diff.conflicts.iter().map(|(_, to)| to), &mount);
+        verify_spelled_diff(
+            &operation,
+            &current.repository,
+            current,
+            None,
+            changes.iter_mut().map(|(_, mounted)| mounted).collect(),
+            conflicts.iter_mut().map(|(_, mounted)| mounted).collect(),
+        )
+        .await
+    })
+}
+
 /// Check every path the diff touches against the working copy, refusing the merge where a
 /// local modification would be overwritten.
 ///
 /// A linked repository's diff is spelled from its own root, so each change is verified where
 /// `current` stands, below the link's mount. A change outside the subtree the link exposes has
-/// nothing on disk to verify.
+/// nothing on disk to verify. `resumed` is the staged state of the merge this one resumes.
 async fn verify_diff_against_filesystem(
     operation: &Arc<InstanceOperationImpl>,
     repository: &Arc<RepositoryContext>,
     current: &NodeMapping,
+    resumed: Option<&Arc<State>>,
     changes: &mut [NodeChange],
     conflicts: &mut [(NodeChange, NodeChange)],
-    merge_type: MergeType,
 ) -> Result<(), MergeError> {
     let conflicts = conflicts.iter_mut().map(|(_, change_to)| change_to);
     if current.path.is_empty() {
@@ -2577,22 +6416,28 @@ async fn verify_diff_against_filesystem(
             operation,
             repository,
             current,
+            resumed,
             changes.iter_mut().collect(),
             conflicts.collect(),
-            merge_type,
         )
         .await;
     }
 
-    let source = link::link_source_path(repository.clone(), &current.state, current.node)
-        .await
-        .forward::<MergeError>("resolving the path the link exposes")?;
-    let mut mounted_changes = spell_from_mount(changes.iter_mut(), &current.path, &source);
-    let mut mounted_conflicts = spell_from_mount(conflicts, &current.path, &source);
+    let mount = Mount::of_link(
+        repository,
+        &current.state,
+        current.node,
+        current.path.clone(),
+    )
+    .await
+    .forward::<MergeError>("resolving the path the link exposes")?;
+    let mut mounted_changes = spell_from_mount(changes.iter_mut(), &mount);
+    let mut mounted_conflicts = spell_from_mount(conflicts, &mount);
     verify_spelled_diff(
         operation,
         repository,
         current,
+        resumed,
         mounted_changes
             .iter_mut()
             .map(|(_, mounted)| mounted)
@@ -2601,7 +6446,6 @@ async fn verify_diff_against_filesystem(
             .iter_mut()
             .map(|(_, mounted)| mounted)
             .collect(),
-        merge_type,
     )
     .await?;
     for (change, mounted) in mounted_changes.into_iter().chain(mounted_conflicts) {
@@ -2610,24 +6454,23 @@ async fn verify_diff_against_filesystem(
     Ok(())
 }
 
-/// Each of `changes` the subtree at `source` holds, paired with a copy spelled from `mount`, where
-/// the working tree holds that subtree.
-fn spell_from_mount<'a>(
-    changes: impl Iterator<Item = &'a mut NodeChange>,
-    mount: &RelativePath,
-    source: &RelativePath,
-) -> Vec<(&'a mut NodeChange, NodeChange)> {
-    let at_mount = |path: &RelativePath| path.below(source).map(|below| mount.join(below));
+/// Each of `changes` the subtree `mount` materializes holds, paired with a copy spelled from the
+/// mount.
+fn spell_from_mount<C: std::borrow::Borrow<NodeChange>>(
+    changes: impl Iterator<Item = C>,
+    mount: &Mount,
+) -> Vec<(C, NodeChange)> {
     changes
-        .filter(|change| change.path().below(source).is_some())
+        .filter(|change| change.borrow().path().below(&mount.source).is_some())
         .map(|change| {
-            let mut mounted = change.clone();
-            mounted.from.mapping.path = match change.action {
-                FileAction::Move => change.move_source().and_then(at_mount),
-                _ => at_mount(&change.from.mapping.path),
+            let spelled = change.borrow();
+            let mut mounted = spelled.clone();
+            mounted.from.mapping.path = match spelled.action {
+                FileAction::Move => spelled.move_source().and_then(|path| mount.spell(path)),
+                _ => mount.spell(&spelled.from.mapping.path),
             }
             .unwrap_or_default();
-            mounted.to.mapping.path = at_mount(&change.to.mapping.path).unwrap_or_default();
+            mounted.to.mapping.path = mount.spell(&spelled.to.mapping.path).unwrap_or_default();
             (change, mounted)
         })
         .collect()
@@ -2637,38 +6480,73 @@ fn spell_from_mount<'a>(
 /// the incoming side of each conflict.
 ///
 /// The conflicts are checked after the changes, so the failure reported is the earliest one
-/// the merge would have hit. The moves among the changes answer for both where a directory is
-/// deleted, and are copied only where the diff deletes a directory.
+/// the merge would have hit. The moves and link deletes among the changes answer for both, as
+/// [`crate::fs::realize::verify_filesystem`] describes, and are copied only where the diff
+/// deletes a directory or a link, with what it writes below a deleted link. The mount of a link
+/// the merge deletes or moves to another repository is checked once both have passed
+/// ([`crate::fs::realize::verify_merge_mounts`]), against the link `resumed`, the staged state of
+/// the merge this one resumes, holds there where it holds one: a resolution an earlier pass
+/// staged in the link is no local change.
 async fn verify_spelled_diff(
     operation: &Arc<InstanceOperationImpl>,
     repository: &Arc<RepositoryContext>,
     current: &NodeMapping,
+    resumed: Option<&Arc<State>>,
     changes: Vec<&mut NodeChange>,
     conflicts: Vec<&mut NodeChange>,
-    merge_type: MergeType,
 ) -> Result<(), MergeError> {
-    let deletes_a_directory = changes
-        .iter()
-        .chain(&conflicts)
-        .any(|change| change.action == FileAction::Delete && change.from.flags.is_directory());
-    let moves = if deletes_a_directory {
+    let deletes_a_directory_or_link = changes.iter().chain(&conflicts).any(|change| {
+        change.action == FileAction::Delete
+            && (change.from.flags.is_directory() || change.from.is_link())
+    });
+    let answering = if deletes_a_directory_or_link {
+        // A deleted link's mount is checked against what the merge writes there.
+        let link_deletes = crate::fs::realize::IncomingChanges::new(Arc::new(
+            changes
+                .iter()
+                .chain(&conflicts)
+                .filter(|change| change.action == FileAction::Delete && change.from.is_link())
+                .map(|change| (**change).clone())
+                .collect(),
+        ));
+        let writes_below_a_link_delete = |change: &&&mut NodeChange| {
+            change.action != FileAction::Delete
+                && link_deletes.link_delete_above(change.path()).is_some()
+        };
         changes
             .iter()
-            .filter(|change| change.move_source().is_some())
+            .filter(|change| {
+                change.move_source().is_some()
+                    || (change.action == FileAction::Delete && change.from.is_link())
+                    || writes_below_a_link_delete(change)
+            })
+            .chain(conflicts.iter().filter(writes_below_a_link_delete))
             .map(|change| (**change).clone())
             .collect()
     } else {
         Vec::new()
     };
-    let incoming = Arc::new(crate::fs::realize::IncomingMoves::new(Arc::new(moves)));
-    verify_changes_against_filesystem(
-        operation, repository, current, changes, &incoming, merge_type,
+    let replacing: Vec<NodeChange> = changes
+        .iter()
+        .chain(&conflicts)
+        .filter(|change| crate::fs::realize::replaces_mount(change))
+        .map(|change| (**change).clone())
+        .collect();
+    let incoming = Arc::new(crate::fs::realize::IncomingChanges::new(Arc::new(
+        answering,
+    )));
+    verify_changes_against_filesystem(operation, repository, current, changes, &incoming).await?;
+    verify_changes_against_filesystem(operation, repository, current, conflicts, &incoming).await?;
+    let resumed = resumed.map(|state| NodeMapping::root(current.repository.clone(), state.clone()));
+    crate::fs::realize::verify_merge_mounts(
+        operation,
+        current,
+        resumed.as_ref(),
+        &replacing,
+        &incoming,
     )
-    .await?;
-    verify_changes_against_filesystem(
-        operation, repository, current, conflicts, &incoming, merge_type,
-    )
-    .await?;
+    .await
+    .forward::<MergeError>("verifying the mounts of the links the merge takes away")?;
     lore_debug!("File system verification complete");
     Ok(())
 }
@@ -2686,8 +6564,7 @@ fn verify_changes_against_filesystem<'a>(
     repository: &'a Arc<RepositoryContext>,
     current: &'a NodeMapping,
     mut changes: Vec<&'a mut NodeChange>,
-    incoming: &'a Arc<crate::fs::realize::IncomingMoves>,
-    merge_type: MergeType,
+    incoming: &'a Arc<crate::fs::realize::IncomingChanges>,
 ) -> impl Future<Output = Result<(), MergeError>> + 'a {
     fn collect(
         joined: Result<Result<(usize, change::Flags), MergeError>, tokio::task::JoinError>,
@@ -2717,7 +6594,7 @@ fn verify_changes_against_filesystem<'a>(
                 let incoming = incoming.clone();
                 async move {
                     let mut change = change;
-                    let no_forward_changes = matches!(merge_type, MergeType::CherryPick);
+                    let forward_changes = false;
                     let realizes_every_change = true;
                     let no_force_hash_check = false;
                     crate::fs::realize::verify_filesystem(
@@ -2725,7 +6602,7 @@ fn verify_changes_against_filesystem<'a>(
                         repository,
                         operation,
                         current,
-                        no_forward_changes,
+                        forward_changes,
                         realizes_every_change,
                         no_force_hash_check,
                         stats,
@@ -2757,7 +6634,8 @@ fn verify_changes_against_filesystem<'a>(
 /// Copy the subtrees the target branch never touched into the staged tree.
 ///
 /// Node operations only, the filter playing no part, and the subtrees sit at disjoint paths
-/// so they need no ordering between them.
+/// so they need no ordering between them. A graft inside a directory marked dirty as moved stages
+/// the directory's whole move, as staging inside it does.
 async fn apply_diff_grafts(
     repository: &Arc<RepositoryContext>,
     state_staged: &Arc<State>,
@@ -2767,7 +6645,7 @@ async fn apply_diff_grafts(
         return Ok(());
     }
 
-    let graft_repository = full_tree_context(repository);
+    let graft_repository = repository.to_full_tree_context();
     let mut graft_tasks = JoinSet::new();
     for graft in grafts.iter() {
         let graft_repository = graft_repository.clone();
@@ -2789,9 +6667,22 @@ async fn apply_diff_grafts(
             Ok(Err(err)) | Err(err) => graft_failure = graft_failure.or(Some(err)),
         }
     }
+    let drained = if state_staged.holds_promoted_moves() {
+        Box::pin(crate::file::stage::stage_promoted_moves_of_call(
+            repository,
+            state_staged,
+            None,
+        ))
+        .await
+        .forward::<MergeError>("staging the moves of directories the grafts are in")
+        .map(drop)
+    } else {
+        Ok(())
+    };
     if let Some(err) = graft_failure {
         return Err(err);
     }
+    drained?;
 
     lore_info!(
         "Grafted {} out-of-view subtrees, {} nodes touched",
@@ -2818,9 +6709,13 @@ async fn restart_reset_conflicts(
         repository.clone(),
         operation.clone(),
         Arc::new(changes),
+        &[],
+        None, /* No subtrees */
         None,
         dry_run,
-        false, /* is merge */
+        None, /* Not a merge */
+        Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+        false,
         Arc::new(sync::SyncRealizeStats::default()),
     )
     .await
@@ -2836,6 +6731,8 @@ struct RealizeDiff<'a> {
     state_base: &'a Arc<State>,
     state_from: &'a Arc<State>,
     state_to: &'a Arc<State>,
+    /// The staged state of the merge this one resumes.
+    resumed: Option<&'a Arc<State>>,
     changes: &'a Arc<Vec<NodeChange>>,
     conflicts: &'a Arc<Vec<(NodeChange, NodeChange)>>,
     merge_type: MergeType,
@@ -2855,9 +6752,17 @@ async fn realize_diff_over_filesystem(args: RealizeDiff<'_>) -> Result<(), Merge
         args.repository.clone(),
         args.operation.clone(),
         args.changes.clone(),
+        &[],
+        None, /* No subtrees */
         Some(args.state_staged.clone()),
         args.skip_filesystem,
-        true, /* is merge */
+        // The merge applies to the target.
+        Some(crate::fs::realize::MergeCurrent {
+            state: args.state_to.clone(),
+            staged: args.resumed.cloned(),
+        }),
+        Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+        false,
         args.stats.clone(),
     )
     .await
@@ -2894,6 +6799,96 @@ struct PreparedDiff {
     /// Subtrees the target branch never touched. Nothing inside one needs a three-way merge,
     /// so it skips per-file verify and realize.
     grafts: Vec<NodeChange>,
+    /// Whether the diff changes a linked repository, which is left to that repository's merge.
+    changes_links: bool,
+    /// The folders whose changes the merge carries into the link that replaced them.
+    carried_folders: Vec<CarriedFolder>,
+}
+
+impl PreparedDiff {
+    /// Whether applying the diff changes nothing: the target holds every change of the source.
+    fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+            && self.conflicts.is_empty()
+            && self.grafts.is_empty()
+            && self.carried_folders.is_empty()
+            && !self.changes_links
+    }
+}
+
+/// Whether `side` of a change is a link to a repository the caller cannot read.
+fn unread_link(repository: &RepositoryContext, side: &NodeChangeState) -> bool {
+    side.is_link() && !link::can_read(repository, side.address.context.into())
+}
+
+/// Whether `change` moves the pin of a link to a repository the caller cannot read, in place,
+/// which the diff reports at the link node where it cannot read the linked changes.
+fn repins_unread_link(repository: &RepositoryContext, change: &NodeChange) -> bool {
+    change.from.is_link()
+        && change.relocated_from().is_none()
+        && change.from.address.context == change.to.address.context
+        && unread_link(repository, &change.to)
+}
+
+/// Whether `change` removes or replaces a link to a repository the caller cannot read.
+fn removes_unread_link(repository: &RepositoryContext, change: &NodeChange) -> bool {
+    unread_link(repository, &change.from) && !change.to.is_link()
+}
+
+/// Leaves the pin moves of links to repositories the caller cannot read out of a diff's `changes`
+/// and `conflicts`, to the merge's pass over the link rows, which settles them without reading the
+/// linked changes, and returns whether it left any out. Refuses where one side removes such a link
+/// the other moved.
+#[lore_macro::test_pub]
+fn leave_unread_repins_to_rows(
+    repository: &RepositoryContext,
+    changes: &mut Vec<NodeChange>,
+    conflicts: &mut Vec<(NodeChange, NodeChange)>,
+) -> Result<bool, MergeError> {
+    let repins = |change: &NodeChange| repins_unread_link(repository, change);
+    let removes = |change: &NodeChange| removes_unread_link(repository, change);
+    if conflicts
+        .iter()
+        .any(|(from, to)| (repins(from) && removes(to)) || (removes(from) && repins(to)))
+    {
+        return link::refuse_unread_merge()
+            .forward::<MergeError>("merging a link removed on one side and moved on the other");
+    }
+    let (changed, conflicted) = (changes.len(), conflicts.len());
+    changes.retain(|change| !repins(change));
+    conflicts.retain(|(from, to)| !(repins(from) && repins(to)));
+    Ok(changes.len() != changed || conflicts.len() != conflicted)
+}
+
+/// Refuses where a conflict sets a link against a node of another kind, or against a link to
+/// another repository, and the caller cannot read a repository linked there. Pin moves of one
+/// repository are left to the merge's pass over the link rows.
+async fn refuse_unread_mount_conflicts(
+    repository: &RepositoryContext,
+    conflicts: &[(NodeChange, NodeChange)],
+) -> Result<(), MergeError> {
+    let mut checked = HashSet::new();
+    let links: Vec<_> = conflicts
+        .iter()
+        .filter(|(from, to)| {
+            !(from.to.is_link()
+                && to.to.is_link()
+                && from.to.address.context == to.to.address.context)
+        })
+        .flat_map(|(from, to)| [&from.to, &to.to])
+        .filter(|side| side.is_link() && checked.insert(side.address.context))
+        .map(|side| {
+            link::require_readable(
+                repository,
+                (side.address.context.into(), side.address.hash),
+                side.mapping.path.as_str(),
+            )
+        })
+        .collect();
+    link::try_join_links(links)
+        .await
+        .forward::<MergeError>("merging a link against another node at its mount")?;
+    Ok(())
 }
 
 /// `diff` sorted, without what applying it to `repository` leaves to another repository, and
@@ -2908,31 +6903,12 @@ fn prepare_diff(repository: &RepositoryContext, mut diff: DiffResult) -> Prepare
     change::sort_by_path(&mut diff.changes);
     change::sort_conflict_by_path(&mut diff.conflicts);
 
-    // When applying a parent-level diff during a merge, drop changes that
-    // live inside a linked sub-tree. `state::diff` recurses into links when
-    // pin hashes differ and emits each file inside the link as a change. If
-    // we kept them here, `verify_filesystem` would fail on link files that
-    // diverged on disk (e.g. mid-conflict on `merge start --ignore-links`),
-    // and `stage_single_node` in realize would attach file nodes under the
-    // parent's link node, overwriting `link_node.child`. The link's own tree
-    // is merged separately via `merge_repository` on the link context, and
-    // `stage_link_pin` handles pin + filesystem updates in the parent. So
-    // sub-link changes here are redundant — filter them out before verify.
-    if !repository.is_link() {
-        diff.changes
-            .retain(|c| c.to.mapping.repository.id == repository.id);
-        // Drop cross-link conflicts on non-link parents too. For
-        // `MergeScope::MainOnly` (`--ignore-links`) we never visit the link
-        // contexts, so realizing those conflicts at the parent mount path
-        // would write `.mine`/`.theirs`/`.base` sidecars at the wrong absolute
-        // path and the in-link state would never gain the merge metadata.
-        // For `MergeScope::All` each link is merged in its own context. Either
-        // way the parent diff path is the wrong place to realize these.
-        diff.conflicts.retain(|(from, to)| {
-            from.to.mapping.repository.id == repository.id
-                && to.to.mapping.repository.id == repository.id
-        });
-    }
+    // Changes inside a link whose pin differs are left to the linked repository's own merge.
+    let (changes, conflicts) = (diff.changes.len(), diff.conflicts.len());
+    diff.changes.retain(|c| c.belongs_to(repository.id));
+    diff.conflicts
+        .retain(|(from, to)| from.belongs_to(repository.id) && to.belongs_to(repository.id));
+    let changes_links = diff.changes.len() != changes || diff.conflicts.len() != conflicts;
 
     let grafts: Vec<NodeChange> = diff
         .changes
@@ -2946,6 +6922,8 @@ fn prepare_diff(repository: &RepositoryContext, mut diff: DiffResult) -> Prepare
         changes: diff.changes,
         conflicts: diff.conflicts,
         grafts,
+        changes_links,
+        carried_folders: diff.carried_folders,
     }
 }
 
@@ -2962,26 +6940,90 @@ pub fn apply_diff<'a>(
     target_branch: BranchId,
     inherit: &'a MetadataInherit,
 ) -> impl Future<Output = Result<ApplyDiffResults, MergeError>> + 'a {
+    let linked: Vec<RelativePath> = diff
+        .changes
+        .iter()
+        .chain(diff.conflicts.iter().flat_map(|(from, to)| [from, to]))
+        .filter(|change| !change.belongs_to(repository.id))
+        .map(|change| change.path().clone())
+        .collect();
     let diff = prepare_diff(&repository, diff);
-    apply_prepared_diff(
-        repository,
-        token,
-        diff,
-        current,
-        merge_type,
-        reverse_parents,
-        target_branch,
-        inherit,
-    )
+    async move {
+        if !linked.is_empty() {
+            Box::pin(leave_linked_changes(
+                &repository,
+                &current.state,
+                merge_type,
+                &linked,
+                &diff,
+            ))
+            .await?;
+        }
+        apply_prepared_diff(
+            repository,
+            token,
+            diff,
+            Some(current),
+            None,
+            merge_type,
+            reverse_parents,
+            target_branch,
+            inherit,
+        )
+        .await
+    }
 }
 
-/// [`apply_diff`] for a prepared diff.
+/// Warns once per link of `state` that a cherry-pick or revert leaves the changes at `linked`,
+/// paths below its mounts, which only the linked repository applies, and refuses one that changes
+/// nothing else.
+async fn leave_linked_changes(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    merge_type: MergeType,
+    linked: &[RelativePath],
+    diff: &PreparedDiff,
+) -> Result<(), MergeError> {
+    let operation = if merge_type == MergeType::Revert {
+        "revert"
+    } else {
+        "cherry-pick"
+    };
+    if diff.changes.is_empty() && diff.conflicts.is_empty() && diff.grafts.is_empty() {
+        return Err(NotSupported {
+            operation: format!(
+                "a {operation} of a revision that changes only content inside links"
+            ),
+        }
+        .into());
+    }
+    let mounts =
+        state::collect_link_mounts_below(state, repository, ROOT_NODE, &RelativePath::new())
+            .await
+            .forward::<MergeError>("reading the link mounts")?;
+    for mount in mounts.iter().filter(|mount| {
+        linked
+            .iter()
+            .any(|path| mount.mount_path.covers_ignore_case(path))
+    }) {
+        lore_warn!(
+            "{}: the {operation} applies none of the revision's changes inside this link",
+            mount.mount_path
+        );
+    }
+    Ok(())
+}
+
+/// [`apply_diff`] for a prepared diff. `current` is `None` where the working tree does not hold
+/// the revision the diff applies to, which leaves it unchecked. `resumed` is the staged state of
+/// the merge it resumes.
 #[allow(clippy::too_many_arguments)]
 async fn apply_prepared_diff(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     diff: PreparedDiff,
-    current: NodeMapping,
+    current: Option<NodeMapping>,
+    resumed: Option<Arc<State>>,
     merge_type: MergeType,
     reverse_parents: bool,
     target_branch: BranchId,
@@ -2994,7 +7036,12 @@ async fn apply_prepared_diff(
         mut changes,
         mut conflicts,
         grafts,
+        carried_folders,
+        ..
     } = diff;
+    // A branch merge carries these before it applies the diff. Dropped here, they aren't held
+    // across the awaits below.
+    drop(carried_folders);
 
     let state_from = state::State::deserialize(repository.clone(), source)
         .await
@@ -3027,19 +7074,22 @@ async fn apply_prepared_diff(
     // One operation covers the whole diff: every path it verifies and realizes is in the
     // same filesystem, and one opened per change would freeze and thaw it once per file.
     let (changes, conflicts) = with_operation(repository.file_system(), async |operation| {
-        verify_diff_against_filesystem(
-            &operation,
-            &repository,
-            &current,
-            &mut changes,
-            &mut conflicts,
-            merge_type,
-        )
-        .await?;
+        if let Some(current) = &current {
+            verify_diff_against_filesystem(
+                &operation,
+                &repository,
+                current,
+                resumed.as_ref(),
+                &mut changes,
+                &mut conflicts,
+            )
+            .await?;
+        }
         let changes = Arc::new(changes);
         let conflicts = Arc::new(conflicts);
         apply_diff_grafts(&repository, &state_staged, &grafts).await?;
-        link::check_incoming_mount_overlaps(repository.clone(), &current.state, &changes)
+        let state_current = current.as_ref().map_or(&state_to, |current| &current.state);
+        link::check_incoming_mount_overlaps(repository.clone(), state_current, &changes)
             .await
             .forward::<MergeError>("checking incoming link source paths")?;
         realize_diff_over_filesystem(RealizeDiff {
@@ -3049,6 +7099,7 @@ async fn apply_prepared_diff(
             state_base: &state_base,
             state_from: &state_from,
             state_to: &state_to,
+            resumed: resumed.as_ref(),
             changes: &changes,
             conflicts: &conflicts,
             merge_type,
@@ -3061,7 +7112,7 @@ async fn apply_prepared_diff(
     })
     .await?;
 
-    event::LoreEvent::RevisionSyncProgress(LoreRevisionSyncProgressEventData::new(&stats)).send();
+    stats.send_progress();
 
     // Serialize as staged state with merged parents, staged states have revision 0
     state_staged.set_revision_number(0);
@@ -3231,7 +7282,7 @@ pub async fn validate_merge_type(
             .flatten()
             .unwrap_or(current_revision);
 
-        State::deserialize(repository.clone(), staged_revision)
+        State::deserialize_staged(repository.clone(), staged_revision, current_revision)
             .await
             .forward::<MergeError>("deserializing staged state")?
     };
@@ -3340,12 +7391,7 @@ pub async fn emit_conflict_events(
                 )
                 .send();
             }
-            MergeType::BranchMerge => {
-                event::LoreEvent::BranchMergeConflictFile(LoreBranchMergeConflictFileEventData {
-                    path: conflict.0.path().clone().into(),
-                })
-                .send();
-            }
+            MergeType::BranchMerge => report_conflict_file(conflict.0.path().as_str()),
             MergeType::Revert => {
                 event::LoreEvent::RevertConflictFile(LoreRevertConflictFileEventData {
                     path: conflict.0.path().clone().into(),
@@ -3357,27 +7403,61 @@ pub async fn emit_conflict_events(
     }
 }
 
-/// The node a link mounted before the merge, for an abort to return it to with its pin.
+/// The node a link to `link_repository` mounted before the merge, for an abort to return it to
+/// with its pin, or `None` for a link the merge brings in.
 ///
 /// The merge may have remounted the link onto a subtree the pin it returns to does not hold.
 async fn pre_merge_mount(
     repository: &Arc<RepositoryContext>,
     state_current: &Arc<State>,
     link_path: &str,
-) -> Result<NodeID, MergeError> {
-    let pre_merge = link::resolve_link_at_path(state_current, repository.clone(), link_path)
-        .await
-        .forward_with::<MergeError, _>(|| format!("link not found: {link_path}"))?;
-    Ok(pre_merge.link_node.child)
+    link_repository: RepositoryId,
+) -> Result<Option<NodeID>, MergeError> {
+    Ok(
+        link::link_node_to(state_current, repository, link_path, link_repository)
+            .await
+            .forward_with::<MergeError, _>(|| format!("resolving link {link_path}"))?
+            .map(|(_, node)| node.child),
+    )
 }
 
-/// Per-entry view of a link merge ready to be rolled back or replayed.
-struct ResolvedAbortEntry {
-    link_path: String,
-    link_path_rel: RelativePath,
+/// A link a merge changes, in the repository holding it.
+struct HeldLink {
+    /// The link's path in the repository holding it.
+    link_path: RelativePath,
+    /// Where the working tree materializes the link.
+    mount: RelativePath,
     link_node: Node,
     link_context: Arc<RepositoryContext>,
     link_reference: state::LinkReference,
+}
+
+/// The link at `mount`, its path in the working tree, in `chain`'s innermost repository, which
+/// holds it.
+async fn held_link(
+    chain: &link::ResolvedLinkChain,
+    mount: RelativePath,
+) -> Result<HeldLink, link::LinkError> {
+    let (local_node, link_node) = chain.innermost_link(&mount).await?;
+    let NodeMapping {
+        repository, state, ..
+    } = &chain.innermost;
+    let link_context = repository
+        .to_link_context(link_node.address.context.into())
+        .await;
+    let (link_reference, link_path) = tokio::try_join!(
+        state.link_find(repository.clone(), link_context.id, local_node),
+        state.node_path_below(repository.clone(), local_node, ROOT_NODE),
+    )
+    .forward::<link::LinkError>("Failed to find link")?;
+    let link_path = link_path.ok_or_else(|| link::LinkError::internal("Failed to find link"))?;
+    Ok(HeldLink {
+        link_path,
+        mount,
+        link_node,
+        link_context,
+        link_reference,
+    })
 }
 
 /// Resolve every `LinkMergeEntry` in `state_staged` to the data both abort
@@ -3388,32 +7468,202 @@ async fn resolve_abort_entries(
     repository: &Arc<RepositoryContext>,
     state_staged: &Arc<State>,
     entries: &[LinkMergeEntry],
-) -> Result<Vec<ResolvedAbortEntry>, MergeError> {
+) -> Result<Vec<HeldLink>, MergeError> {
     let mut resolved = Vec::with_capacity(entries.len());
     for entry in entries {
         let link_path = state_staged
-            .node_path(repository.clone(), entry.local_node)
+            .node_path_below(repository.clone(), entry.local_node, ROOT_NODE)
             .await
-            .forward::<MergeError>("resolving link node path")?;
-        let link_path_rel = RelativePath::from_str(&link_path)
-            .internal_with(|| format!("link abort: {link_path}"))?;
+            .forward::<MergeError>("resolving link node path")?
+            .ok_or_else(|| MergeError::internal("resolving link node path"))?;
         let link::ResolvedLink {
             link_node,
             link_context,
             link_reference,
             ..
-        } = link::resolve_link_at_path(state_staged, repository.clone(), &link_path)
+        } = link::resolve_link_at_path(state_staged, repository.clone(), link_path.as_str())
             .await
             .forward_with::<MergeError, _>(|| format!("link not found: {link_path}"))?;
-        resolved.push(ResolvedAbortEntry {
+        resolved.push(HeldLink {
+            mount: link_path.clone(),
             link_path,
-            link_path_rel,
             link_node,
             link_context,
             link_reference,
         });
     }
     Ok(resolved)
+}
+
+/// The revision the merge of `entry`'s link produced, which a resolve of a divergent row on that
+/// link moves the row off, where the conflict row keeps it.
+fn merged_pin(entries: &[LinkMergeEntry], entry: &LinkMergeEntry, current: Hash) -> Hash {
+    entries
+        .iter()
+        .find(|other| other.is_conflict() && other.local_node == entry.local_node)
+        .map_or(current, |conflict| conflict.target.signature)
+}
+
+/// Rolls the merge of `link` back to `entry`'s base, the row it held before the merge, mounting
+/// `mount_source`, and restores the files it holds in conflict
+/// ([`restore_rolled_back_conflicts`]).
+async fn roll_back_link_merge(
+    repository: &Arc<RepositoryContext>,
+    state_staged: &Arc<State>,
+    link: &HeldLink,
+    entry: &LinkMergeEntry,
+    merged: Hash,
+    mount_source: link::LinkMountSource,
+) -> Result<(), MergeError> {
+    let staged_node = link::stage_link_row(
+        repository.clone(),
+        state_staged,
+        &link.link_context,
+        link.link_path.as_str(),
+        link.link_node,
+        &link.link_reference,
+        &entry.base,
+        mount_source,
+        link::LinkPinRealize::WorkingTree,
+    )
+    .await
+    .forward_with::<MergeError, _>(|| format!("staging link pin for {}", link.link_path))?;
+    restore_rolled_back_conflicts(
+        repository,
+        (repository, state_staged),
+        link,
+        entry,
+        merged,
+        staged_node,
+    )
+    .await
+}
+
+/// Restores in the working tree of `repository`, the instance's repository, from `entry`'s base
+/// each file that `merged`, the revision `link`'s own merge produced, holds in conflict, once
+/// `staged_node`, the link's node in `holder`'s state, is rolled back to that base.
+///
+/// The rollback's state diff leaves conflict markers, sidecars and the side a resolve kept on disk.
+async fn restore_rolled_back_conflicts(
+    repository: &Arc<RepositoryContext>,
+    (holder, holder_state): (&Arc<RepositoryContext>, &Arc<State>),
+    link: &HeldLink,
+    entry: &LinkMergeEntry,
+    merged: Hash,
+    staged_node: NodeID,
+) -> Result<(), MergeError> {
+    // A divergent row alone merged nothing inside the link.
+    if entry.is_conflict() {
+        return Ok(());
+    }
+    let (merged_link_state, base_link_state, staged_link_node) = tokio::try_join!(
+        state::State::deserialize(link.link_context.clone(), merged),
+        state::State::deserialize(link.link_context.clone(), entry.base.signature),
+        holder_state.node(holder.clone(), staged_node),
+    )
+    .forward::<MergeError>("reading the rolled-back link")?;
+    restore_conflicted_paths(
+        repository,
+        &link.link_context,
+        &link.mount,
+        (merged_link_state, link.link_node.child),
+        (base_link_state, staged_link_node.child),
+    )
+    .await
+    .forward_with::<MergeError, _>(|| format!("restoring link paths for {}", link.link_path))
+}
+
+/// Adds to `state`'s link merge state the rollback row of `link`, unless it holds one already, which
+/// an earlier merge recorded before it changed the link.
+async fn add_rollback_row(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    link: state::LinkReference,
+) -> Result<(), MergeError> {
+    let mut rows = state
+        .deserialize_link_merge_state(repository.clone())
+        .await
+        .forward::<MergeError>("deserializing link merge state")?;
+    if rows
+        .iter()
+        .any(|row| !row.is_conflict() && row.local_node == link.local_node)
+    {
+        return Ok(());
+    }
+    rows.push(LinkMergeEntry::rollback(link));
+    state
+        .serialize_link_merge_state(repository.clone(), &rows)
+        .await
+        .forward::<MergeError>("serializing link merge state")
+        .map(drop)
+}
+
+/// Restores from `base`, the side a link's merge is rolled back to, each file a conflict marks in
+/// `merged`, the side the merge staged, at `mount`, and does the same in each link nested in it
+/// that the merge merged. Each side is a state of the linked repository, with its node mounted.
+async fn restore_conflicted_paths(
+    repository: &Arc<RepositoryContext>,
+    link_context: &Arc<RepositoryContext>,
+    mount: &RelativePath,
+    (merged, merged_node): (Arc<State>, NodeID),
+    (base, base_node): (Arc<State>, NodeID),
+) -> Result<(), MergeError> {
+    let conflicted = stage::collect_merge_paths(
+        link_context.clone(),
+        merged.clone(),
+        merged_node,
+        RelativePath::new(),
+        CONFLICTS,
+        None,
+    )
+    .await
+    .forward::<MergeError>("collecting the link's conflicted paths")?
+    .files;
+    link::restore_link_paths_from_state(
+        repository.clone(),
+        link_context.clone(),
+        mount.clone(),
+        base.clone(),
+        base_node,
+        &conflicted,
+    )
+    .await
+    .forward::<MergeError>("restoring the link's conflicted paths")?;
+
+    let nested_links = merged_link_rows(link_context, &merged, merged_node, mount)
+        .await?
+        .nested;
+    if nested_links.is_empty() {
+        return Ok(());
+    }
+    let base_links = base
+        .link_list(link_context.clone())
+        .await
+        .forward::<MergeError>("listing the rolled-back link's links")?;
+    for nested in nested_links {
+        // The rollback removes a link the merge brought in, with all it holds.
+        if !base_links
+            .iter()
+            .any(|row| row.registers(nested.base.repository, nested.local_node))
+        {
+            continue;
+        }
+        let (nested_base, base_link_node, nested_merged) = tokio::try_join!(
+            state::State::deserialize(nested.link_context.clone(), nested.base.signature),
+            base.node(link_context.clone(), nested.local_node),
+            nested.merged(),
+        )
+        .forward::<MergeError>("reading the rolled-back nested link")?;
+        Box::pin(restore_conflicted_paths(
+            repository,
+            &nested.link_context,
+            &nested.mount,
+            (nested_merged, nested.node),
+            (nested_base, base_link_node.child),
+        ))
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn branch_merge_abort(
@@ -3431,7 +7681,9 @@ pub async fn branch_merge_abort(
     }
 
     if let Some(link_path) = link {
-        return merge_abort_link(repository, token, link_path).await;
+        let link_path = RelativePath::from_str(&link_path)
+            .internal_with(|| format!("link abort: {link_path}"))?;
+        return merge_abort_link(repository, token, link_path, true).await;
     }
 
     let staged_revision = crate::instance::load_staged_revision(&repository)
@@ -3456,85 +7708,80 @@ pub async fn branch_merge_abort(
             .await
             .forward::<MergeError>("deserializing current state")?;
 
+        // A merge of links alone, which the repository's own merge would have made a second
+        // parent of, leaves the repository's own staged changes as they were: each link's merge
+        // is aborted on its own. A row of a link both sides moved, which a merge of every link
+        // records, goes through the repository's abort.
+        if !entries.is_empty()
+            && get_merge_type(&state_staged) == MergeType::BranchMerge
+            && state_staged.parent_other().is_zero()
+            && entries.iter().all(|entry| !entry.is_conflict())
+        {
+            event::LoreEvent::BranchMergeAbortBegin(LoreBranchMergeAbortBeginEventData {
+                state_staged_revision: state_staged.revision(),
+                state_current_revision: state_current.revision(),
+            })
+            .send();
+            for link in &resolved {
+                Box::pin(merge_abort_link(
+                    repository.clone(),
+                    token,
+                    link.mount.clone(),
+                    false,
+                ))
+                .await?;
+            }
+            event::LoreEvent::BranchMergeAbortEnd(LoreBranchMergeAbortEndEventData::default())
+                .send();
+            return Ok(());
+        }
+
         // Walk entries in reverse to undo link merges. After each entry is
         // restored, write the shrunken `LinkMergeState` to the parent staged
         // state and re-anchor — so a mid-walk failure leaves a consistent
         // on-disk state that re-running `merge abort` can pick up from.
-        // Without incremental clears, a retry would call
-        // `stage_link_pin(merged → base)` for already-restored entries (a
-        // no-op since the pin is already at base) but the entries would hang
-        // around in `LinkMergeState` forever.
+        // Without incremental clears, a retry would restore already-restored
+        // entries again and the entries would hang around in `LinkMergeState`
+        // forever.
         for (i, (entry, r)) in entries.iter().zip(resolved.iter()).rev().enumerate() {
-            // Marker bytes and `.mine`/`.theirs`/`.base` sidecars are
-            // filesystem-only artifacts that the state-to-state diff inside
-            // `stage_link_pin` won't touch; collect their paths before the
-            // pin rollback so we can clean them explicitly afterwards.
-            let conflict_link_state =
-                state::State::deserialize(r.link_context.clone(), r.link_reference.signature)
-                    .await
-                    .forward::<MergeError>("deserializing conflict link state")?;
-            let conflict_paths = stage::collect_merge_paths(
-                r.link_context.clone(),
-                conflict_link_state,
-                r.link_node.child,
-                RelativePath::new(),
-                UNRESOLVED_CONFLICTS,
-                None,
+            // The main repository's abort removes a link the merge brings in.
+            let Some(pre_merge_root) = pre_merge_mount(
+                &repository,
+                &state_current,
+                r.link_path.as_str(),
+                r.link_context.id,
             )
-            .await
-            .forward::<MergeError>("collecting the link's conflicted paths")?
-            .files;
-
-            let pre_merge_root = pre_merge_mount(&repository, &state_current, &r.link_path).await?;
-
-            link::stage_link_pin(
-                repository.clone(),
-                &state_staged,
-                &r.link_context,
-                r.link_path_rel.clone(),
-                r.link_node,
-                r.link_reference.signature,
-                entry.base.signature,
-                entry.base.branch,
-                link::LinkMountSource::Node(pre_merge_root),
-                link::LinkPinRealize::WorkingTree,
-            )
-            .await
-            .forward_with::<MergeError, _>(|| format!("staging link pin for {}", r.link_path))?;
-
-            if !conflict_paths.is_empty() {
-                // Restore content from the pre-merge link state and remove the
-                // sidecars (the state-to-state diff above missed them).
-                let base_link_state =
-                    state::State::deserialize(r.link_context.clone(), entry.base.signature)
-                        .await
-                        .forward::<MergeError>("deserializing base link state")?;
-                link::restore_link_paths_from_state(
-                    repository.clone(),
-                    r.link_context.clone(),
-                    r.link_path_rel.clone(),
-                    base_link_state,
-                    pre_merge_root,
-                    &conflict_paths,
-                )
-                .await
-                .forward_with::<MergeError, _>(|| {
-                    format!("restoring link paths for {}", r.link_path)
-                })?;
+            .await?
+            else {
+                continue;
+            };
+            // A link merged in its own right holds a rollback row too, which restores the row it
+            // held before that merge rather than the pin the merge produced. That row comes
+            // earlier, so its own pass stores the shrunken state.
+            if entry.is_conflict()
+                && entries
+                    .iter()
+                    .any(|other| !other.is_conflict() && other.local_node == entry.local_node)
+            {
+                continue;
             }
+            roll_back_link_merge(
+                &repository,
+                &state_staged,
+                r,
+                entry,
+                merged_pin(&entries, entry, r.link_reference.signature),
+                link::LinkMountSource::Node(pre_merge_root),
+            )
+            .await?;
 
             // Shrink the persisted `LinkMergeState` to entries we have not
             // restored yet (the head of the slice; we walk reverse, so
             // restored entries are at the tail).
-            let remaining = &entries[..entries.len() - 1 - i];
-            if remaining.is_empty() {
-                state_staged.clear_link_merge_state();
-            } else {
-                state_staged
-                    .serialize_link_merge_state(repository.clone(), remaining)
-                    .await
-                    .forward::<MergeError>("serializing link merge state")?;
-            }
+            state_staged
+                .serialize_link_merge_state(repository.clone(), &entries[..entries.len() - 1 - i])
+                .await
+                .forward::<MergeError>("serializing link merge state")?;
             let signature = state_staged
                 .serialize(repository.clone(), token)
                 .await
@@ -3558,68 +7805,319 @@ pub async fn branch_merge_abort(
 }
 
 /// Abort a single linked repository merge by restoring the link pin to its pre-merge state.
+///
+/// The merges of the links nested in it that its merge holds are aborted first, the links nested
+/// in each first: rolling a link back from a staged state to a revision realizes nothing below a
+/// directory both hold with the same hash, which the links nested in it are staged behind. Each is
+/// rolled back by [`roll_back_link_merge_at`]. Where the link's merge is not
+/// `required`, a link no merge holds is left as it is.
 async fn merge_abort_link(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
-    link_path: String,
+    link_path: RelativePath,
+    required: bool,
 ) -> Result<(), MergeError> {
-    let link_path_rel =
-        RelativePath::from_str(&link_path).internal_with(|| format!("link abort: {link_path}"))?;
+    let Some(target) = resolve_link_abort(&repository, &link_path, required).await? else {
+        return Ok(());
+    };
+    refuse_chain_through_shared_mounts(&target.chain, &link_path).await?;
+    // A dry run checks there is a merge of the link to abort, and changes nothing.
+    if execution_context().globals().dry_run() {
+        return Ok(());
+    }
+    let siblings = target.sibling_mounts().await?;
+    drop(target);
+    for mount in std::iter::once(&link_path).chain(&siblings) {
+        // Rolling back an earlier mount may have rolled this one back.
+        if let Some(target) = resolve_link_abort(&repository, mount, false).await? {
+            Box::pin(roll_back_link_and_nested(&repository, token, target, mount)).await?;
+        }
+    }
+    Ok(())
+}
 
-    let (state_current, state_staged_opt, _current_branch) =
+/// The refusal of `action` on the link at `link_path` alone, whose repository the link at `path`,
+/// which the working tree holds none of, mounts too.
+fn unheld_sibling((action, every): (&str, &str), link_path: &str, path: &str) -> MergeError {
+    NotSupported {
+        operation: format!(
+            "{action} the link at {link_path} alone, whose repository the link at {path}, which \
+             the working tree holds none of, mounts too. {every} every link instead"
+        ),
+    }
+    .into()
+}
+
+/// Rolls `target`, the merge of the link at `link_path`, back with the merges of the links nested
+/// in it, those nested deepest first.
+async fn roll_back_link_and_nested(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    target: LinkAbortTarget,
+    link_path: &RelativePath,
+) -> Result<(), MergeError> {
+    let nested = target.nested_merges().await?;
+    if nested.is_empty() {
+        return Box::pin(roll_back_link_merge_at(repository, token, target)).await;
+    }
+    drop(target);
+    for mount in nested.iter().chain([link_path]) {
+        // One of the links nested in it may have rolled the link back.
+        if let Some(target) = resolve_link_abort(repository, mount, false).await? {
+            Box::pin(roll_back_link_merge_at(repository, token, target)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A link whose merge an abort rolls back, resolved through the links holding it from the
+/// instance's staged state.
+struct LinkAbortTarget {
+    state_current: Arc<State>,
+    state_staged: Arc<State>,
+    chain: link::ResolvedLinkChain,
+    /// The link merge rows of the repository holding the link.
+    entries: Vec<LinkMergeEntry>,
+    link: HeldLink,
+    /// The row in `entries` the link rolls back through.
+    entry: LinkMergeEntry,
+}
+
+/// The link at `link_path`, its path in the working tree, with the row of its merge, or `None`
+/// where no merge holds the link and the merge is not `required`.
+async fn resolve_link_abort(
+    repository: &Arc<RepositoryContext>,
+    link_path: &RelativePath,
+    required: bool,
+) -> Result<Option<LinkAbortTarget>, MergeError> {
+    let absent = |message: String| {
+        if required {
+            Err(MergeError::internal(message))
+        } else {
+            Ok(None)
+        }
+    };
+    let (state_current, state_staged_opt, current_branch) =
         State::deserialize_current_and_staged(repository.clone())
             .await
             .forward::<MergeError>("deserializing current and staged state")?;
-    let state_staged =
-        state_staged_opt.ok_or_else(|| MergeError::internal("No merge is in progress"))?;
+    let Some(state_staged) = state_staged_opt else {
+        return absent("No merge is in progress".to_string());
+    };
+
+    let chain = link::resolve_link_chain(
+        NodeMapping::root(repository.clone(), state_staged.clone()),
+        state_current.clone(),
+        link_path.clone(),
+        current_branch,
+    )
+    .await
+    .forward_with::<MergeError, _>(|| format!("resolving the links holding {link_path}"))?;
+    let NodeMapping {
+        repository: holder,
+        state: holder_state,
+        ..
+    } = &chain.innermost;
 
     // Read LinkMergeState — this is what identifies a link merge in progress
-    let entries = state_staged
-        .deserialize_link_merge_state(repository.clone())
+    let entries = holder_state
+        .deserialize_link_merge_state(holder.clone())
         .await
         .forward::<MergeError>("deserializing link merge state")?;
-
     if entries.is_empty() {
-        return Err(MergeError::internal("No merge is in progress"));
+        return absent("No merge is in progress".to_string());
     }
 
-    // Resolve the link at the path using the existing utility
-    let link::ResolvedLink {
-        link_node,
-        link_context,
-        link_reference,
-        ..
-    } = link::resolve_link_at_path(&state_staged, repository.clone(), &link_path)
+    let link = held_link(&chain, link_path.clone())
         .await
         .forward_with::<MergeError, _>(|| format!("link not found: {link_path}"))?;
+    let local_node = link.link_reference.local_node;
 
-    // Find matching entry in LinkMergeState
-    let entry = entries
-        .iter()
-        .find(|e| e.local_node == link_reference.local_node)
-        .ok_or_else(|| MergeError::internal(format!("link not found: {link_path}")))?;
+    // A link merged in its own right rolls back through its rollback row, not its conflict row.
+    let rows = || entries.iter().filter(|e| e.local_node == local_node);
+    let Some(&entry) = rows().find(|e| !e.is_conflict()).or_else(|| rows().next()) else {
+        return absent(format!("link not found: {link_path}"));
+    };
+    Ok(Some(LinkAbortTarget {
+        state_current,
+        state_staged,
+        chain,
+        entries,
+        link,
+        entry,
+    }))
+}
 
-    // Restore on-disk content, stage restored node, and update link registry back to base
-    let mount_source = link::LinkMountSource::Node(
-        pre_merge_mount(&repository, &state_current, &link_path).await?,
-    );
-    link::stage_link_pin(
-        repository.clone(),
-        &state_staged,
-        &link_context,
-        link_path_rel,
-        link_node,
-        link_reference.signature,
-        entry.base.signature,
-        entry.base.branch,
+impl LinkAbortTarget {
+    /// Where the working tree materializes the other links of the repository holding the link to
+    /// its repository that the merge holds a row of, merged or conflicting, as one pin holds them
+    /// all. Refuses one the working tree holds none of, which an abort of the link alone cannot
+    /// reach.
+    async fn sibling_mounts(&self) -> Result<Vec<RelativePath>, MergeError> {
+        let NodeMapping {
+            repository: holder,
+            state: holder_state,
+            path,
+            node,
+        } = &self.chain.innermost;
+        let mut siblings = Vec::new();
+        let mut holder_mount = None;
+        let mut seen = HashSet::new();
+        for entry in self.entries.iter().filter(|entry| {
+            entry.base.repository == self.link.link_context.id
+                && entry.local_node != self.link.link_reference.local_node
+                && seen.insert(entry.local_node)
+        }) {
+            let holder_mount = match &holder_mount {
+                Some(mount) => mount,
+                None => holder_mount.insert(
+                    Mount::of_link(holder, holder_state, *node, path.clone())
+                        .await
+                        .forward::<MergeError>("resolving the path the link holder exposes")?,
+                ),
+            };
+            let link_path = holder_state
+                .node_path(holder.clone(), entry.local_node)
+                .await
+                .forward::<MergeError>("resolving link node path")?;
+            let Some(mount) = holder_mount.spell_str(&link_path) else {
+                return Err(unheld_sibling(
+                    ("aborting the merge of", "Abort"),
+                    self.link.mount.as_ref(),
+                    &link_path,
+                ));
+            };
+            siblings.push(mount);
+        }
+        Ok(siblings)
+    }
+
+    /// The mounts of the links nested in the link whose merges its merge holds, the links nested
+    /// in each first.
+    async fn nested_merges(&self) -> Result<Vec<RelativePath>, MergeError> {
+        if self.entry.is_conflict() {
+            return Ok(Vec::new());
+        }
+        let link = &self.link;
+        let merged = State::deserialize(link.link_context.clone(), link.link_reference.signature)
+            .await
+            .forward::<MergeError>("deserializing the merged link")?;
+        // Each link is found before those nested in it, so the reverse lists those first.
+        let mut found = Vec::new();
+        let mut pending = vec![(
+            link.link_context.clone(),
+            merged,
+            link.link_node.child,
+            link.mount.clone(),
+        )];
+        while let Some((link_context, merged, node, mount)) = pending.pop() {
+            for nested in merged_link_rows(&link_context, &merged, node, &mount)
+                .await?
+                .nested
+            {
+                found.push(nested.mount.clone());
+                let merged = nested
+                    .merged()
+                    .await
+                    .forward::<MergeError>("deserializing the nested link's merge")?;
+                pending.push((nested.link_context, merged, nested.node, nested.mount));
+            }
+        }
+        found.reverse();
+        Ok(found)
+    }
+}
+
+/// Rolls `target`'s link back to its row from before the merge.
+///
+/// The row is rolled back in the state of the repository holding the link. Each repository on the
+/// way to it that holds nothing more of the merge goes back to its own row from before the merge
+/// ([`settle_emptied_levels`]), and those above pin the staged state of the next again. A merge
+/// of links alone ends with its last link, and a link back at the row the current revision of the
+/// repository holding it holds is unstaged ([`unstage_link_at_current_row`]).
+async fn roll_back_link_merge_at(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    target: LinkAbortTarget,
+) -> Result<(), MergeError> {
+    let LinkAbortTarget {
+        state_current,
+        state_staged,
+        chain,
+        entries,
+        link,
+        entry,
+    } = target;
+    let link_path = &link.mount;
+    let NodeMapping {
+        repository: holder,
+        state: holder_state,
+        ..
+    } = &chain.innermost;
+    let local_node = link.link_reference.local_node;
+    let merged = merged_pin(&entries, &entry, link.link_reference.signature);
+
+    let mount_source = match pre_merge_mount(
+        holder,
+        &chain.innermost_current_state,
+        link.link_path.as_str(),
+        link.link_context.id,
+    )
+    .await?
+    {
+        Some(node) => link::LinkMountSource::Node(node),
+        None => link::LinkMountSource::SamePath,
+    };
+    let staged_node = link::stage_link_row(
+        holder.clone(),
+        holder_state,
+        &link.link_context,
+        link.link_path.as_str(),
+        link.link_node,
+        &link.link_reference,
+        &entry.base,
         mount_source,
-        link::LinkPinRealize::WorkingTree,
+        chain.innermost_realize(),
     )
     .await
     .forward_with::<MergeError, _>(|| format!("staging link pin for {link_path}"))?;
 
-    // Clear link merge state
-    state_staged.clear_link_merge_state();
+    // The other links keep their rows, for their own abort, resolve or commit.
+    let remaining: Vec<LinkMergeEntry> = entries
+        .iter()
+        .filter(|entry| entry.local_node != local_node)
+        .copied()
+        .collect();
+    holder_state
+        .serialize_link_merge_state(holder.clone(), &remaining)
+        .await
+        .forward::<MergeError>("serializing link merge state")?;
+    link::propagate_link_chain(&chain, token, link::LinkPinRealize::WorkingTree)
+        .await
+        .forward_with::<MergeError, _>(|| format!("staging the links holding {link_path}"))?;
+    restore_rolled_back_conflicts(
+        repository,
+        (holder, holder_state),
+        &link,
+        &entry,
+        merged,
+        staged_node,
+    )
+    .await?;
+    // The working tree holds what each level rolled back to holds, so the levels whose own rows
+    // are restored now, and those still pinning the next, change the state alone.
+    let SettledLevels {
+        pinned,
+        rolled_back,
+        rows_dropped,
+    } = settle_emptied_levels(&chain).await?;
+    if pinned < chain.levels.len() || rows_dropped {
+        link::propagate_link_levels(&chain, pinned, token, link::LinkPinRealize::StateOnly)
+            .await
+            .forward_with::<MergeError, _>(|| format!("staging the links holding {link_path}"))?;
+    }
+
+    let ended = end_merge_of_links_alone(&state_staged);
 
     // Re-serialize the staged state and flush
     let signature = state_staged
@@ -3627,11 +8125,246 @@ async fn merge_abort_link(
         .await
         .forward::<MergeError>("serializing staged state")?;
 
-    crate::instance::store_staged_anchor(&repository, signature)
+    crate::instance::store_staged_anchor(repository, signature)
         .await
         .forward::<MergeError>("storing staged anchor")?;
 
+    // The link pins on the way were realized before the staged states holding them were stored,
+    // so mounts that serve from the stored states are described again now.
+    with_operation(repository.file_system(), async |operation| {
+        for mount in chain
+            .levels
+            .iter()
+            .map(|level| &level.mount)
+            .chain([link_path])
+        {
+            operation.mount_changed(mount);
+        }
+        Ok::<(), MergeError>(())
+    })
+    .await?;
+
+    // The link the abort left at the outermost level still staged: the link the outermost level
+    // rolled back holds, or the link itself where no level was.
+    if let Some(node) = rolled_back {
+        let level = &chain.levels[pinned];
+        let level_current = match pinned.checked_sub(1) {
+            None => &state_current,
+            Some(outer) => &chain.levels[outer].current_child,
+        };
+        unstage_link_at_current_row(
+            repository,
+            token,
+            (&level.repository, &level.state, level_current),
+            (node, level.child_repository_id),
+            &level.mount,
+        )
+        .await?;
+    } else {
+        unstage_link_at_current_row(
+            repository,
+            token,
+            (holder, holder_state, &chain.innermost_current_state),
+            (staged_node, link.link_context.id),
+            link_path,
+        )
+        .await?;
+    }
+    if ended {
+        drop_merge_carry(repository).await;
+    }
     Ok(())
+}
+
+/// What [`settle_emptied_levels`] did to a chain.
+struct SettledLevels {
+    /// How many levels, from the outermost, still pin a staged state, for
+    /// [`link::propagate_link_levels`].
+    pinned: usize,
+    /// The node of the link the last level rolled back holds, in the repository holding it.
+    rolled_back: Option<NodeID>,
+    /// Whether a level's row went, which its state takes once serialized.
+    rows_dropped: bool,
+}
+
+/// Settles each repository on `chain`'s way to a link whose merge an abort rolled back, inner ->
+/// outer, where it holds no other link's merge and is no merge itself: the row the repository
+/// holding it keeps for it recorded the merges of the links nested in it alone.
+///
+/// One that holds nothing that row's revision does not goes back to that row, in the state alone,
+/// as the working tree already holds what the row does. One that holds work of its own, on the
+/// revision that row holds, keeps its pin and the work, and the row goes.
+async fn settle_emptied_levels(
+    chain: &link::ResolvedLinkChain,
+) -> Result<SettledLevels, MergeError> {
+    let mut settled = SettledLevels {
+        pinned: chain.levels.len(),
+        rolled_back: None,
+        rows_dropped: false,
+    };
+    for i in (0..chain.levels.len()).rev() {
+        let level = &chain.levels[i];
+        let (child_state, child_repository) = chain.child_at(i);
+        if child_state.is_merge_or_cherry_pick_or_revert() {
+            break;
+        }
+        let (rows, child_rows, link_node, link_reference, path) = tokio::try_join!(
+            level
+                .state
+                .deserialize_link_merge_state(level.repository.clone()),
+            child_state.deserialize_link_merge_state(child_repository.clone()),
+            level
+                .state
+                .node(level.repository.clone(), level.link_node_id),
+            level.state.link_find(
+                level.repository.clone(),
+                level.child_repository_id,
+                level.link_node_id,
+            ),
+            level
+                .state
+                .node_path_below(level.repository.clone(), level.link_node_id, ROOT_NODE),
+        )
+        .forward::<MergeError>("reading the links holding the link")?;
+        let Some(row) = rows
+            .iter()
+            .find(|row| !row.is_conflict() && row.local_node == level.link_node_id)
+        else {
+            break;
+        };
+        if !child_rows.is_empty() {
+            break;
+        }
+        let base = State::deserialize(child_repository.clone(), row.base.signature)
+            .await
+            .forward::<MergeError>("deserializing the link's pre-merge state")?;
+        let held = state::diff_collect(
+            child_repository.clone(),
+            base.clone(),
+            child_repository.clone(),
+            child_state.clone(),
+            None,
+            FilterMode::Full,
+        )
+        .await
+        .forward::<MergeError>("comparing the link with its pre-merge state")?;
+        // The repin marks the link and the directories above it staged, which changes nothing. A
+        // file marked staged or dirty holds work, whose content may be on disk alone.
+        let marks = Flags::Staged | Flags::Dirty;
+        let holds_work = held.iter().any(|change| {
+            change.action != FileAction::Keep
+                || change.flags.contains(Flags::Modify)
+                || (change.to.flags.contains(NodeFlags::File) && change.flags.intersects(marks))
+        });
+        if holds_work && child_state.committed_revision() != base.committed_revision() {
+            break;
+        }
+        if !holds_work {
+            let path = path.ok_or_else(|| MergeError::internal("resolving link node path"))?;
+            let node = link::stage_link_row(
+                level.repository.clone(),
+                &level.state,
+                &child_repository,
+                path.as_str(),
+                link_node,
+                &link_reference,
+                &row.base,
+                link::LinkMountSource::SamePath,
+                link::LinkPinRealize::StateOnly,
+            )
+            .await
+            .forward_with::<MergeError, _>(|| format!("staging link pin for {path}"))?;
+            settled.pinned = i;
+            settled.rolled_back = Some(node);
+        } else {
+            settled.rows_dropped = true;
+        }
+        let remaining: Vec<LinkMergeEntry> = rows
+            .iter()
+            .filter(|row| row.local_node != level.link_node_id)
+            .copied()
+            .collect();
+        level
+            .state
+            .serialize_link_merge_state(level.repository.clone(), &remaining)
+            .await
+            .forward::<MergeError>("serializing link merge state")?;
+    }
+    Ok(settled)
+}
+
+/// Unstages the link `local_node` names in `holder`'s staged state, linking `link_repository` and
+/// mounted at `mount` in the working tree, where an abort restored it to the row `holder`'s current
+/// state holds, which leaves nothing of it to commit. The instance's staged state is anchored.
+async fn unstage_link_at_current_row(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    (holder, holder_staged, holder_current): (&Arc<RepositoryContext>, &Arc<State>, &Arc<State>),
+    (local_node, link_repository): (NodeID, RepositoryId),
+    mount: &RelativePath,
+) -> Result<(), MergeError> {
+    let Some(path) = holder_staged
+        .node_path_below(holder.clone(), local_node, ROOT_NODE)
+        .await
+        .forward::<MergeError>("resolving link node path")?
+    else {
+        return Ok(());
+    };
+    let Some((current_node, current)) =
+        link::link_node_to(holder_current, holder, path.as_str(), link_repository)
+            .await
+            .forward_with::<MergeError, _>(|| format!("resolving link {path}"))?
+    else {
+        return Ok(());
+    };
+    let (staged, staged_row, current_row) = tokio::try_join!(
+        holder_staged.node(holder.clone(), local_node),
+        holder_staged.link_find(holder.clone(), link_repository, local_node),
+        holder_current.link_find(holder.clone(), link_repository, current_node),
+    )
+    .forward_with::<MergeError, _>(|| format!("reading link {path}"))?;
+    if !staged_row.stores_same(&current_row) || staged.child != current.child {
+        return Ok(());
+    }
+    let absolute = mount
+        .to_absolute_path(repository.require_path()?)
+        .forward::<MergeError>("resolving the link's path")?;
+    Box::pin(crate::file::unstage::unstage(
+        repository.clone(),
+        token,
+        LoreArray::from_vec(vec![LoreString::from(absolute.to_string_lossy().as_ref())]),
+        // The link is restored whether the view shows its mount or not.
+        crate::file::unstage::UnstageOptions {
+            past_filter: true,
+            ..Default::default()
+        },
+    ))
+    .await
+    .forward::<MergeError>("unstaging the restored link")
+}
+
+/// Ends `state`'s merge where it is a merge of links alone, which the repository's own merge
+/// would have made a second parent of, whose last link's row has gone, and says whether it did.
+pub(crate) fn end_merge_of_links_alone(state: &State) -> bool {
+    let ended = get_merge_type(state) == MergeType::BranchMerge
+        && state.parent_other().is_zero()
+        && state.link_merge_hash().is_zero();
+    if ended {
+        state.reset_merge_conflict_flags();
+    }
+    ended
+}
+
+/// Restores the tracking of the dirty-only changes a merge carried, which its abort, or a link's
+/// commit that ends it, leaves on disk untouched, and drops the carry. Boxed by a link's commit,
+/// which takes it only where it ends a merge.
+pub(crate) async fn drop_merge_carry(repository: &Arc<RepositoryContext>) {
+    if let Ok(Some(carry)) = crate::merge_carry::load(repository.clone()).await
+        && !carry.paths.is_empty()
+    {
+        let _ = crate::file::dirty::dirty_relative_paths(repository.clone(), carry.paths).await;
+    }
+    let _ = crate::merge_carry::delete(repository.clone()).await;
 }
 
 /// Selective main abort: reverts main repo merge but preserves link pin updates.
@@ -3675,25 +8408,33 @@ async fn merge_abort_ignore_links(
 
         for r in &resolved {
             // Re-read the link reference from the post-abort state to find
-            // the now-current pin (which is back to pre-merge after abort).
-            let link::ResolvedLink {
-                link_node: current_node,
-                link_reference: current_ref,
-                ..
-            } = link::resolve_link_at_path(&state_current, repository.clone(), &r.link_path)
+            // the now-current pin (which is back to pre-merge after abort). A
+            // link the merge brings in is gone with the main repository's merge.
+            let Some((current_node_id, current_node)) = link::link_node_to(
+                &state_current,
+                &repository,
+                r.link_path.as_str(),
+                r.link_context.id,
+            )
+            .await
+            .forward_with::<MergeError, _>(|| format!("resolving link {}", r.link_path))?
+            else {
+                continue;
+            };
+            let current_ref = state_current
+                .link_find(repository.clone(), r.link_context.id, current_node_id)
                 .await
                 .forward_with::<MergeError, _>(|| format!("link not found: {}", r.link_path))?;
 
-            link::stage_link_pin(
+            link::stage_link_row(
                 repository.clone(),
                 &state_current,
                 &r.link_context,
-                r.link_path_rel.clone(),
+                r.link_path.as_str(),
                 current_node,
-                current_ref.signature,
-                r.link_reference.signature,
-                r.link_reference.branch,
-                link::LinkMountSource::SamePath,
+                &current_ref,
+                &r.link_reference,
+                link::LinkMountSource::Node(r.link_node.child),
                 link::LinkPinRealize::WorkingTree,
             )
             .await
@@ -3727,9 +8468,10 @@ pub async fn merge_abort(
         .flatten()
         .unwrap_or(current_revision);
 
-    let state_staged = State::deserialize(repository.clone(), staged_revision)
-        .await
-        .forward::<MergeError>("deserializing staged state")?;
+    let state_staged =
+        State::deserialize_staged(repository.clone(), staged_revision, current_revision)
+            .await
+            .forward::<MergeError>("deserializing staged state")?;
 
     validate_merge_type(repository.clone(), state_staged.clone(), merge_type).await?;
 
@@ -3795,9 +8537,13 @@ pub async fn merge_abort(
             repository.clone(),
             operation.clone(),
             changes.clone(),
+            &[],
+            None, /* No subtrees */
             None,
             dry_run,
-            false, /* Not a merge */
+            None, /* Not a merge */
+            Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+            false,
             Arc::new(sync::SyncRealizeStats::default()),
         )
         .await
@@ -3831,15 +8577,8 @@ pub async fn merge_abort(
         modified_times.store(repository.clone()).await;
     }
 
-    // Aborting cancels the merge, not the user's unrelated dirty edits: restore
-    // the pre-existing dirty-only carry's tracking (its on-disk content was left
-    // untouched by the abort) before clearing the carry blob.
-    if let Ok(Some(carry)) = crate::merge_carry::load(repository.clone()).await
-        && !carry.paths.is_empty()
-    {
-        let _ = crate::file::dirty::dirty_relative_paths(repository.clone(), carry.paths).await;
-    }
-    let _ = crate::merge_carry::delete(repository.clone()).await;
+    // Aborting cancels the merge, not the user's unrelated dirty edits.
+    drop_merge_carry(&repository).await;
 
     Ok(())
 }
@@ -3871,7 +8610,7 @@ pub async fn merge_restart(
         .await
         .forward::<MergeError>("loading merge revision metadata")?;
 
-    let diff = Box::pin(branch::diff3_collect(
+    let diff = Box::pin(branch::diff3_collect_with_graft(
         repository.clone(),
         state_merge_metadata.branch,
         state_staged.parent_other(),
@@ -3880,6 +8619,9 @@ pub async fn merge_restart(
         None,
         true,  /* Include identical changes for merge tracking */
         false, /* Do not autoresolve, this is done later */
+        None,
+        // The merge settles each link's row, as the merge it restarts does.
+        LinkSettlement::Rows,
     ))
     .await
     .forward::<MergeError>("running diff3 for merge restart")?;
@@ -3974,6 +8716,7 @@ pub async fn apply_restart_diff(
                 state_base: &state_base,
                 state_from: &state_from,
                 state_to: &state_to,
+                resumed: None,
                 changes: &changes,
                 conflicts: &conflicts,
                 merge_type,
@@ -4040,26 +8783,26 @@ pub async fn merge_unresolve(
         );
 
         // Filter out paths that don't have a staged node - they can't be a merged change.
-        let node_link = state_staged
-            .find_node_link(repository.clone(), relative_path.as_str())
+        let found = state_staged
+            .locate_node(repository.clone(), relative_path.as_str())
             .await
             .unwrap_or_default();
-        if !node_link.is_valid() {
+        if !found.is_valid() {
             emit_path_ignore(path.as_str()).await;
             lore_debug!("Ignoring invalid path, does not exist in staged state: {path}");
             continue;
         }
 
-        if node_link.repository != repository.id {
-            // TODO(vri): UCS-19234 - Links: Implement merge support for cross-link node links
+        // TODO(vri): UCS-19234 - Links: Implement merge support for cross-link node links
+        let Some(node_id) = found.own_node() else {
             return Err(MergeError::internal(
                 "Conflict resolution inside linked repositories is not yet supported",
             ));
-        }
+        };
 
         // Filter out paths that have a staged node but not the merged flag - they are not a merged change.
-        let block_index = NodeBlock::index(node_link.node);
-        let node_index = Node::index(node_link.node);
+        let block_index = NodeBlock::index(node_id);
+        let node_index = Node::index(node_id);
         let block = state_staged
             .block(repository.clone(), block_index)
             .await
@@ -4078,7 +8821,7 @@ pub async fn merge_unresolve(
 
         state_staged.node_change_in_place(
             &block,
-            node_link.node,
+            node_id,
             (node.parent, node.name_hash),
             |content| content.set_merge_resolved(false),
         );
@@ -4158,7 +8901,13 @@ pub async fn merge_unresolve(
 
 /// The conflicts a resolve or an abort still has to act on, a directory replaced by a file as one.
 const UNRESOLVED_CONFLICTS: stage::MergeWalk = stage::MergeWalk {
-    unresolved_only: true,
+    nodes: stage::MergeNodes::Unresolved,
+    whole_directories: true,
+};
+
+/// [`UNRESOLVED_CONFLICTS`], also selecting the conflicts already resolved.
+pub(crate) const CONFLICTS: stage::MergeWalk = stage::MergeWalk {
+    nodes: stage::MergeNodes::Conflicts,
     whole_directories: true,
 };
 
@@ -4170,14 +8919,20 @@ pub async fn branch_merge_resolve(
     merge_resolve(repository, token, paths, MergeType::BranchMerge).await
 }
 
+/// Marks the conflict of the file at `relative_path`, which `node_link` finds in the State of
+/// `mapping`, resolved, where the working tree holds no conflict markers in it. A file staged for
+/// deletion, or one the working tree lacks, is staged from the working tree first
+/// ([`stage_resolved_from_working_tree`]); `side` is the current revision, the tree the merge was
+/// staged on, where the resolve reaches the parent's own tree.
 async fn resolve_single_file(
     operation: &Arc<InstanceOperationImpl>,
-    repository: &Arc<RepositoryContext>,
-    state_staged: &Arc<State>,
+    mapping: &NodeMapping,
+    side: Option<&State>,
     relative_path: RelativePath,
     node_link: NodeLink,
     merge_type: MergeType,
 ) -> Result<(), MergeError> {
+    let (repository, state_staged) = (&mapping.repository, &mapping.state);
     let block_index = NodeBlock::index(node_link.node);
     let node_index = Node::index(node_link.node);
     let block = state_staged
@@ -4200,18 +8955,29 @@ async fn resolve_single_file(
         return Ok(());
     }
 
-    if operation
+    let markers = operation
         .infer_is_conflicted(&relative_path)
         .await
         .forward_with::<MergeError, _>(|| {
             format!("checking {relative_path} for conflict markers")
-        })?
-    {
+        })?;
+    if markers == ConflictMarkers::Present {
         lore_warn!(
             "Cannot resolve path with conflict markers still present: {}",
             relative_path.as_str()
         );
         return Ok(());
+    }
+
+    let absent = markers == ConflictMarkers::NoFile;
+    if node.is_staged_delete() || absent {
+        Box::pin(stage_resolved_from_working_tree(
+            operation,
+            mapping,
+            side.filter(|_| absent),
+            &relative_path,
+        ))
+        .await?;
     }
 
     state_staged.node_change_in_place(
@@ -4254,6 +9020,62 @@ async fn resolve_single_file(
     Ok(())
 }
 
+/// Stages the file at `relative_path`, a conflict the State of `mapping` holds, from the working
+/// tree under the merge's flags: the commit takes what the working tree holds at a staged path, so
+/// a file there restores the add a deletion took back, and a missing one is a deletion. Where
+/// `side`, the current revision, is given for a file the working tree lacks, each directory above
+/// it that only the merge kept goes with it ([`stage::stage_emptied_ancestors`]).
+///
+/// Cold, as a resolve reaches it only for a conflict at a deleted or missing file, so its caller
+/// boxes it, and it boxes the stage.
+async fn stage_resolved_from_working_tree(
+    operation: &Arc<InstanceOperationImpl>,
+    mapping: &NodeMapping,
+    side: Option<&State>,
+    relative_path: &RelativePath,
+) -> Result<(), MergeError> {
+    let Some(below) = relative_path.below_ignore_case(&mapping.path) else {
+        return Err(MergeError::internal(
+            "A resolved path lies outside its tree",
+        ));
+    };
+    let Ok(below) = RelativePath::from_str(below);
+    let options = stage::StageOptions {
+        case_change: stage::StageCaseChange::Keep,
+        node_flags: NodeFlags::StagedMerge,
+        ..Default::default()
+    };
+    let stats = Arc::new(stage::StageStats::default());
+    Box::pin(stage::stage_filesystem_path(
+        operation.clone(),
+        mapping.clone(),
+        below,
+        stage::KnownChild::Unresolved,
+        stats.clone(),
+        options,
+        None,
+        None,
+        None,
+        None,
+    ))
+    .await
+    .forward::<MergeError>("staging the resolved file from the working tree")?;
+    if let Some(side) = side {
+        stage::stage_emptied_ancestors(
+            operation,
+            &mapping.repository,
+            &mapping.state,
+            side,
+            relative_path,
+            &stats,
+            options,
+        )
+        .await
+        .forward::<MergeError>("staging the deletion of the directories a deletion empties")?;
+    }
+    Ok(())
+}
+
 /// The files at and below `user_relative`, which `node_link` finds in `state`, that a resolve marks
 /// resolved, with their nodes, and the mount and mounted node of each link the walk meets.
 async fn files_to_resolve(
@@ -4271,6 +9093,7 @@ async fn files_to_resolve(
         return Ok(FilesToResolve {
             files: vec![(user_relative, node_link)],
             links: Vec::new(),
+            mounts: Vec::new(),
         });
     }
     let expanded = stage::collect_merge_paths(
@@ -4288,17 +9111,18 @@ async fn files_to_resolve(
         let Some(below) = file_path.below(&user_relative) else {
             continue;
         };
-        let file_node_link = state
-            .find_relative_node_link(context.clone(), node_link.node, below)
+        let found = state
+            .locate_node_below(context.clone(), node_link.node, below)
             .await
             .unwrap_or_default();
-        if file_node_link.is_valid() {
-            files.push((file_path, file_node_link));
+        if found.is_valid() {
+            files.push((file_path, found.identity()));
         }
     }
     Ok(FilesToResolve {
         files,
         links: expanded.links,
+        mounts: expanded.mounts,
     })
 }
 
@@ -4306,108 +9130,156 @@ async fn files_to_resolve(
 struct FilesToResolve {
     files: Vec<(RelativePath, NodeLink)>,
     links: Vec<(RelativePath, NodeLink)>,
+    mounts: Vec<RelativePath>,
 }
 
-/// A link a resolve has reached, deserialized once however many of its paths are named.
+/// A linked repository a resolve has reached, deserialized once however many of its paths and
+/// mounts are named.
 struct TouchedLink {
-    link_state: Arc<State>,
     link_context: Arc<RepositoryContext>,
+    /// The state every mount of it pinning the merge shares.
+    state: Arc<State>,
+    /// Each mount reached, by its link node.
+    mounts: HashMap<NodeID, TouchedMount>,
+    /// The refusal for the links nested in this one.
+    refusal: stage::ResolveRefusal,
     link_branch: BranchId,
-    mount_path: String,
+    /// What the resolve reached of the links nested inside this one.
+    nested: ResolveCache,
+    mount_resolves: stage::LinkedMountResolves,
 }
 
-/// A link of the parent's registry, where it is mounted and whether the merge merged it.
+/// A mount of a [`TouchedLink`].
+struct TouchedMount {
+    /// The link's own tree at the mount: the node of its state mounted there.
+    mounted: NodeMapping,
+    mount: Mount,
+    /// The refusal for walks over the link's tree, where the main repository holds the link, which
+    /// settles the conflicts at link mounts inside it whole.
+    linked: Option<stage::ResolveRefusal>,
+}
+
+/// A link of the registry of the repository holding it, its path there and whether the merge
+/// merged it.
 struct LinkMount {
     link: state::LinkReference,
-    mount: RelativePath,
+    path: RelativePath,
     merged: bool,
 }
 
-/// What resolving one path leaves for the next: each mount's link state deserialized once, and the
-/// parent's links read once.
+/// By the path of each mount of a repository, the index of each link of the repository among its
+/// [`LinkMount`]s with where the mount materializes it.
+type MountedLinks = HashMap<String, Vec<(usize, RelativePath)>>;
+
+/// What resolving one path leaves for the next: each linked state deserialized once, and the links
+/// of the repository holding them read once.
 ///
-/// The pin update is deferred to the caller, so paths into one mount share a single final write.
-/// Mounts of the same linked repository each pin their own state, so each is kept apart.
+/// The pin update is deferred to the caller, so paths into one linked repository share a single
+/// final write, which every mount pinning it takes.
 #[derive(Default)]
 struct ResolveCache {
-    /// Each mount reached, by its link node, or `None` for one the merge did not merge.
-    touched_links: std::collections::HashMap<NodeID, Option<TouchedLink>>,
+    /// Each linked repository reached, by its repository and the revision its mounts pin, or
+    /// `None` for one the merge did not merge.
+    touched_links: HashMap<(RepositoryId, Hash), Option<TouchedLink>>,
     links: Option<Vec<LinkMount>>,
+    /// Where each mount of the repository holding the links materializes them.
+    mounted: MountedLinks,
 }
 
-/// The parent's links with their mounts, read once.
+/// The links of `state_staged`, the merge of `repository`, read once, with where `mount`
+/// materializes them, worked out once per mount. A link the mount leaves out has no path.
 async fn link_mounts<'a>(
     repository: &Arc<RepositoryContext>,
     state_staged: &Arc<State>,
-    cache: &'a mut Option<Vec<LinkMount>>,
-) -> Result<&'a [LinkMount], MergeError> {
-    if let Some(links) = cache {
-        return Ok(links);
+    mount: &Mount,
+    (cache, mounted): (&'a mut Option<Vec<LinkMount>>, &'a mut MountedLinks),
+) -> Result<(&'a [LinkMount], &'a [(usize, RelativePath)]), MergeError> {
+    let links = match cache {
+        Some(links) => links,
+        None => cache.insert(read_link_mounts(repository, state_staged).await?),
+    };
+    if !mounted.contains_key(mount.path.as_str()) {
+        let spelled = links
+            .iter()
+            .enumerate()
+            .filter_map(|(index, link)| Some((index, mount.spell(&link.path)?)))
+            .collect();
+        mounted.insert(mount.path.as_str().to_owned(), spelled);
     }
+    let spelled = mounted
+        .get(mount.path.as_str())
+        .map_or(&[][..], Vec::as_slice);
+    Ok((links, spelled))
+}
+
+/// The links of `state_staged`, the merge of `repository`, with their paths.
+async fn read_link_mounts(
+    repository: &Arc<RepositoryContext>,
+    state_staged: &Arc<State>,
+) -> Result<Vec<LinkMount>, MergeError> {
     let links = link::links_and_merged(state_staged, repository.clone())
         .await
         .forward::<MergeError>("listing the links of the merge")?;
     let mut mounts = Vec::with_capacity(links.len());
     for (link, merged) in links {
-        let mount = state_staged
+        let path = state_staged
             .node_path(repository.clone(), link.local_node)
             .await
             .forward::<MergeError>("resolving link mount path")?;
-        let Ok(mount) = RelativePath::from_str(&mount);
-        mounts.push(LinkMount {
-            link,
-            mount,
-            merged,
-        });
+        let Ok(path) = RelativePath::from_str(&path);
+        mounts.push(LinkMount { link, path, merged });
     }
-    Ok(cache.insert(mounts))
+    Ok(mounts)
 }
 
-/// The files at and below `relative_path`, which `node_link` finds inside a link, that a resolve
-/// marks resolved in the link's own state, with the node of the link mounted there. A link the
-/// merge did not merge holds none.
+/// The files at and below `relative_path`, which `node_link` finds inside a link of
+/// `state_staged`, the merge of a repository the working tree materializes at `mount`, that a
+/// resolve marks resolved in the link's own state, each with the link's tree at its mount. A link
+/// the merge did not merge holds none, and a link nested in the link is walked the same way.
 async fn files_to_resolve_in_link(
     repository: &Arc<RepositoryContext>,
     state_staged: &Arc<State>,
+    mount: &Mount,
     relative_path: RelativePath,
     node_link: NodeLink,
     refusal: &stage::ResolveRefusal,
     cache: &mut ResolveCache,
-) -> Result<Vec<(Option<NodeID>, RelativePath, NodeLink)>, MergeError> {
-    let links = link_mounts(repository, state_staged, &mut cache.links).await?;
-    let Some(link_mount) = links
+) -> Result<Vec<(NodeMapping, RelativePath, NodeLink)>, MergeError> {
+    let (links, spelled) = link_mounts(
+        repository,
+        state_staged,
+        mount,
+        (&mut cache.links, &mut cache.mounted),
+    )
+    .await?;
+    let Some((link_mount, link_path)) = spelled
         .iter()
-        .filter(|link_mount| {
-            link_mount.link.repository == node_link.repository
-                && relative_path.below(&link_mount.mount).is_some()
-        })
-        .max_by_key(|link_mount| link_mount.mount.as_str().len())
+        .filter(|(_, link_path)| relative_path.below(link_path).is_some())
+        .max_by_key(|(_, link_path)| link_path.as_str().len())
+        .map(|(index, link_path)| (&links[*index], link_path))
     else {
         lore_debug!("Ignoring {relative_path}, no link holds it");
         return Ok(Vec::new());
     };
     let local_node = link_mount.link.local_node as NodeID;
-    let touched = match cache.touched_links.entry(local_node) {
+    let key = (link_mount.link.repository, link_mount.link.signature);
+    let touched = match cache.touched_links.entry(key) {
         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
         std::collections::hash_map::Entry::Vacant(e) => {
-            if let Some(refused) = refusal
-                .entering_link(local_node, &link_mount.mount)
-                .await
-                .forward::<MergeError>("checking the link mount")?
-            {
-                return Err(refused.into());
-            }
             let touched = if link_mount.merged {
-                let link_context = repository.to_link_context(node_link.repository).await;
+                let link_context = repository.to_link_context(link_mount.link.repository).await;
                 let link_state =
                     state::State::deserialize(link_context.clone(), link_mount.link.signature)
                         .await
                         .forward::<MergeError>("deserializing link state")?;
                 Some(TouchedLink {
-                    link_state,
+                    refusal: stage::ResolveRefusal::new(&link_context, &link_state),
                     link_context,
+                    state: link_state,
+                    mounts: HashMap::new(),
                     link_branch: link_mount.link.branch,
-                    mount_path: link_mount.mount.to_string(),
+                    nested: ResolveCache::default(),
+                    mount_resolves: stage::LinkedMountResolves::default(),
                 })
             } else {
                 None
@@ -4416,36 +9288,171 @@ async fn files_to_resolve_in_link(
         }
     };
     let Some(touched) = touched else {
+        if let Some(refused) = refusal
+            .entering_link(local_node, link_path)
+            .await
+            .forward::<MergeError>("checking the link mount")?
+        {
+            return Err(refused.into());
+        }
         lore_debug!("Ignoring {relative_path}, the link holding it is not merged");
         return Ok(Vec::new());
     };
-    Ok(files_to_resolve(
-        &touched.link_context,
-        &touched.link_state,
+    let TouchedLink {
+        link_context,
+        state: link_state,
+        mounts,
+        refusal: nested_refusal,
+        nested,
+        mount_resolves,
+        ..
+    } = touched;
+    let TouchedMount {
+        mounted,
+        mount,
+        linked,
+    } = match mounts.entry(local_node) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            if let Some(refused) = refusal
+                .entering_link(local_node, link_path)
+                .await
+                .forward::<MergeError>("checking the link mount")?
+            {
+                return Err(refused.into());
+            }
+            let node = state_staged
+                .node(repository.clone(), local_node)
+                .await
+                .forward::<MergeError>("reading the link node")?
+                .child;
+            let mount = Mount::of_link(link_context, link_state, node, link_path.clone())
+                .await
+                .forward::<MergeError>("resolving the path the link exposes")?;
+            let linked = (!repository.is_link()).then(|| nested_refusal.shown_at(mount.clone()));
+            e.insert(TouchedMount {
+                mounted: NodeMapping {
+                    repository: link_context.clone(),
+                    state: link_state.clone(),
+                    path: link_path.clone(),
+                    node,
+                },
+                mount,
+                linked,
+            })
+        }
+    };
+    // A conflict at a link mount inside a repository the main repository links is settled whole.
+    if let Some(linked) = linked.as_ref()
+        && linked
+            .is_mount_conflict_at(&relative_path, true)
+            .await
+            .forward::<MergeError>("checking for a conflict at a link mount")?
+    {
+        mount_resolves.name(mount, &relative_path);
+        return Ok(Vec::new());
+    }
+    if node_link.repository != mounted.repository.id {
+        return Box::pin(files_to_resolve_in_link(
+            &mounted.repository,
+            &mounted.state,
+            mount,
+            relative_path,
+            node_link,
+            nested_refusal,
+            nested,
+        ))
+        .await;
+    }
+    let collected = files_to_resolve(
+        &mounted.repository,
+        &mounted.state,
         relative_path,
         node_link,
-        refusal.inside_link(),
+        linked.clone().unwrap_or_else(|| refusal.inside_link()),
     )
-    .await?
-    .files
-    .into_iter()
-    .map(|(path, node_link)| (Some(local_node), path, node_link))
-    .collect())
+    .await?;
+    for shown in &collected.mounts {
+        mount_resolves.name(mount, shown);
+    }
+    let mut files: Vec<_> = collected
+        .files
+        .into_iter()
+        .map(|(path, node_link)| (mounted.clone(), path, node_link))
+        .collect();
+    for (nested_mount, mounted_node) in collected.links {
+        files.append(
+            &mut Box::pin(files_to_resolve_in_link(
+                &mounted.repository,
+                &mounted.state,
+                mount,
+                nested_mount,
+                mounted_node,
+                nested_refusal,
+                nested,
+            ))
+            .await?,
+        );
+    }
+    Ok(files)
+}
+
+/// Serializes each linked state `cache` reached, after the links nested in it, and pins every
+/// mount of `state`, the state of the repository holding the links, that pinned it at the result,
+/// as [`stage::LinkedMountResolves::repin_and_realize`] does.
+async fn pin_touched_links(
+    operation: &Arc<InstanceOperationImpl>,
+    (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
+    token: &RepositoryWriteToken,
+    cache: ResolveCache,
+) -> Result<(), MergeError> {
+    for ((link_repository, pinned), touched) in cache.touched_links {
+        let Some(touched) = touched else {
+            continue;
+        };
+        let link_context = &touched.link_context;
+        Box::pin(pin_touched_links(
+            operation,
+            (link_context, &touched.state),
+            token,
+            touched.nested,
+        ))
+        .await?;
+        let signature = touched
+            .state
+            .serialize(link_context.clone(), token)
+            .await
+            .forward::<MergeError>("serializing link state")?;
+        Box::pin(touched.mount_resolves.repin_and_realize(
+            operation,
+            (repository, state),
+            (link_repository, touched.link_branch),
+            (pinned, signature),
+        ))
+        .await
+        .forward::<MergeError>("updating link pin")?;
+    }
+    Ok(())
 }
 
 /// Resolves each of `paths` against the state that holds it, which for a path inside a link is
-/// the link's own rather than the parent's.
+/// the link's own rather than the parent's. Checks the conflicts at link mounts they name for
+/// keeping this branch's side, for the caller to settle: those of the main repository, answered,
+/// and those inside each repository it links, kept in `cache`.
 async fn resolve_paths(
     operation: &Arc<InstanceOperationImpl>,
     repository: &Arc<RepositoryContext>,
     state_staged: &Arc<State>,
+    state_current: &State,
     paths: &LoreArray<LoreString>,
     merge_type: MergeType,
     cache: &mut ResolveCache,
-) -> Result<(), MergeError> {
+) -> Result<stage::MountResolve, MergeError> {
     let refusal = stage::ResolveRefusal::new(repository, state_staged);
     // Every path is checked before any is marked, so a refused resolve reports nothing resolved.
     let mut files = Vec::new();
+    let mut mounts = Vec::new();
+    let root = NodeMapping::root(repository.clone(), state_staged.clone());
     for path in paths.as_slice().iter() {
         let Ok(relative_path) =
             RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
@@ -4461,12 +9468,22 @@ async fn resolve_paths(
             repository.path_for_display()
         );
 
+        if refusal
+            .is_mount_conflict_at(&relative_path, true)
+            .await
+            .forward::<MergeError>("checking for a conflict at a link mount")?
+        {
+            mounts.push(relative_path);
+            continue;
+        }
+
         // Filter out paths that don't have a staged node - they can't be a merged change.
         // Use is_valid_or_root() since directory/root paths are now supported.
         let node_link = state_staged
-            .find_node_link(repository.clone(), relative_path.as_str())
+            .locate_node(repository.clone(), relative_path.as_str())
             .await
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .identity();
         if !node_link.is_valid_or_root() {
             emit_path_ignore(path.as_str()).await;
             lore_warn!("Ignoring invalid path, does not exist in staged state: {path}");
@@ -4478,6 +9495,7 @@ async fn resolve_paths(
                 &mut files_to_resolve_in_link(
                     repository,
                     state_staged,
+                    &Mount::root(),
                     relative_path,
                     node_link,
                     &refusal,
@@ -4500,13 +9518,15 @@ async fn resolve_paths(
             collected
                 .files
                 .into_iter()
-                .map(|(path, node_link)| (None, path, node_link)),
+                .map(|(path, node_link)| (root.clone(), path, node_link)),
         );
+        mounts.extend(collected.mounts);
         for (mount, mounted) in collected.links {
             files.append(
                 &mut files_to_resolve_in_link(
                     repository,
                     state_staged,
+                    &Mount::root(),
                     mount,
                     mounted,
                     &refusal,
@@ -4517,21 +9537,51 @@ async fn resolve_paths(
         }
     }
 
-    for (local_node, file_path, node_link) in files {
-        let (context, state) = match local_node {
-            None => (repository, state_staged),
-            Some(local_node) => {
-                let touched = cache
-                    .touched_links
-                    .get(&local_node)
-                    .and_then(Option::as_ref)
-                    .ok_or_else(|| MergeError::internal("A resolved link was not read"))?;
-                (&touched.link_context, &touched.link_state)
-            }
-        };
-        resolve_single_file(operation, context, state, file_path, node_link, merge_type).await?;
+    let mounts = Box::pin(refusal.check_mounts(operation, mounts, stage::MergeParent::Mine))
+        .await
+        .forward::<MergeError>("checking the conflicts at link mounts")?;
+    for touched in cache.touched_links.values_mut().flatten() {
+        Box::pin(touched.mount_resolves.check(
+            operation,
+            &touched.refusal,
+            stage::MergeParent::Mine,
+        ))
+        .await
+        .forward::<MergeError>("checking the conflicts at link mounts")?;
     }
-    Ok(())
+    for (mapping, file_path, node_link) in files {
+        let side = (mapping.repository.id == repository.id).then_some(state_current);
+        resolve_single_file(operation, &mapping, side, file_path, node_link, merge_type).await?;
+    }
+    Ok(mounts)
+}
+
+/// Settles the conflicts at link mounts checked inside each repository `cache` reached, in its
+/// staged state, which [`pin_touched_links`] pins. Answers the branches the links taken need, by
+/// repository.
+async fn settle_nested_mounts(
+    operation: &Arc<InstanceOperationImpl>,
+    token: &RepositoryWriteToken,
+    cache: &mut ResolveCache,
+) -> Result<Vec<(Arc<RepositoryContext>, stage::MissingLinkBranches)>, MergeError> {
+    let mut missing = Vec::new();
+    for touched in cache.touched_links.values_mut().flatten() {
+        if touched.mount_resolves.is_empty() {
+            continue;
+        }
+        let mine = State::deserialize(touched.link_context.clone(), touched.state.parent_self())
+            .await
+            .forward::<MergeError>("reading this branch's side of the linked repository")?;
+        let branch = link::parent_branch(&mine, &touched.link_context)
+            .await
+            .forward::<MergeError>("reading the linked repository's branch")?;
+        missing.extend(
+            Box::pin(touched.mount_resolves.settle(operation, token, branch))
+                .await
+                .forward::<MergeError>("resolving the conflicts at link mounts")?,
+        );
+    }
+    Ok(missing)
 }
 
 pub async fn merge_resolve(
@@ -4540,11 +9590,11 @@ pub async fn merge_resolve(
     paths: LoreArray<LoreString>,
     merge_type: MergeType,
 ) -> Result<(), MergeError> {
-    let (_state_current, state_staged, _branch) =
+    let (state_current, state_staged, branch) =
         State::deserialize_current_and_staged(repository.clone())
             .await
             .forward::<MergeError>("deserializing current and staged state")?;
-    let state_staged = state_staged.unwrap_or_else(|| _state_current.clone());
+    let state_staged = state_staged.unwrap_or_else(|| state_current.clone());
 
     validate_merge_type(repository.clone(), state_staged.clone(), merge_type).await?;
 
@@ -4558,41 +9608,67 @@ pub async fn merge_resolve(
         paths
     };
 
+    let mut selected =
+        select_link_pin_paths(&repository, &state_staged, paths.as_slice(), true).await?;
+    let paths = LoreArray::from_vec(std::mem::take(&mut selected.remaining));
+
     let mut cache = ResolveCache::default();
 
-    // One operation covers every path: resolving reads the working copy to tell a conflict
-    // still marked up from one settled. Nothing is written: the resolution is recorded in the
-    // staged state.
-    with_operation(repository.file_system(), async |operation| {
-        resolve_paths(
-            &operation,
+    // One operation covers every path: resolving reads the working tree to tell a conflict still
+    // marked up from one settled, and stages a deleted or missing file from it, removing a
+    // directory only the merge's change of the file kept.
+    let missing = if paths.is_empty() {
+        None
+    } else {
+        Some(
+            with_operation(repository.file_system(), async |operation| {
+                let mounts = resolve_paths(
+                    &operation,
+                    &repository,
+                    &state_staged,
+                    &state_current,
+                    &paths,
+                    merge_type,
+                    &mut cache,
+                )
+                .await?;
+                let (mut missing, _) =
+                    Box::pin(mounts.settle(&operation, token, branch))
+                        .await
+                        .forward::<MergeError>("resolving the conflicts at link mounts")?;
+                // On a dry run the checks stand for settling the conflicts at link mounts inside
+                // linked repositories, which writes their staged states and merges.
+                if !execution_context().globals().dry_run() {
+                    missing.absorb(
+                        Box::pin(settle_nested_mounts(&operation, token, &mut cache)).await?,
+                    );
+                }
+                Box::pin(pin_touched_links(
+                    &operation,
+                    (&repository, &state_staged),
+                    token,
+                    cache,
+                ))
+                .await?;
+                Ok::<_, MergeError>(missing)
+            })
+            .await?,
+        )
+    };
+
+    // Settled once the files resolved, so a refused resolve leaves every row unsettled. Naming an
+    // unsettled row without a side keeps the row this branch holds, which is what the working tree
+    // holds at the mount.
+    if !selected.is_empty() {
+        Box::pin(settle_link_pins(
             &repository,
             &state_staged,
-            &paths,
-            merge_type,
-            &mut cache,
-        )
-        .await
-    })
-    .await?;
-
-    // Re-serialize each touched link once and update the parent's pin; the
-    // parent serialize+anchor below picks up all of these in a single write.
-    for touched in cache.touched_links.into_values().flatten() {
-        let new_link_sig = touched
-            .link_state
-            .serialize(touched.link_context.clone(), token)
-            .await
-            .forward::<MergeError>("serializing link state")?;
-        link::update_link_pin_by_path(
-            &state_staged,
-            repository.clone(),
-            &touched.mount_path,
-            touched.link_branch,
-            new_link_sig,
-        )
-        .await
-        .forward::<MergeError>("updating link pin")?;
+            token,
+            selected,
+            LoreLinkPinResolution::Mine,
+            link::LinkPinRealize::WorkingTree,
+        ))
+        .await?;
     }
 
     let signature = state_staged
@@ -4602,6 +9678,12 @@ pub async fn merge_resolve(
     crate::instance::store_staged_anchor(&repository, signature)
         .await
         .forward::<MergeError>("storing staged anchor")?;
+    if let Some(missing) = missing {
+        missing
+            .create(&repository)
+            .await
+            .forward::<MergeError>("creating the branches the resolved links follow")?;
+    }
 
     match merge_type {
         MergeType::CherryPick => {
@@ -4633,21 +9715,591 @@ pub async fn merge_resolve(
     Ok(())
 }
 
-pub async fn merge_resolve_mine(
+/// Report every conflict the open merge still holds, files and link rows alike.
+pub async fn merge_conflicts_list(repository: Arc<RepositoryContext>) -> Result<(), MergeError> {
+    let (state_current, state_staged, current_branch) =
+        State::deserialize_current_and_staged(repository.clone())
+            .await
+            .forward::<MergeError>("deserializing current and staged state")?;
+    let Some(state_staged) = state_staged else {
+        return Ok(());
+    };
+
+    let diff_repository = repository.clone();
+    let diff_current = state_current.clone();
+    let diff_staged = state_staged.clone();
+    let mut changes = state::ChangeStream::spawn(async move |changes| {
+        state::diff(
+            diff_repository.clone(),
+            diff_current,
+            diff_repository,
+            diff_staged,
+            None,
+            None,
+            &changes,
+            FilterMode::empty(),
+        )
+        .await
+    });
+    // Joined rather than raced, so a failure on one side still leaves the diff's task finished.
+    let (reported, levels) = tokio::join!(
+        async {
+            let mut reported = ReportedLinks::default();
+            while let Some(change) = changes.next().await {
+                if change.flags.is_conflict_unresolved() {
+                    report_conflict_file(change.path().as_str());
+                }
+                reported.note([&change]);
+            }
+            changes
+                .finish()
+                .await
+                .forward::<MergeError>("walking the staged state for conflicts")?;
+            Ok::<_, MergeError>(reported)
+        },
+        merged_link_levels(&repository, state_staged, current_branch, &[None]),
+    );
+    let levels =
+        merged_link_conflicts(levels?, &reported?, UNRESOLVED_CONFLICTS, |_, _| ()).await?;
+    for (level, files) in &levels {
+        send_merged_level_conflicts(level, &files.files).await;
+    }
+    Ok(())
+}
+
+/// The divergent link rows `paths` name in `state_staged`'s link merge state, and in those of the
+/// links it merged, at every depth, with the paths that name something else, for the caller to
+/// resolve as files. A folder names every row mounted under it, as it does every conflicted file
+/// below it, so only a path naming a mount itself is left out of the files, unless the mount's
+/// node is in conflict in the tree too, as a link both sides added is. With `unresolved_only`, a
+/// row already settled is left as it is.
+async fn select_link_pin_paths(
+    repository: &Arc<RepositoryContext>,
+    state_staged: &Arc<State>,
+    paths: &[LoreString],
+    unresolved_only: bool,
+) -> Result<SelectedLinkPins, MergeError> {
+    let repository_path = repository.require_path()?;
+    let relative: Vec<Option<RelativePath>> = paths
+        .iter()
+        .map(|path| RelativePath::new_from_user_path(repository_path, path.as_str()).ok())
+        .collect();
+    let mut claimed = vec![false; paths.len()];
+    let mut selected = select_link_pins_at(
+        repository,
+        state_staged,
+        &Mount::root(),
+        &relative,
+        unresolved_only,
+        &mut claimed,
+    )
+    .await?;
+    selected.remaining = paths
+        .iter()
+        .zip(claimed)
+        .filter(|(_, claimed)| !claimed)
+        .map(|(path, _)| path.clone())
+        .collect();
+    Ok(selected)
+}
+
+/// [`select_link_pin_paths`] in `state_staged`, the staged state of a repository the working tree
+/// materializes at `mount`, setting `claimed` for each of `relative` that names a mount itself.
+async fn select_link_pins_at(
+    repository: &Arc<RepositoryContext>,
+    state_staged: &Arc<State>,
+    mount: &Mount,
+    relative: &[Option<RelativePath>],
+    unresolved_only: bool,
+    claimed: &mut [bool],
+) -> Result<SelectedLinkPins, MergeError> {
+    if state_staged.link_merge_hash().is_zero() {
+        return Ok(SelectedLinkPins::default());
+    }
+    let entries = state_staged
+        .deserialize_link_merge_state(repository.clone())
+        .await
+        .forward::<MergeError>("deserializing link merge state")?;
+    let mut selected = SelectedLinkPins::default();
+    let mut conflicts = Vec::new();
+    let mut shared_mounts: HashMap<(RepositoryId, Hash), Vec<Mount>> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let link_path = state_staged
+            .link_merge_entry_path(repository.clone(), entry)
+            .await
+            .forward::<MergeError>("resolving link node path")?;
+        let Ok(link_path) = RelativePath::from_str(&link_path);
+        let shown = mount.spell(&link_path);
+        if entry.is_conflict() {
+            let node_conflicted = state_staged
+                .node(repository.clone(), entry.local_node)
+                .await
+                .forward::<MergeError>("reading the link node")?
+                .is_staged_merge_conflict();
+            conflicts.push((index, link_path, shown, node_conflicted));
+            continue;
+        }
+        let Some(shown) = shown else {
+            continue;
+        };
+        let link_node = state_staged
+            .node(repository.clone(), entry.local_node)
+            .await
+            .forward::<MergeError>("reading the link node")?;
+        let link_context = repository.to_link_context(entry.base.repository).await;
+        let link_state = state::State::deserialize(link_context.clone(), link_node.address.hash)
+            .await
+            .forward::<MergeError>("deserializing the merged link's state")?;
+        let link_mount = Mount::of_link(&link_context, &link_state, link_node.child, shown)
+            .await
+            .forward::<MergeError>("resolving the path the link exposes")?;
+        let nested = Box::pin(select_link_pins_at(
+            &link_context,
+            &link_state,
+            &link_mount,
+            relative,
+            unresolved_only,
+            claimed,
+        ))
+        .await?;
+        shared_mounts
+            .entry((link_context.id, link_node.address.hash))
+            .or_default()
+            .push(link_mount);
+        if nested.is_empty() {
+            continue;
+        }
+        selected.absorb_nested(NestedLinkPins {
+            link_path,
+            local_node: entry.local_node,
+            link_context,
+            pinned: link_node.address.hash,
+            branch: entry.base.branch,
+            selected: nested,
+        });
+    }
+
+    let settles = |entry: &LinkMergeEntry| entry.is_unresolved() || !unresolved_only;
+    let mut repositories = HashSet::new();
+    for (relative, claimed) in relative.iter().zip(claimed.iter_mut()) {
+        let Some(relative) = relative else {
+            continue;
+        };
+        for (index, _, shown, node_conflicted) in &conflicts {
+            let Some(shown) = shown else {
+                continue;
+            };
+            if relative.is_empty() || relative.covers_ignore_case(shown) {
+                if settles(&entries[*index]) {
+                    repositories.insert(entries[*index].target.repository);
+                }
+                *claimed |=
+                    relative.as_lowercase_str() == shown.as_lowercase_str() && !node_conflicted;
+            }
+        }
+    }
+    // One pin holds every link of the holder to a repository, so a row settles with its siblings.
+    for (index, link_path, shown, _) in conflicts {
+        let entry = &entries[index];
+        if !repositories.contains(&entry.target.repository) || !settles(entry) {
+            continue;
+        }
+        selected.rows.insert(
+            index,
+            SelectedLinkRow {
+                shown: shown.map(|shown| shown.as_str().to_string()),
+                link_path: link_path.as_str().to_string(),
+            },
+        );
+    }
+    // A row the mount it was selected through leaves out may be held by another mount.
+    for nested in &mut selected.nested {
+        let mounts = shared_mounts
+            .get(&(nested.link_context.id, nested.pinned))
+            .map_or(&[][..], Vec::as_slice);
+        for row in nested.selected.rows.values_mut() {
+            if row.shown.is_none() {
+                row.shown = mounts
+                    .iter()
+                    .find_map(|mount| mount.spell_str(&row.link_path))
+                    .map(|shown| shown.as_str().to_string());
+            }
+        }
+    }
+    selected.entries = entries;
+    Ok(selected)
+}
+
+/// What [`select_link_pin_paths`] found for a resolve.
+#[derive(Default)]
+struct SelectedLinkPins {
+    entries: Vec<LinkMergeEntry>,
+    /// The rows to settle, by index in `entries`.
+    rows: BTreeMap<usize, SelectedLinkRow>,
+    /// The links merged in their own right whose own rows, or those of links nested in them, the
+    /// resolve settles.
+    nested: Vec<NestedLinkPins>,
+    /// The paths left for the file resolve.
+    remaining: Vec<LoreString>,
+}
+
+impl SelectedLinkPins {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.nested.is_empty()
+    }
+
+    /// Adds `nested`, merged with the link pinning the same revision of its repository, at every
+    /// depth: the mounts pinning one revision share its state, so their rows settle in it once.
+    fn absorb_nested(&mut self, nested: NestedLinkPins) {
+        let Some(shared) = self.nested.iter_mut().find(|shared| {
+            shared.link_context.id == nested.link_context.id && shared.pinned == nested.pinned
+        }) else {
+            self.nested.push(nested);
+            return;
+        };
+        for (index, row) in nested.selected.rows {
+            let kept = shared.selected.rows.entry(index).or_insert(row.clone());
+            if kept.shown.is_none() {
+                *kept = row;
+            }
+        }
+        for inner in nested.selected.nested {
+            shared.selected.absorb_nested(inner);
+        }
+    }
+}
+
+/// A divergent row a resolve settles.
+#[derive(Clone)]
+struct SelectedLinkRow {
+    /// The link's path in the repository holding it.
+    link_path: String,
+    /// The link's path in the working tree, `None` where no mount holds it.
+    shown: Option<String>,
+}
+
+/// A link merged in its own right holding rows a resolve settles.
+struct NestedLinkPins {
+    /// The link's path in the repository holding it.
+    link_path: RelativePath,
+    local_node: NodeID,
+    link_context: Arc<RepositoryContext>,
+    /// The revision the link pins, which every mount pinning it shares.
+    pinned: Hash,
+    /// The branch the link's row stores.
+    branch: BranchId,
+    selected: SelectedLinkPins,
+}
+
+/// A row settled inside a nested link, realized at its mount once every row is checked.
+struct NestedPinChange {
+    link_context: Arc<RepositoryContext>,
+    target: link::LinkPinRealizeTarget,
+}
+
+/// Settle `selected`'s rows in `state_staged` to `resolution`, writing each chosen row with its
+/// mount and realizing it as `realize` says. The rows of the links nested in it are settled in
+/// their own states, as `state_staged` holds them, each such link restaged, and the rows realized
+/// at their own mounts. Every row is checked against the working tree first, so a refused one
+/// leaves the working tree as the staged state describes it. The caller owns the write of
+/// `state_staged`. Returns the nested rows a `StateOnly` settle leaves to realize.
+///
+/// A link holding neither recorded side carries work staged inside it since the merge started, or
+/// the result of its own merge: mine keeps it, and theirs is refused rather than discard it.
+///
+/// Only a resolve naming a link row settles one, so its callers box it rather than hold it.
+async fn settle_link_pins(
+    repository: &Arc<RepositoryContext>,
+    state_staged: &Arc<State>,
+    token: &RepositoryWriteToken,
+    selected: SelectedLinkPins,
+    resolution: LoreLinkPinResolution,
+    realize: link::LinkPinRealize,
+) -> Result<Vec<NestedPinChange>, MergeError> {
+    let SelectedLinkPins {
+        mut entries,
+        rows,
+        nested,
+        ..
+    } = selected;
+    let settles_rows = !rows.is_empty();
+    let mut chosen = Vec::with_capacity(rows.len());
+    let mut changes = Vec::new();
+    let mut settled = Vec::with_capacity(rows.len());
+    for (index, row) in rows {
+        let SelectedLinkRow { link_path, shown } = row;
+        let named = shown.as_deref().unwrap_or(&link_path).to_string();
+        let entry = entries
+            .get_mut(index)
+            .ok_or_else(|| MergeError::internal("Link merge state changed during the resolve"))?;
+        let current = link::resolve_link_at_path(state_staged, repository.clone(), &link_path)
+            .await
+            .forward::<MergeError>("resolving the link to settle")?;
+        let current_row = current
+            .link_reference
+            .with_signature(current.link_node.address.hash);
+        let holds = |row: &LinkReference, mount: NodeID| {
+            current_row.stores_same(row) && current.link_node.child == mount
+        };
+        let write = match resolution {
+            LoreLinkPinResolution::Mine => {
+                holds(&entry.source, entry.source_mount)
+                    && !holds(&entry.target, entry.target_mount)
+            }
+            LoreLinkPinResolution::Theirs if holds(&entry.source, entry.source_mount) => false,
+            LoreLinkPinResolution::Theirs if holds(&entry.target, entry.target_mount) => true,
+            LoreLinkPinResolution::Theirs => {
+                return Err(InvalidArguments {
+                    reason: format!(
+                        "{named} holds changes staged since the merge started, which taking the \
+                         merged branch's row would discard; commit or unstage them first, or \
+                         resolve {named} on its own"
+                    ),
+                }
+                .into());
+            }
+        };
+        entry.set_resolution(LinkMergeResolution::from(resolution));
+        if write && let Some((row, mount)) = entry.resolved_reference() {
+            if matches!(realize, link::LinkPinRealize::StateOnly)
+                && let Some(shown) = &shown
+            {
+                let Ok(shown_path) = RelativePath::from_str(shown);
+                changes.push(NestedPinChange {
+                    link_context: current.link_context.clone(),
+                    target: link::LinkPinRealizeTarget {
+                        link_path: shown_path,
+                        old_signature: current.link_node.address.hash,
+                        new_signature: row.signature(),
+                        current_node: current.link_node.child,
+                        mount_source: link::LinkMountSource::Node(mount),
+                    },
+                });
+            }
+            chosen.push((link_path, row, mount));
+        }
+        settled.push(named);
+    }
+
+    let mut restaged = Vec::with_capacity(nested.len());
+    for NestedLinkPins {
+        link_path,
+        local_node,
+        link_context,
+        branch,
+        selected,
+        ..
+    } in nested
+    {
+        let link_node = state_staged
+            .node(repository.clone(), local_node)
+            .await
+            .forward::<MergeError>("reading the link node")?;
+        let link_state = state::State::deserialize(link_context.clone(), link_node.address.hash)
+            .await
+            .forward::<MergeError>("deserializing the merged link's state")?;
+        changes.extend(
+            Box::pin(settle_link_pins(
+                &link_context,
+                &link_state,
+                token,
+                selected,
+                resolution,
+                link::LinkPinRealize::StateOnly,
+            ))
+            .await?,
+        );
+        let signature = link_state
+            .serialize(link_context.clone(), token)
+            .await
+            .forward::<MergeError>("serializing the merged link's state")?;
+        restaged.push((link_path, link_node, link_context, branch, signature));
+    }
+
+    let realizes = matches!(realize, link::LinkPinRealize::WorkingTree);
+    if realizes {
+        with_operation(repository.file_system(), async |operation| {
+            for (link_path, row, mount) in &chosen {
+                link::verify_resolved_link_pin(
+                    &operation,
+                    repository,
+                    state_staged,
+                    link_path,
+                    row,
+                    *mount,
+                )
+                .await
+                .forward::<MergeError>("checking the resolved link pin against the working tree")?;
+            }
+            for change in &changes {
+                link::verify_link_pin_change(
+                    &operation,
+                    repository,
+                    &change.link_context,
+                    change.target.clone(),
+                )
+                .await
+                .forward::<MergeError>("checking the resolved link pin against the working tree")?;
+            }
+            Ok::<_, MergeError>(())
+        })
+        .await?;
+    }
+
+    for (link_path, row, mount) in chosen {
+        link::apply_resolved_link_pin(
+            repository.clone(),
+            state_staged,
+            &link_path,
+            row,
+            mount,
+            realize,
+        )
+        .await
+        .forward::<MergeError>("applying the resolved link pin")?;
+    }
+    for (link_path, link_node, link_context, branch, signature) in restaged {
+        link::stage_link_pin(
+            repository.clone(),
+            state_staged,
+            &link_context,
+            link_path,
+            link_node,
+            link_node.address.hash,
+            signature,
+            branch,
+            link::LinkMountSource::SamePath,
+            link::LinkPinRealize::StateOnly,
+        )
+        .await
+        .forward::<MergeError>("staging the merged link's settled rows")?;
+        link::repin_staged_mounts(
+            state_staged,
+            repository,
+            link_context.id,
+            branch,
+            signature,
+            |row| row.signature == link_node.address.hash,
+            None,
+        )
+        .await
+        .forward::<MergeError>("staging the merged link's settled rows")?;
+    }
+    if realizes {
+        with_operation(repository.file_system(), async |operation| {
+            for change in changes.drain(..) {
+                link::realize_link_pin_change_in_operation(
+                    &operation,
+                    repository.clone(),
+                    change.link_context,
+                    change.target,
+                    false,
+                )
+                .await
+                .forward::<MergeError>("realizing the resolved link pin")?;
+            }
+            Ok::<_, MergeError>(())
+        })
+        .await?;
+    }
+    for link_path in settled {
+        event::LoreEvent::BranchMergeLinkPinResolved(LoreBranchMergeLinkPinResolvedEventData {
+            link_path: LoreString::from(link_path.as_str()),
+            resolution,
+        })
+        .send();
+    }
+
+    if settles_rows {
+        state_staged
+            .serialize_link_merge_state(repository.clone(), &entries)
+            .await
+            .forward::<MergeError>("serializing link merge state")?;
+    }
+    Ok(changes)
+}
+
+async fn merge_resolve_side(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     paths: LoreArray<LoreString>,
+    parent: stage::MergeParent,
+    resolution: LoreLinkPinResolution,
 ) -> Result<(), StageError> {
     validate_merge_type(repository.clone(), None, MergeType::BranchMerge)
         .await
         .forward::<StageError>("Failed to deserialize revision state")?;
 
-    Box::pin(stage::stage_from_parent_revision(
+    let state_staged = staged_state(&repository)
+        .await
+        .forward::<StageError>("Failed to deserialize staged state")?;
+    // No path names every conflict, files and link rows alike.
+    let paths = if paths.is_empty() {
+        vec![LoreString::from(".")]
+    } else {
+        paths.as_slice().to_vec()
+    };
+    let mut selected = select_link_pin_paths(&repository, &state_staged, &paths, false)
+        .await
+        .forward::<StageError>("Failed to select link pin conflicts")?;
+
+    // The files go first, so a refused resolve leaves every row it named unsettled.
+    if selected.is_empty() || !selected.remaining.is_empty() {
+        Box::pin(stage::stage_from_parent_revision(
+            repository.clone(),
+            token,
+            LoreArray::from_vec(std::mem::take(&mut selected.remaining)),
+            parent,
+        ))
+        .await?;
+    }
+    if selected.is_empty() {
+        return Ok(());
+    }
+
+    let state_staged = staged_state(&repository)
+        .await
+        .forward::<StageError>("Failed to deserialize staged state")?;
+    Box::pin(settle_link_pins(
+        &repository,
+        &state_staged,
+        token,
+        selected,
+        resolution,
+        link::LinkPinRealize::WorkingTree,
+    ))
+    .await
+    .forward::<StageError>("Failed to resolve link pin conflict")?;
+    let signature = state_staged
+        .serialize(repository.clone(), token)
+        .await
+        .forward::<StageError>("Failed to serialize staged state")?;
+    crate::instance::store_staged_anchor(&repository, signature)
+        .await
+        .forward::<StageError>("Failed to store staged anchor")
+}
+
+/// The staged state, or the current one where nothing is staged.
+async fn staged_state(repository: &Arc<RepositoryContext>) -> Result<Arc<State>, MergeError> {
+    let (state_current, state_staged, _branch) =
+        State::deserialize_current_and_staged(repository.clone())
+            .await
+            .forward::<MergeError>("deserializing current and staged state")?;
+    Ok(state_staged.unwrap_or(state_current))
+}
+
+pub async fn merge_resolve_mine(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+) -> Result<(), StageError> {
+    merge_resolve_side(
         repository,
         token,
         paths,
         stage::MergeParent::Mine,
-    ))
+        LoreLinkPinResolution::Mine,
+    )
     .await
 }
 
@@ -4656,16 +10308,13 @@ pub async fn merge_resolve_theirs(
     token: &RepositoryWriteToken,
     paths: LoreArray<LoreString>,
 ) -> Result<(), StageError> {
-    validate_merge_type(repository.clone(), None, MergeType::BranchMerge)
-        .await
-        .forward::<StageError>("Failed to deserialize revision state")?;
-
-    Box::pin(stage::stage_from_parent_revision(
+    merge_resolve_side(
         repository,
         token,
         paths,
         stage::MergeParent::Theirs,
-    ))
+        LoreLinkPinResolution::Theirs,
+    )
     .await
 }
 
@@ -4682,52 +10331,55 @@ pub struct MergeIntoOptions {
     pub inherit_metadata: MetadataInherit,
 }
 
-/// Copies the file metadata `path` has in `state_source` onto `path` in `state_staged`, where
-/// both states hold it.
+/// Copies the file metadata of `source_node` in `state_source`, or of the node `state_source`
+/// holds at `path` where `source_node` is `None`, onto `path` in `state_staged`, where both states
+/// hold it. Answers the block of `state_source` it read the metadata from.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
-fn merge_metadata_task(
+pub(crate) fn merge_metadata_task(
     repository: Arc<RepositoryContext>,
     path: RelativePath,
     state_source: Arc<State>,
+    source_node: Option<NodeID>,
     state_staged: Arc<State>,
-) -> impl Future<Output = Result<(), MergeError>> {
+) -> impl Future<Output = Result<Option<Arc<NodeFileMetadataBlock>>, MergeError>> {
     async move {
-        let metadata_hash;
-
-        if let Ok(node_link) = state_source
-            .find_node_link(repository.clone(), path.as_str())
-            .await
-            && node_link.is_valid()
-        {
-            let metadata_node = node::node_to_file_metadata(node_link.node);
-            let metadata_block_index = NodeFileMetadataBlock::index(metadata_node);
-            let metadata_node_index = NodeFileMetadata::index(metadata_node);
-
-            let metadata_block = state_source
-                .block_file_metadata(repository.clone(), metadata_block_index)
+        let source_node = match source_node {
+            Some(node) => node,
+            None => match state_source
+                .locate_node(repository.clone(), path.as_str())
                 .await
-                .forward::<MergeError>("deserializing metadata block")?;
-
-            let block_reader = metadata_block.read();
-            let node = block_reader.node(metadata_node_index);
-
-            metadata_hash = node.metadata;
-        } else {
-            lore_debug!(
-                "Merge metadata skipped due to missing 'source' node for {}",
-                path
-            );
-            return Ok(());
-        }
-
-        if let Ok(node_link) = state_staged
-            .find_node_link(repository.clone(), path.as_str())
+            {
+                Ok(found) if found.is_valid() => found.identity().node,
+                _ => {
+                    lore_debug!(
+                        "Merge metadata skipped due to missing 'source' node for {}",
+                        path
+                    );
+                    return Ok(None);
+                }
+            },
+        };
+        let metadata_node = node::node_to_file_metadata(source_node);
+        let source_block = state_source
+            .block_file_metadata(
+                repository.clone(),
+                NodeFileMetadataBlock::index(metadata_node),
+            )
             .await
-            && node_link.is_valid()
+            .forward::<MergeError>("deserializing metadata block")?;
+        let metadata_hash = source_block
+            .read()
+            .node(NodeFileMetadata::index(metadata_node))
+            .metadata;
+
+        if let Ok(found) = state_staged
+            .locate_node(repository.clone(), path.as_str())
+            .await
+            && found.is_valid()
         {
-            let metadata_node = node::node_to_file_metadata(node_link.node);
+            let metadata_node = node::node_to_file_metadata(found.identity().node);
             let metadata_block_index = NodeFileMetadataBlock::index(metadata_node);
             let metadata_node_index = NodeFileMetadata::index(metadata_node);
 
@@ -4755,10 +10407,9 @@ fn merge_metadata_task(
                 "Merge metadata skipped due to missing 'staged' node for {}",
                 path
             );
-            return Ok(());
         }
 
-        Ok(())
+        Ok(Some(source_block))
     }
 }
 
@@ -4776,8 +10427,10 @@ async fn merge_file_metadata(
                 repository.clone(),
                 change.path().clone(),
                 state_source.clone(),
+                None,
                 state_staged.clone(),
             )
+            .map(|copied| copied.map(drop))
         );
     }
 
@@ -4928,6 +10581,54 @@ async fn merge_into_link(
     )
     .await?;
 
+    let signature = commit_merge_into(
+        &repository,
+        token,
+        &state_staged,
+        target_branch,
+        target_branch,
+        [branch_latest, state_current.revision()],
+        message,
+    )
+    .await?;
+
+    let (mut revision, mut revision_number) = (signature, state_staged.revision_number());
+    // A dry run pushes nothing: the push moves the branch on the remote.
+    if !execution_context().globals().dry_run()
+        && let Ok(remote) = repository.remote().await
+    {
+        (revision, revision_number) = push_merge_into(
+            &repository,
+            remote,
+            &state_branch,
+            &state_staged,
+            signature,
+            target_branch,
+        )
+        .await?;
+    }
+
+    LoreEvent::BranchMergeIntoRevision(LoreBranchMergeIntoRevisionEventData {
+        revision,
+        revision_number,
+    })
+    .send();
+
+    Ok(())
+}
+
+/// Commits `state_staged`, the merge of `parents[1]` into `parents[0]`, on `branch` with
+/// `message`, writing nothing to the working tree. `rehash_branch` is the branch the rehash
+/// commits linked content for. Returns the revision's signature.
+async fn commit_merge_into(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    state_staged: &Arc<State>,
+    branch: BranchId,
+    rehash_branch: BranchId,
+    parents: [Hash; 2],
+    message: String,
+) -> Result<Hash, MergeError> {
     let metadata_hash = state_staged.metadata_hash();
     let mut original_metadata = if metadata_hash.is_zero() {
         Metadata::new()
@@ -4941,7 +10642,7 @@ async fn merge_into_link(
     let metadata = commit::prepare_commit_metadata(
         repository.clone(),
         original_metadata,
-        target_branch,
+        branch,
         message,
         None,
         None,
@@ -4950,43 +10651,54 @@ async fn merge_into_link(
     .await
     .forward::<MergeError>("preparing commit metadata")?;
 
-    commit::rehash_tree_in_operation(
+    let (modified_times, delta) = commit::rehash_tree_in_operation(
         repository.clone(),
         token.share(),
         state_staged.clone(),
         metadata.clone(),
-        target_branch,
+        rehash_branch,
     )
     .await
-    .forward::<MergeError>("rehashing commit")?
-    .discard();
+    .forward::<MergeError>("rehashing the merge revision")?;
+    modified_times.discard();
 
-    let state_new = state_staged;
-    state_new.reset_merge_conflict_flags();
-    state_new.set_parent_self(branch_latest);
-    state_new.set_parent_other(state_current.revision());
-
-    state_new.set_metadata_hash(
+    state_staged.reset_merge_conflict_flags();
+    state_staged.set_parent_self(parents[0]);
+    state_staged.set_parent_other(parents[1]);
+    state_staged.set_metadata_hash(
         metadata
             .serialize(repository.clone())
             .await
             .forward::<MergeError>("serializing metadata")?,
     );
 
-    commit::weave_history(
+    let delta = delta.to_aligned::<NodeDelta>();
+    commit::weave_changes(
         repository.clone(),
-        state_new.clone(),
+        state_staged.clone(),
         commit::BasedOn::FirstParent,
+        delta.as_type_slice::<NodeDelta>(),
+        None,
     )
     .await
     .forward::<MergeError>("weaving history")?;
 
-    let signature = state_new
-        .serialize(repository.clone(), token)
+    state_staged
+        .serialize_committed(repository.clone(), token)
         .await
-        .forward::<MergeError>("serializing state")?;
+        .forward::<MergeError>("serializing state")
+}
 
-    // Collect and push fragments
+/// Pushes `state_new`, committed on `state_branch`, to `branch`. Returns the revision the remote
+/// holds and its number.
+async fn push_merge_into(
+    repository: &Arc<RepositoryContext>,
+    remote: Arc<Connection>,
+    state_branch: &Arc<State>,
+    state_new: &Arc<State>,
+    signature: Hash,
+    branch: BranchId,
+) -> Result<(Hash, u64), MergeError> {
     let fragments = state::collect_new_fragments(
         repository.clone(),
         state_branch.clone(),
@@ -4997,71 +10709,503 @@ async fn merge_into_link(
     .await
     .forward::<MergeError>("collecting new fragments")?;
 
-    let mut revision = signature;
-    let mut revision_number = state_new.revision_number();
+    let stats = Arc::new(PushProgress::new(execution_context().push_stats().clone()));
+    let correlation_id = execution_context().globals().correlation_id.to_string();
+    let storage_protocol = remote
+        .session(repository.id, &correlation_id)
+        .await
+        .forward::<MergeError>("opening storage session")?;
 
-    // A dry run pushes nothing: the push moves the branch on the remote.
-    if !execution_context().globals().dry_run()
-        && let Ok(remote) = repository.remote().await
+    let missing_fragments = push_query(
+        storage_protocol.clone(),
+        fragments,
+        remote.environment.max_query_batch(),
+        execution_context().push_stats(),
+    )
+    .await
+    .forward_any::<MergeError>("querying fragments")?;
+
+    push_fragments(
+        repository.clone(),
+        storage_protocol,
+        missing_fragments,
+        stats,
+    )
+    .await
+    .forward_any::<MergeError>("pushing fragments")?;
+
+    push_merged_branch(repository, &remote, branch, signature).await
+}
+
+/// Moves `branch` on the remote to `signature`, a revision on top of its latest, and returns the
+/// revision the remote holds and its number.
+async fn push_merged_branch(
+    repository: &Arc<RepositoryContext>,
+    remote: &Arc<Connection>,
+    branch: BranchId,
+    signature: Hash,
+) -> Result<(Hash, u64), MergeError> {
+    let response = remote
+        .revision(repository.id)
+        .await
+        .forward::<MergeError>("acquiring revision protocol")?
+        .branch_push(branch, signature, false, false)
+        .await
+        .map_err(refusal_as_internal)
+        .forward::<MergeError>("pushing branch")?;
+
+    if response.fast_forward_merged {
+        return Err(MergeError::internal(format!(
+            "Branch was fast-forward merged to revision {}",
+            response.revision
+        )));
+    }
+    if response.revision_number == 0 {
+        return Err(MergeError::internal(format!(
+            "Branch on remote has moved to revision {}",
+            response.revision
+        )));
+    }
+    Ok((response.revision, response.revision_number))
+}
+
+/// The links `merge into` brings in from one linked repository, with where they land.
+struct IncomingLinksInto {
+    link_context: Arc<RepositoryContext>,
+    mounts: Vec<link::IncomingLink>,
+    /// The revision the links land at.
+    pin: Hash,
+    /// Whether the repository holds no branch for the links to land on, which the merge creates
+    /// at `pin`.
+    missing_branch: bool,
+    /// What the repository's merge, with the links it holds, committed for the links to land at.
+    committed: CommittedInto,
+}
+
+/// What `merge into` commits for a linked repository's merge, with the links it holds.
+#[derive(Default)]
+struct CommittedInto {
+    /// The merges to push, the innermost first.
+    merged: Vec<LinkMergedInto>,
+    /// The branches the links the nested merges bring in need.
+    missing_branches: Vec<NestedMissingBranches>,
+}
+
+/// A linked repository's merge `merge into` commits, for it to push ahead of the main
+/// repository's.
+struct LinkMergedInto {
+    link_context: Arc<RepositoryContext>,
+    /// The branch the merge is committed on.
+    branch: BranchId,
+    state_branch: Arc<State>,
+    state_new: Arc<State>,
+    signature: Hash,
+}
+
+/// The following links `merge into` brings into `target_branch`, each repository's merged into
+/// the branch they land on with the links it holds, as [`merge_incoming_into`] does.
+async fn merge_incoming_links_into(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    state_target: &Arc<State>,
+    state_current: &Arc<State>,
+    current_branch: BranchId,
+    target_branch: BranchId,
+    options: &MergeIntoOptions,
+) -> Result<Vec<IncomingLinksInto>, MergeError> {
+    // The target branch is merged into the current one, so it is the merge's base as well.
+    let mut reached = FirstReaches::new();
+    let incoming = plan_incoming_links(
+        repository,
+        (state_target, state_target, state_current),
+        (current_branch, target_branch),
+        &[repository.id],
+        Some(&Mount::root()),
+        &mut reached,
+        LinkCheck::Commit,
+    )
+    .await?;
+    // The merges are committed side by side, so none can pin another's.
+    if let Some(shared) = reached
+        .values()
+        .filter(|reached| reached.shared)
+        .min_by(|one, other| one.link_path.cmp(&other.link_path))
     {
-        let stats = Arc::new(PushProgress::new(execution_context().push_stats().clone()));
-        let correlation_id = execution_context().globals().correlation_id.to_string();
-        let storage_protocol = remote
-            .session(repository.id, &correlation_id)
-            .await
-            .forward::<MergeError>("opening storage session")?;
-        let revision_protocol = remote
-            .revision(repository.id)
-            .await
-            .forward::<MergeError>("acquiring revision protocol")?;
-
-        let missing_fragments = push_query(
-            storage_protocol.clone(),
-            fragments,
-            remote.environment.max_query_batch(),
-            execution_context().push_stats(),
-        )
-        .await
-        .forward_any::<MergeError>("querying fragments")?;
-
-        push_fragments(
-            repository.clone(),
-            storage_protocol,
-            missing_fragments,
-            stats,
-        )
-        .await
-        .forward_any::<MergeError>("pushing fragments")?;
-
-        let response = revision_protocol
-            .branch_push(target_branch, signature, false, false)
-            .await
-            .forward::<MergeError>("pushing branch")?;
-
-        if response.fast_forward_merged {
-            return Err(MergeError::internal(format!(
-                "Branch was fast-forward merged to revision {}",
-                response.revision
-            )));
+        return Err(NotSupported {
+            operation: format!(
+                "merging into a branch where several links reach the repository of the link at \
+                 {}. Switch to the target branch and merge this one with `lore branch merge \
+                 start`",
+                link::display_path(&shared.link_path)
+            ),
         }
-        if response.revision_number == 0 {
-            return Err(MergeError::internal(format!(
-                "Branch on remote has moved to revision {}",
-                response.revision
-            )));
-        }
+        .into());
+    }
+    merge_incoming_into(token, incoming, options).await
+}
 
-        revision = response.revision;
-        revision_number = response.revision_number;
+/// Merges the repository of each of `incoming` into the branch its links land on, with the links
+/// it holds, and commits each merge there. A merge left with a conflict is refused, as
+/// `merge into` has no working tree to resolve it in.
+///
+/// Each repository's merge is boxed: it holds a diff and a commit, and the path is taken only for
+/// a link the merge brings in.
+async fn merge_incoming_into(
+    token: &RepositoryWriteToken,
+    incoming: Vec<IncomingLinks>,
+    options: &MergeIntoOptions,
+) -> Result<Vec<IncomingLinksInto>, MergeError> {
+    link::try_join_links(
+        incoming
+            .into_iter()
+            .map(|incoming| {
+                Box::pin(async move {
+                    let IncomingLinks {
+                        link_context,
+                        mounts,
+                        merge,
+                    } = incoming;
+                    let (pin, missing_branch, committed) = match merge {
+                        IncomingMerge::Latest(pin) => (pin, false, CommittedInto::default()),
+                        IncomingMerge::MissingBranch(pin) => (pin, true, CommittedInto::default()),
+                        IncomingMerge::Joins => {
+                            return Err(MergeError::internal(format!(
+                                "joining the links at {} to a link merged before",
+                                mounts[0].link_path
+                            )));
+                        }
+                        IncomingMerge::Merge(source, nested) => {
+                            let mut committed = CommittedInto::default();
+                            let signature = commit_link_merge_into(
+                                &link_context,
+                                token,
+                                source,
+                                nested.map(|nested| *nested),
+                                &mounts[0].link_path,
+                                options,
+                                &mut committed,
+                            )
+                            .await?;
+                            (signature, false, committed)
+                        }
+                    };
+                    Ok(IncomingLinksInto {
+                        link_context,
+                        mounts,
+                        pin,
+                        missing_branch,
+                        committed,
+                    })
+                })
+            })
+            .collect(),
+    )
+    .await
+}
+
+/// The conflicts of a linked merge as [`crate::merge::merge_conflict_as_text`] merges them, `None`
+/// where any is one it leaves a conflict. Read before any content, so that a merge refused for
+/// one reads none.
+async fn text_conflicts(
+    conflicts: &[(NodeChange, NodeChange)],
+) -> Result<Option<Vec<TextConflict<'_>>>, MergeError> {
+    let read: Vec<_> = conflicts
+        .iter()
+        .map(|(source, target)| crate::merge::text_conflict(source, target, TextRules::Exact))
+        .collect();
+    let mut read = futures::stream::iter(read).buffered(MAX_CONCURRENT_TREE_TASKS);
+    let mut text_conflicts = Vec::with_capacity(conflicts.len());
+    while let Some(conflict) = read.next().await {
+        let Some(conflict) = conflict.forward::<MergeError>("reading a conflict's nodes")? else {
+            return Ok(None);
+        };
+        text_conflicts.push(conflict);
+    }
+    Ok(Some(text_conflicts))
+}
+
+/// Merges each of `conflicts` as text and stages it in `state` as `merge start` stages a merge it
+/// resolved. `false` where any is left a conflict.
+async fn stage_merged_texts(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    conflicts: &[TextConflict<'_>],
+) -> Result<bool, MergeError> {
+    let staged: Vec<_> = conflicts
+        .iter()
+        .map(|conflict| stage_merged_text(repository, state, conflict))
+        .collect();
+    let mut staged = futures::stream::iter(staged).buffer_unordered(MAX_CONCURRENT_TREE_TASKS);
+    while let Some(staged) = staged.next().await {
+        if !staged? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+async fn stage_merged_text(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    conflict: &TextConflict<'_>,
+) -> Result<bool, MergeError> {
+    let Some(text) = crate::merge::merge_conflict_as_text(conflict)
+        .await
+        .forward::<MergeError>("merging a file's sides as text")?
+    else {
+        return Ok(false);
+    };
+    let node = realize::merged_file_node(
+        conflict.mine,
+        conflict.source,
+        conflict.target,
+        false,
+        false,
+        true,
+    );
+    // Pushed with the linked merge, so another link refusing its merge leaves the remote as it was.
+    let node = crate::merge::store_text(repository, node, text)
+        .await
+        .forward::<MergeError>("storing a merged file")?;
+    stage::stage_single_node(
+        repository.clone(),
+        state.clone(),
+        conflict.target.path().clone(),
+        node,
+        Arc::default(),
+        None,
+        FilterMode::View,
+    )
+    .await
+    .forward::<MergeError>("staging a merged file")?;
+    Ok(true)
+}
+
+/// Commits `source`, a merge of a linked repository, on the branch it merges into, writing nothing
+/// to the working tree, and in it the merges `nested` plans for the links the repository holds,
+/// committed first. A merge with a conflict [`text_conflicts`] or [`stage_merged_texts`] leaves a
+/// conflict is refused. Adds the merges to push and the branches they need to `committed`, and
+/// returns the revision committed. `shown_path` names the repository in errors.
+#[allow(clippy::too_many_arguments)]
+async fn commit_link_merge_into(
+    link_context: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    source: MergeSource,
+    nested: Option<NestedLinkMerges>,
+    shown_path: &str,
+    options: &MergeIntoOptions,
+    committed: &mut CommittedInto,
+) -> Result<Hash, MergeError> {
+    let PreparedMerge { diff, .. } = prepare_merge(
+        link_context.clone(),
+        source,
+        None,
+        LinkCheck::Commit.settlement(),
+    )
+    .await?;
+    if nested.is_none() && diff.is_empty() {
+        return Ok(source.current_signature);
+    }
+    let Some(conflicts) = text_conflicts(&diff.conflicts).await? else {
+        return Err(conflicting_link_into(shown_path));
+    };
+    let (state_branch, state_from, state_new) = tokio::try_join!(
+        state::State::deserialize(link_context.clone(), source.current_signature),
+        state::State::deserialize(link_context.clone(), source.revision),
+        state::State::deserialize(link_context.clone(), source.current_signature),
+    )
+    .forward::<MergeError>("deserializing the linked merge's states")?;
+
+    apply_diff_grafts(link_context, &state_new, &diff.grafts).await?;
+    let changes = Arc::new(diff.changes);
+    sync::realize_changes(
+        link_context.clone(),
+        changes.clone(),
+        Some(state_new.clone()),
+        true,                       /* No changes on disk */
+        Some(state_branch.clone()), /* The merge applies to the branch latest */
+        Arc::new(sync::SyncRealizeStats::default()),
+    )
+    .await
+    .forward::<MergeError>("realizing linked changes")?;
+    if !stage_merged_texts(link_context, &state_new, &conflicts).await? {
+        return Err(conflicting_link_into(shown_path));
+    }
+    merge_metadata(
+        link_context.clone(),
+        changes,
+        state_from,
+        state_new.clone(),
+        &options.inherit_metadata,
+    )
+    .await?;
+    if let Some(nested) = nested {
+        Box::pin(commit_nested_into(
+            link_context,
+            token,
+            &state_new,
+            source.current_branch,
+            nested,
+            shown_path,
+            options,
+            committed,
+        ))
+        .await?;
     }
 
-    LoreEvent::BranchMergeIntoRevision(LoreBranchMergeIntoRevisionEventData {
-        revision,
-        revision_number,
-    })
-    .send();
+    // The working tree holds none of the merge, so the commit takes each file from its node.
+    let filter = Filter::excluding_all_from_view()
+        .forward::<MergeError>("excluding the merge from the working tree")?;
+    let signature = commit_merge_into(
+        &Arc::new(link_context.to_filter_context(Arc::new(filter))),
+        token,
+        &state_new,
+        source.current_branch,
+        source.current_branch,
+        [source.current_signature, source.revision],
+        options.message.clone(),
+    )
+    .await?;
+    committed.merged.push(LinkMergedInto {
+        link_context: link_context.clone(),
+        branch: source.current_branch,
+        state_branch,
+        state_new,
+        signature,
+    });
+    Ok(signature)
+}
 
+/// The refusal of `merge into` where the linked repository at `link_path` conflicts.
+fn conflicting_link_into(link_path: &str) -> MergeError {
+    NotSupported {
+        operation: format!(
+            "merging into a branch whose linked repository at {link_path} conflicts with this \
+             one. Switch to the target branch and merge this one with `lore branch merge start`"
+        ),
+    }
+    .into()
+}
+
+/// Commits the merges `nested` plans for the links `state_new`, the merge of `link_context` on
+/// `link_branch`, holds, and pins each in `state_new`, as [`stage_nested`] stages them. Adds the
+/// merges to push and the branches they need to `committed`.
+#[allow(clippy::too_many_arguments)]
+async fn commit_nested_into(
+    link_context: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    state_new: &Arc<State>,
+    link_branch: BranchId,
+    nested: NestedLinkMerges,
+    shown_path: &str,
+    options: &MergeIntoOptions,
+    committed: &mut CommittedInto,
+) -> Result<(), MergeError> {
+    let rows = link::LinkRows::read(state_new, link_context.clone())
+        .await
+        .forward::<MergeError>("listing the merged link's links")?;
+    let mut merged_nodes = Vec::with_capacity(nested.planned.len());
+    for planned in nested.planned {
+        let eligible = &planned.eligible;
+        let Some(link_path) =
+            merged_nested_link_path(link_context, &rows, eligible, link_branch).await?
+        else {
+            continue;
+        };
+        let OwnLinkMerge { source, nested, .. } = planned
+            .own
+            .ok_or_else(|| MergeError::internal("merging a repository several links reach"))?;
+        let signature = commit_link_merge_into(
+            &eligible.link_context,
+            token,
+            source,
+            nested,
+            eligible.shown_path(),
+            options,
+            committed,
+        )
+        .await?;
+        stage_nested_link_pin(link_context, state_new, eligible, link_path, signature).await?;
+        merged_nodes.push(eligible.link_reference.local_node);
+    }
+
+    let incoming = merge_incoming_into(token, nested.incoming, options).await?;
+    let landed = land_incoming_links_into(link_context, state_new, incoming).await?;
+    merged_nodes.extend(landed.nodes);
+    for landed in landed.committed {
+        committed.merged.extend(landed.merged);
+        committed.missing_branches.extend(landed.missing_branches);
+    }
+    if !landed.missing_branches.is_empty() {
+        committed.missing_branches.push(NestedMissingBranches {
+            holder: link_context.clone(),
+            holder_branch: link_branch,
+            missing: landed.missing_branches,
+        });
+    }
+
+    let (conflicts, _) = carry_link_pins(
+        link_context,
+        state_new,
+        link_branch,
+        &nested.state_source,
+        nested.state_base,
+        (&merged_nodes, &nested.chosen),
+        false,
+    )
+    .await?;
+    if !conflicts.is_empty() {
+        return Err(conflicting_link_into(shown_path));
+    }
     Ok(())
+}
+
+/// The links of one or more repositories `merge into` lands in a merge.
+#[derive(Default)]
+struct LandedIncomingLinksInto {
+    nodes: Vec<NodeID>,
+    /// What each landed repository's merge committed, its merges to push in turn.
+    committed: Vec<CommittedInto>,
+    /// The repositories that hold no branch for their links to land on.
+    missing_branches: Vec<MissingBranch>,
+}
+
+/// Pins each link of `incoming` that `state_staged`, the merge into the target branch, holds at
+/// the revision its repository's merge lands at.
+async fn land_incoming_links_into(
+    repository: &Arc<RepositoryContext>,
+    state_staged: &Arc<State>,
+    incoming: Vec<IncomingLinksInto>,
+) -> Result<LandedIncomingLinksInto, MergeError> {
+    let mut landed_links = LandedIncomingLinksInto::default();
+    for into in incoming {
+        let landed =
+            landed_mounts(repository, state_staged, into.link_context.id, &into.mounts).await?;
+        if landed.is_empty() {
+            continue;
+        }
+        if into.missing_branch {
+            landed_links.missing_branches.push(missing_branch(
+                into.link_context.id,
+                &landed,
+                into.pin,
+            ));
+        }
+        pin_landed_mounts(
+            repository,
+            state_staged,
+            &into.link_context,
+            &landed,
+            into.pin,
+            link::LinkPinRealize::StateOnly,
+        )
+        .await?;
+        landed_links
+            .nodes
+            .extend(landed.iter().map(|landed| landed.node_id));
+        landed_links.committed.push(into.committed);
+    }
+    Ok(landed_links)
 }
 
 /// Merges the current branch into `branch` and pushes the result.
@@ -5101,10 +11245,7 @@ pub async fn merge_into(
         .await
         .forward::<MergeError>("loading branch metadata")?;
     let stack = branch::stack(&branch_metadata);
-    let branch_point = stack
-        .first()
-        .map(|parent| parent.revision)
-        .unwrap_or_default();
+    let branch_point = stack.first().map_or_default(|parent| parent.revision);
     if branch_point.is_zero() {
         return Err(MergeError::internal("Invalid branch"));
     }
@@ -5121,6 +11262,7 @@ pub async fn merge_into(
         repository.clone(),
         current_branch,
         current_latest,
+        0,
         false,
         None,
         |state, _metadata| {
@@ -5164,11 +11306,30 @@ pub async fn merge_into(
         .await;
     }
 
-    // Determine how to get from the branch latest state into our current state
+    let incoming_links = if options.ignore_links {
+        warn_of_unmerged_links(&repository, &state_branch, &state_branch, &state_current).await?;
+        Vec::new()
+    } else {
+        merge_incoming_links_into(
+            &repository,
+            token,
+            &state_branch,
+            &state_current,
+            current_branch,
+            branch,
+            &options,
+        )
+        .await?
+    };
+
+    // Determine how to get from the branch latest state into our current state.
+    // Diff over the full tree. A view-scoped diff drops the current branch's
+    // out-of-view changes from the target branch.
+    let full_tree = repository.to_full_tree_context();
     let mut changes = state::diff_collect(
-        repository.clone(),
+        full_tree.clone(),
         state_branch.clone(),
-        repository.clone(),
+        full_tree,
         state_current.clone(),
         None,
         FilterMode::View,
@@ -5176,10 +11337,8 @@ pub async fn merge_into(
     .await
     .forward::<MergeError>("running diff")?;
 
-    // Realizing a linked repository's changes against the parent state attaches
-    // its file nodes under the parent's link node and overwrites
-    // `link_node.child`. Link contents go through `merge into --link`.
-    changes.retain(|c| c.to.mapping.repository.id == repository.id);
+    // Link contents go through `merge into --link`.
+    changes.retain(|c| c.belongs_to(repository.id));
 
     change::sort_by_path(&mut changes);
 
@@ -5250,8 +11409,8 @@ pub async fn merge_into(
         repository.clone(),
         Arc::new(changes.clone()),
         Some(state_staged.clone()),
-        true, /* No changes on disk */
-        true, /* Merge */
+        true,                       /* No changes on disk */
+        Some(state_branch.clone()), /* The merge applies to the branch latest */
         stats,
     )
     .await
@@ -5265,6 +11424,7 @@ pub async fn merge_into(
         link::merge_link_pins(
             repository.clone(),
             &state_staged,
+            branch,
             &state_current,
             link::LinkPinResolution::Incoming,
             link::LinkPinRealize::StateOnly,
@@ -5273,6 +11433,7 @@ pub async fn merge_into(
         .await
         .forward::<MergeError>("carrying link pins into the target branch")?;
     }
+    let landed_links = land_incoming_links_into(&repository, &state_staged, incoming_links).await?;
 
     LoreEvent::BranchMergeIntoSyncEnd(LoreBranchMergeIntoSyncEndEventData {
         count: changes_count,
@@ -5290,64 +11451,17 @@ pub async fn merge_into(
     .await?;
     lore_debug!("Merged metadata on state");
 
-    let metadata_hash = state_staged.metadata_hash();
-    let mut original_metadata = if metadata_hash.is_zero() {
-        Metadata::new()
-    } else {
-        Metadata::deserialize(repository.clone(), metadata_hash)
-            .await
-            .forward::<MergeError>("deserializing metadata")?
-    };
-    stamp_merged_by(&mut original_metadata).await?;
-
-    let metadata = commit::prepare_commit_metadata(
-        repository.clone(),
-        original_metadata,
+    let signature = commit_merge_into(
+        &repository,
+        token,
+        &state_staged,
         branch,
-        options.message.clone(),
-        None,
-        None,
-        None,
-    )
-    .await
-    .forward::<MergeError>("preparing commit metadata")?;
-
-    commit::rehash_tree_in_operation(
-        repository.clone(),
-        token.share(),
-        state_staged.clone(),
-        metadata.clone(),
         current_branch,
+        [branch_latest, state_current.revision()],
+        options.message.clone(),
     )
-    .await
-    .forward::<MergeError>("rehashing commit")?
-    .discard();
-    lore_debug!("Rehashed state");
-
+    .await?;
     let state_new = state_staged;
-    state_new.reset_merge_conflict_flags();
-    state_new.set_parent_self(branch_latest);
-    state_new.set_parent_other(state_current.revision());
-
-    state_new.set_metadata_hash(
-        metadata
-            .serialize(repository.clone())
-            .await
-            .forward::<MergeError>("serializing metadata")?,
-    );
-
-    commit::weave_history(
-        repository.clone(),
-        state_new.clone(),
-        commit::BasedOn::FirstParent,
-    )
-    .await
-    .forward::<MergeError>("weaving history")?;
-
-    let signature = state_new
-        .serialize(repository.clone(), token)
-        .await
-        .forward::<MergeError>("serializing state")?;
 
     // Check missing fragments on server
     lore_debug!(
@@ -5384,11 +11498,6 @@ pub async fn merge_into(
             .session(repository.id, &correlation_id)
             .await
             .forward::<MergeError>("opening storage session")?;
-        let revision_protocol = remote
-            .revision(repository.id)
-            .await
-            .forward::<MergeError>("acquiring revision protocol")?;
-
         let missing_fragments = push_query(
             storage_protocol.clone(),
             fragments,
@@ -5426,39 +11535,54 @@ pub async fn merge_into(
         .send();
 
         // Linked repositories change only once nothing but the push can fail, and before it, so
-        // the published target never holds a link with no branch to push to.
-        if !options.ignore_links {
-            link::create_branches_for_merged_links(
-                repository.clone(),
-                &state_branch,
-                &state_new,
+        // the published target never holds a link with no branch to push to, or pinned at a
+        // revision its branch does not hold. A linked merge pins the nested branches and the
+        // merges of the links it holds, which are created and pushed ahead of it.
+        let nested: Vec<_> = landed_links
+            .committed
+            .iter()
+            .flat_map(|committed| &committed.missing_branches)
+            .map(NestedMissingBranches::merged_links)
+            .collect();
+        create_merged_links_branches(&nested, current_branch).await?;
+        link::try_join_links(
+            landed_links
+                .committed
+                .iter()
+                .map(async |committed| {
+                    for merged in &committed.merged {
+                        let link_remote = merged
+                            .link_context
+                            .remote()
+                            .await
+                            .forward::<MergeError>("connecting to the linked repository")?;
+                        push_merge_into(
+                            &merged.link_context,
+                            link_remote,
+                            &merged.state_branch,
+                            &merged.state_new,
+                            merged.signature,
+                            merged.branch,
+                        )
+                        .await?;
+                    }
+                    Ok::<_, MergeError>(())
+                })
+                .collect(),
+        )
+        .await?;
+        create_merged_links_branches(
+            &[link::MergedLinks {
+                holder: &repository,
+                incoming: &landed_links.missing_branches,
                 branch,
-                current_branch,
-            )
-            .await
-            .forward::<MergeError>("creating branches for merged links")?;
-        }
+            }],
+            current_branch,
+        )
+        .await?;
 
-        let response = revision_protocol
-            .branch_push(branch, signature, false, false)
-            .await
-            .forward::<MergeError>("pushing branch")?;
-
-        if response.fast_forward_merged {
-            return Err(MergeError::internal(format!(
-                "Branch was fast-forward merged to revision {}",
-                response.revision
-            )));
-        }
-        if response.revision_number == 0 {
-            return Err(MergeError::internal(format!(
-                "Branch on remote has moved to revision {}",
-                response.revision
-            )));
-        }
-
-        revision = response.revision;
-        revision_number = response.revision_number;
+        (revision, revision_number) =
+            push_merged_branch(&repository, &remote, branch, signature).await?;
     }
 
     LoreEvent::BranchMergeIntoRevision(LoreBranchMergeIntoRevisionEventData {

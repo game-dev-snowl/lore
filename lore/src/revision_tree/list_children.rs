@@ -5,21 +5,23 @@
 
 use std::sync::Arc;
 
+use lore_base::cancellation::CancellationCheck;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::SlowDown;
 use lore_base::types::Hash;
 use lore_base::types::RepositoryId;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
-use lore_revision::event::EventError;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::event::revision_tree::LoreRevisionTreeChildEventData;
 use lore_revision::event::revision_tree::LoreRevisionTreeListChildrenBeginEventData;
-use lore_revision::interface::LoreError;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
 use lore_revision::node::Node;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::NodeIDExt;
 use lore_revision::repository::RepositoryContext;
@@ -27,17 +29,27 @@ use lore_revision::state::MAX_LINK_DEPTH;
 use lore_revision::state::State;
 use lore_revision::state::StateNodeChildrenWithNameIterator;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
-use crate::revision_tree::call::EntryFailure;
 use crate::revision_tree::call::revision_tree_call;
 use crate::revision_tree::call::state_failure;
 use crate::revision_tree::handle::LoreRevisionTree;
 
 /// Arguments for `lore_revision_tree_list_children`.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(list_children_impl)]
 pub struct LoreRevisionTreeListChildrenArgs {
     /// Per-call correlation id echoed back in events
@@ -52,20 +64,7 @@ pub struct LoreRevisionTreeListChildrenArgs {
 enum ListChildrenError {
     InvalidArguments,
     SlowDown,
-}
-
-impl EventError for ListChildrenError {
-    fn translated(&self) -> LoreError {
-        match self {
-            ListChildrenError::InvalidArguments(_) => LoreError::InvalidArguments,
-            ListChildrenError::SlowDown(_) => LoreError::SlowDown,
-            ListChildrenError::Internal(_) => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
+    Cancelled,
 }
 
 /// Emit one child entry. `kind` is derived from the node's flags.
@@ -84,7 +83,7 @@ fn emit_child(id: u64, node_id: NodeID, name: &str, parent_id: NodeID, node: &No
         parent_id,
         kind,
         staged_action: node.staged_action() as u32,
-        mode: node.mode,
+        mode: NodeFileMode::caller_bits(node.mode),
         size: node.size,
         address: node.address,
         error_code: LoreErrorCode::None,
@@ -112,20 +111,34 @@ fn invalid(reason: &str) -> ListChildrenError {
     })
 }
 
+/// Report the call `id` stopped by a cancel, on its header, and make its error.
+fn cancelled(id: u64) -> ListChildrenError {
+    emit_begin(
+        id,
+        RepositoryId::default(),
+        Hash::default(),
+        LoreErrorCode::Cancelled,
+    );
+    ListChildrenError::from(Cancelled)
+}
+
 /// Resolve `parent_id` to the directory whose children should be listed,
 /// following links to their target revision, answering
 /// `Some((state, repository, None))` for a discarded node, which lists as empty.
 /// Returns `Ok(None)` when the id is unknown, resolves to a non-directory (leaf)
 /// node, or points through a link to a node that no longer exists. Following is
 /// bounded by `MAX_LINK_DEPTH`: a chain longer than that, or a cycle, fails with
-/// `InvalidArguments` rather than looping forever.
+/// `InvalidArguments` rather than looping forever. Fails with `Cancelled` once `cancellation` is
+/// cancelled, checked before each node is read and before the revision of each link is read.
 async fn resolve_listing_target(
     mut state: Arc<State>,
     mut repository: Arc<RepositoryContext>,
     mut node_id: NodeID,
+    cancellation: &CancellationCheck,
 ) -> Result<Option<(Arc<State>, Arc<RepositoryContext>, Option<NodeID>)>, ListChildrenError> {
     let mut link_depth = 0usize;
     loop {
+        cancellation.check()?;
         let Ok(node) = state.node(repository.clone(), node_id).await else {
             return Ok(None);
         };
@@ -145,6 +158,7 @@ async fn resolve_listing_target(
         link_depth += 1;
         let link = node.linked_node();
         repository = repository.to_link_context(link.repository).await;
+        cancellation.check()?;
         state = State::deserialize(repository.clone(), link.revision)
             .await
             .map_err(|error| {
@@ -176,21 +190,30 @@ async fn resolve_listing_target(
 /// as an empty directory rather than `INVALID_ARGUMENTS`; only ids resolving to
 /// a non-existent block or the reserved invalid sentinel are rejected.
 ///
-/// A failure of the tree's reads reports `INTERNAL`, and a walk the tree gave up
-/// on under load, heavy changes beside it or a store asking it to slow down,
-/// reports `SLOW_DOWN`, which a caller can retry. The header is the only
+/// A failure of the tree's reads completes with `INTERNAL`; one before the header
+/// fires reports the read's own code on the header. A walk the tree gave up on
+/// under load, heavy changes beside it or a store asking it to slow down, reports
+/// `SLOW_DOWN`, which a caller can retry. The header is the only
 /// id-carrying terminal: a failure that surfaces after a successful header has
 /// fired — a tree-block read error, or a walk given up, mid-iteration — is
 /// reported on the trailing `Complete`, which carries no `id`. Such a mid-stream
 /// failure is therefore not attributable to this call on a multiplexed
 /// transport; callers treat a non-zero `Complete` after a successful header as
 /// "the listing was truncated".
-pub async fn list_children(
+///
+/// A cancel stops the call while it waits for the handle, as a commit holds the handle alone,
+/// right before it reads the parent node and each node a link points to, right before it reads
+/// the revision a link points to, right before it starts the listing, and before it reads each
+/// next child, the end of the listing included. Stopped before the header, it reports `CANCELLED`
+/// on the header; after it, it reports no more children, a truncated listing, even when it had
+/// reported every child. Either way it fails with `Cancelled`. A read in flight runs to its end,
+/// so the reads in flight bound how long a cancel takes to stop it.
+pub fn list_children(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeListChildrenArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, list_children_impl).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, list_children_impl)
 }
 
 async fn list_children_impl(
@@ -199,7 +222,7 @@ async fn list_children_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -227,11 +250,15 @@ async fn list_children_impl(
                 return Err(invalid("parent node id is invalid"));
             }
 
-            let access = internal.access_shared().await;
+            let Ok(access) = unless_cancelled(internal.access_shared()).await else {
+                return Err(cancelled(id));
+            };
+            let cancellation = CancellationCheck::current();
             let (list_state, list_repository, list_node) = match resolve_listing_target(
                 access.state(),
                 internal.repository_context.clone(),
                 parent_id,
+                &cancellation,
             )
             .await
             {
@@ -246,12 +273,12 @@ async fn list_children_impl(
                     return Err(invalid("parent node id is unknown or not a directory"));
                 }
                 Err(error) => {
-                    let error_code = match error {
-                        ListChildrenError::InvalidArguments(_) => LoreErrorCode::InvalidArguments,
-                        ListChildrenError::SlowDown(_) => LoreErrorCode::SlowDown,
-                        ListChildrenError::Internal(_) => LoreErrorCode::Internal,
-                    };
-                    emit_begin(id, RepositoryId::default(), Hash::default(), error_code);
+                    emit_begin(
+                        id,
+                        RepositoryId::default(),
+                        Hash::default(),
+                        LoreErrorCode::from_ffi_code(error.ffi_code()),
+                    );
                     return Err(error);
                 }
             };
@@ -263,6 +290,9 @@ async fn list_children_impl(
                 return Ok(());
             };
 
+            if cancellation.check().is_err() {
+                return Err(cancelled(id));
+            }
             let mut children = match StateNodeChildrenWithNameIterator::new(
                 list_state,
                 list_repository,
@@ -276,7 +306,7 @@ async fn list_children_impl(
                         id,
                         RepositoryId::default(),
                         Hash::default(),
-                        EntryFailure::of(&error).code(),
+                        LoreErrorCode::from_ffi_code(error.ffi_code()),
                     );
                     return Err(state_failure(
                         error,
@@ -288,6 +318,7 @@ async fn list_children_impl(
             emit_begin(id, begin_repository, begin_revision, LoreErrorCode::None);
 
             loop {
+                cancellation.check()?;
                 match children.next().await {
                     Ok(Some((child_id, child_node, name))) => {
                         emit_child(id, child_id, &name, list_node, &child_node);
@@ -303,6 +334,6 @@ async fn list_children_impl(
             }
             Ok(())
         },
-    )
+    ))
     .await
 }

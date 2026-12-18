@@ -9,26 +9,28 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
-use lore_revision::event::EventError;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::event::revision_tree::LoreRevisionTreeBatchCompleteEventData;
 use lore_revision::event::revision_tree::LoreRevisionTreeMetadataSetCompleteEventData;
 use lore_revision::interface::LoreArray;
-use lore_revision::interface::LoreError;
 use lore_revision::interface::LoreMetadata;
 use lore_revision::interface::LoreString;
 use lore_revision::metadata::METADATA_MAX_SIZE;
 use lore_revision::metadata::Metadata;
 use lore_revision::metadata::MetadataType;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
+use crate::revision_tree::call::cancel_entries;
 use crate::revision_tree::call::revision_tree_call;
 use crate::revision_tree::handle::LoreRevisionTree;
 use crate::revision_tree::handle::RevisionTreeInternal;
@@ -36,7 +38,9 @@ use crate::revision_tree::handle::RevisionTreeInternal;
 /// One metadata pair to record. `value` is a typed value that carries its own
 /// kind, so there is no separate format tag and nothing to parse.
 #[repr(C)]
-#[derive(Clone, Debug, PartialEq, ValidateText, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, Debug, PartialEq, ValidateText, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 pub struct LoreRevisionTreeMetadataSetEntry {
     /// Caller-chosen id echoed back as `entry_id` on this entry's `METADATA_SET_COMPLETE`
     pub entry_id: u64,
@@ -58,7 +62,16 @@ impl Default for LoreRevisionTreeMetadataSetEntry {
 
 /// Arguments for `lore_revision_tree_metadata_set`.
 #[repr(C)]
-#[derive(Clone, Debug, Default, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(metadata_set_impl)]
 pub struct LoreRevisionTreeMetadataSetArgs {
     /// Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
@@ -72,6 +85,7 @@ pub struct LoreRevisionTreeMetadataSetArgs {
 #[error_set]
 enum MetadataSetError {
     InvalidArguments,
+    Cancelled,
 }
 
 impl MetadataSetError {
@@ -81,19 +95,6 @@ impl MetadataSetError {
         Self::from(InvalidArguments {
             reason: reason.into(),
         })
-    }
-}
-
-impl EventError for MetadataSetError {
-    fn translated(&self) -> LoreError {
-        match self {
-            MetadataSetError::InvalidArguments(_) => LoreError::InvalidArguments,
-            MetadataSetError::Internal(_) => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
     }
 }
 
@@ -112,15 +113,6 @@ fn emit_batch_complete(batch_id: u64, error_code: LoreErrorCode) {
         error_code,
     })
     .send();
-}
-
-/// The code the batch terminal reports for a finished call.
-fn batch_error_code(result: &Result<(), MetadataSetError>) -> LoreErrorCode {
-    match result {
-        Ok(()) => LoreErrorCode::None,
-        Err(MetadataSetError::InvalidArguments(_)) => LoreErrorCode::InvalidArguments,
-        Err(MetadataSetError::Internal(_)) => LoreErrorCode::Internal,
-    }
 }
 
 /// Reject the whole batch as a bad argument, attributing it to `entry_id`.
@@ -171,7 +163,7 @@ fn plan_entries(
 
         let (value, value_type) = entry.value.to_stored();
 
-        if !Metadata::can_hold(entry.key.as_str(), &value) {
+        if !Metadata::can_hold([(entry.key.as_str(), value.as_ref())]) {
             return Err(reject(
                 entry_id,
                 index,
@@ -206,9 +198,12 @@ fn apply_plan(
     for item in planned {
         let key = entries[item.entry_index].key.as_str();
         match pending.set_typed(key, &item.value, item.value_type) {
-            Ok(()) => emit_set_complete(item.entry_id, LoreErrorCode::None),
+            Ok(_) => emit_set_complete(item.entry_id, LoreErrorCode::None),
             Err(error) => {
-                emit_set_complete(item.entry_id, LoreErrorCode::Internal);
+                emit_set_complete(
+                    item.entry_id,
+                    LoreErrorCode::from_ffi_code(error.ffi_code()),
+                );
                 return Err(MetadataSetError::internal_with_context(
                     error,
                     &format!("entry {}: Metadata::set_typed", item.entry_index),
@@ -282,12 +277,16 @@ fn apply_plan(
 /// The handle is claimed even though this edits no tree: that pending buffer is
 /// what a commit clones and then empties, so an edit landing inside a commit would
 /// be recorded and dropped without ever reaching a revision.
-pub async fn metadata_set(
+///
+/// A cancel stops the call only while it waits for its claim on the handle, as a commit holds the
+/// handle alone. The call then records nothing, reports every entry cancelled and fails with
+/// `Cancelled`. Once it holds the claim, it applies the whole batch, which takes no cancel.
+pub fn metadata_set(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeMetadataSetArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_set_impl).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_set_impl)
 }
 
 /// Plan and apply one batch. Split out of the dispatcher closure so the batch
@@ -296,9 +295,6 @@ fn metadata_set_batch(
     internal: &Arc<RevisionTreeInternal>,
     args: &LoreRevisionTreeMetadataSetArgs,
 ) -> Result<(), MetadataSetError> {
-    if args.entries.is_empty() {
-        return Ok(());
-    }
     let planned = plan_entries(args.entries.as_slice())?;
     apply_plan(internal, args, planned)
 }
@@ -309,7 +305,7 @@ async fn metadata_set_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -320,11 +316,21 @@ async fn metadata_set_impl(
         },
         async move |internal: Arc<RevisionTreeInternal>, args: LoreRevisionTreeMetadataSetArgs| {
             let batch_id = args.batch_id;
-            let _access = internal.access_shared().await;
-            let result = metadata_set_batch(&internal, &args);
-            emit_batch_complete(batch_id, batch_error_code(&result));
+            let result = if args.entries.is_empty() {
+                Ok(())
+            } else {
+                match unless_cancelled(internal.access_shared()).await {
+                    Ok(_access) => metadata_set_batch(&internal, &args),
+                    Err(Cancelled) => Err(cancel_entries(
+                        args.entries.as_slice(),
+                        |entry, code| emit_set_complete(entry.entry_id, code),
+                        "metadata sets",
+                    )),
+                }
+            };
+            emit_batch_complete(batch_id, LoreErrorCode::of(&result));
             result
         },
-    )
+    ))
     .await
 }

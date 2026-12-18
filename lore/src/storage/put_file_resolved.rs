@@ -19,6 +19,8 @@
 //!   `lore_storage_put_resolved`.
 //! - otherwise: `write_resolved_from_file`, and the stored address is reported in
 //!   `PUT_ITEM_COMPLETE`.
+//! - a cancel before the next fragment of a file larger than one → `CANCELLED`; the fragments
+//!   stored stay, no list naming them is stored, and `key` keeps the mapping it had.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -34,6 +36,7 @@ use lore_storage::StorageError;
 use lore_storage::options::WriteOptions;
 use lore_storage::write::write_resolved_from_file;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -42,10 +45,19 @@ use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One `put_file_resolved` item — the file to store and the mutable key to publish it under.
 #[repr(C)]
-#[derive(Clone, PartialEq, Default, ValidateText, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    PartialEq,
+    Default,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 pub struct LoreStoragePutFileResolvedItem {
     /// Caller-chosen id echoed back in `PUT_ITEM_COMPLETE`
     pub id: u64,
@@ -65,10 +77,38 @@ pub struct LoreStoragePutFileResolvedItem {
     /// Tag the fragments with `PayloadLocalCachePriority` so future remote reads always cache them
     /// locally
     pub local_cache: u8,
+    /// Ask the remote whether it already holds each fragment at its exact address before
+    /// compressing and uploading it, and upload none it holds. With `local_cache`, a fragment the
+    /// remote holds is still compressed for the local copy, and only its upload is spared. Costs a
+    /// round trip per fragment the local store does not know as stored remotely. A fragment it
+    /// knows under another context the remote holds is copied from there first, and asked about
+    /// only if the remote refuses the copy. Takes effect only where `remote_write` does. The field
+    /// sits in what was padding, so zero the whole item with `memset`, or give it static storage,
+    /// before setting its fields: a non-zero padding byte from a caller built against an older
+    /// header turns the query on
+    pub remote_query: u8,
+    /// Store each hole of the file as a hole in the fragment list rather than reading it, as
+    /// `lore_storage_put_file` does. The field sits in what was padding, after `remote_query`, so
+    /// zero the whole item before setting its fields, as for `remote_query`
+    pub skip_holes: u8,
     /// Leaf fragment size cap for large files; `0` lets the writer choose. Ignored for files under
     /// `FRAGMENT_SIZE_THRESHOLD`
     pub fixed_size_chunk: u64,
 }
+
+// Lock the C ABI layout of `LoreStoragePutFileResolvedItem` on a 64-bit target. `remote_query` and
+// `skip_holes` sit in the padding after `local_cache`, so a caller built against a header without
+// them passes an item of the same size, with `fixed_size_chunk` at the same offset.
+const _: () = assert!(std::mem::size_of::<LoreStoragePutFileResolvedItem>() == 104);
+const _: () = assert!(std::mem::offset_of!(LoreStoragePutFileResolvedItem, fixed_size_chunk) == 96);
+const _: () = assert!(
+    std::mem::offset_of!(LoreStoragePutFileResolvedItem, remote_query)
+        == std::mem::offset_of!(LoreStoragePutFileResolvedItem, local_cache) + 1
+);
+const _: () = assert!(
+    std::mem::offset_of!(LoreStoragePutFileResolvedItem, skip_holes)
+        == std::mem::offset_of!(LoreStoragePutFileResolvedItem, remote_query) + 1
+);
 
 impl core::fmt::Debug for LoreStoragePutFileResolvedItem {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -76,7 +116,9 @@ impl core::fmt::Debug for LoreStoragePutFileResolvedItem {
             .field("id", &self.id)
             .field("path", &self.path.as_str())
             .field("remote_write", &self.remote_write)
+            .field("remote_query", &self.remote_query)
             .field("local_cache", &self.local_cache)
+            .field("skip_holes", &self.skip_holes)
             .field("fixed_size_chunk", &self.fixed_size_chunk)
             .finish()
     }
@@ -84,7 +126,16 @@ impl core::fmt::Debug for LoreStoragePutFileResolvedItem {
 
 /// Arguments for `lore_storage_put_file_resolved`.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(put_file_resolved_local)]
 pub struct LoreStoragePutFileResolvedArgs {
     /// Open storage handle
@@ -94,12 +145,12 @@ pub struct LoreStoragePutFileResolvedArgs {
 }
 
 /// Store one or more files and publish a mutable key naming each.
-pub async fn put_file_resolved(
+pub fn put_file_resolved(
     globals: LoreGlobalArgs,
     args: LoreStoragePutFileResolvedArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, put_file_resolved_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, put_file_resolved_local)
 }
 
 async fn put_file_resolved_local(
@@ -109,7 +160,8 @@ async fn put_file_resolved_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    let stats = globals.stats();
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -123,17 +175,23 @@ async fn put_file_resolved_local(
             let effective = store.effective_flags(per_call)?;
             let mut reuse = crate::storage::store::SessionReuse::default();
 
-            crate::storage::fan_out_items!(items, "put_file_resolved", |item| {
-                let session = reuse.session_for(
-                    &store,
-                    item.partition,
-                    item.remote_write != 0 && !effective.no_remote,
-                );
-                let store = store.clone();
-                async move { put_file_resolved_item(store, &item, session).await }
-            })
+            crate::storage::fan_out_items!(
+                items,
+                "put_file_resolved",
+                stats = stats,
+                |item| {
+                    let session = reuse.session_for(
+                        &store,
+                        item.partition,
+                        item.remote_write != 0 && !effective.no_remote,
+                    );
+                    let store = store.clone();
+                    async move { put_file_resolved_item(store, &item, session).await }
+                },
+                unstarted = |item| PutItemOutcome::emit(item.id, Err(unstarted_item())),
+            )
         },
-    )
+    ))
     .await
 }
 
@@ -171,6 +229,12 @@ async fn resolve_put_file_resolved_item(
     }
     if item.local_cache != 0 {
         write_options = write_options.with_local_cache_priority();
+    }
+    if item.remote_query != 0 {
+        write_options = write_options.with_remote_query();
+    }
+    if item.skip_holes != 0 {
+        write_options = write_options.with_skip_holes();
     }
 
     write_resolved_from_file(

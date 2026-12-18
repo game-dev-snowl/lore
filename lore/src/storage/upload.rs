@@ -13,6 +13,7 @@
 //! - Local payload missing → `ADDRESS_NOT_FOUND`.
 //! - Otherwise: load payload from local, then `store_fragment(.., remote_session=Some(..))`
 //!   which uploads the bytes and sets `PayloadStoredDurable` on the local entry on success.
+//! - An upload the remote does not take → `INTERNAL`.
 
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
+use lore_revision::event::LoreErrorDetail;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
 use lore_revision::store::event::LoreStorageUploadItemCompleteEventData;
@@ -33,19 +35,28 @@ use lore_storage::read::load_fragment;
 use lore_storage::store_types::StoreMatch;
 use lore_storage::write::store_fragment;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
 use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
-use crate::storage::item_detail;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One upload item — the `(partition, address)` of locally-stored content to push to remote.
 #[repr(C)]
 #[derive(
-    Copy, Clone, Default, Debug, PartialEq, ValidateText, bitcode::Encode, bitcode::Decode,
+    Copy,
+    Clone,
+    Default,
+    Debug,
+    PartialEq,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
 )]
 pub struct LoreStorageUploadItem {
     /// Caller-chosen id echoed back in `UPLOAD_ITEM_COMPLETE`
@@ -58,7 +69,16 @@ pub struct LoreStorageUploadItem {
 
 /// Arguments for `lore_storage_upload`.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(upload_local)]
 pub struct LoreStorageUploadArgs {
     /// Open storage handle; must have been opened with `remote_config`
@@ -68,12 +88,12 @@ pub struct LoreStorageUploadArgs {
 }
 
 /// Push one or more `(partition, address)` entries to the remote store.
-pub async fn upload(
+pub fn upload(
     globals: LoreGlobalArgs,
     args: LoreStorageUploadArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, upload_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, upload_local)
 }
 
 async fn upload_local(
@@ -83,7 +103,8 @@ async fn upload_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    let stats = globals.stats();
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -110,16 +131,23 @@ async fn upload_local(
 
             let mut reuse = crate::storage::store::SessionReuse::default();
 
-            crate::storage::fan_out_items!(items, "upload", |item| {
-                let session = reuse.session_for(&store, item.partition, true);
-                let store = store.clone();
-                async move { upload_item(store, &item, session).await }
-            })
+            crate::storage::fan_out_items!(
+                items,
+                "upload",
+                stats = stats,
+                |item| {
+                    let session = reuse.session_for(&store, item.partition, true);
+                    let store = store.clone();
+                    async move { upload_item(store, &item, session).await }
+                },
+                unstarted = |item| emit_complete(item, 0, Err(unstarted_item())),
+            )
         },
-    )
+    ))
     .await
 }
 
+/// Uploads `item` and sends its terminal event.
 async fn upload_item(
     store: Arc<StoreInternal>,
     item: &LoreStorageUploadItem,
@@ -191,7 +219,16 @@ async fn upload_item(
         permit,
     )
     .await
-    .map(|_| ());
+    .and_then(|stored| {
+        if stored.stored_durable {
+            Ok(())
+        } else {
+            Err(StorageError::internal(format!(
+                "the remote did not take {} in partition {}",
+                item.address, item.partition
+            )))
+        }
+    });
     emit_complete(item, 0, stored)
 }
 
@@ -210,7 +247,7 @@ fn emit_complete(
         id: item.id,
         address,
         already_durable,
-        error: item_detail(&result),
+        error: LoreErrorDetail::from_result(&result),
     })
     .send();
     result

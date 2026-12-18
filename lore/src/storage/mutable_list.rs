@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use futures::StreamExt;
 use lore_base::error::InvalidArguments;
 use lore_base::types::Hash;
 use lore_base::types::KeyType;
@@ -17,24 +18,36 @@ use lore_base::types::Partition;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
+use lore_revision::event::LoreErrorDetail;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
 use lore_revision::store::event::LoreStorageMutableListEntryEventData;
 use lore_revision::store::event::LoreStorageMutableListItemCompleteEventData;
+use lore_storage::ReadConsistency;
 use lore_storage::StorageError;
+use lore_storage::StoreError;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
 use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
-use crate::storage::item_detail;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One `mutable_list` item — the `(partition, key_type)` to list.
 #[repr(C)]
 #[derive(
-    Copy, Clone, Default, Debug, PartialEq, ValidateText, bitcode::Encode, bitcode::Decode,
+    Copy,
+    Clone,
+    Default,
+    Debug,
+    PartialEq,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
 )]
 pub struct LoreStorageMutableListItem {
     /// Caller-chosen id echoed back on every entry and the terminal event
@@ -47,7 +60,16 @@ pub struct LoreStorageMutableListItem {
 
 /// Arguments for `lore_storage_mutable_list`.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(mutable_list_local)]
 pub struct LoreStorageMutableListArgs {
     /// Open storage handle
@@ -57,12 +79,12 @@ pub struct LoreStorageMutableListArgs {
 }
 
 /// List one or more partitions' mutable key-value pairs.
-pub async fn mutable_list(
+pub fn mutable_list(
     globals: LoreGlobalArgs,
     args: LoreStorageMutableListArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, mutable_list_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, mutable_list_local)
 }
 
 async fn mutable_list_local(
@@ -72,7 +94,7 @@ async fn mutable_list_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -91,12 +113,17 @@ async fn mutable_list_local(
                     reason: "mutable_list is only supported on the local store".into(),
                 }));
             }
-            crate::storage::fan_out_items!(items, "mutable_list", |item| {
-                let store = store.clone();
-                async move { list_item(store, &item).await }
-            })
+            crate::storage::fan_out_items!(
+                items,
+                "mutable_list",
+                |item| {
+                    let store = store.clone();
+                    async move { list_item(store, &item).await }
+                },
+                unstarted = |item| emit_complete(item, Err(unstarted_item())),
+            )
         },
-    )
+    ))
     .await
 }
 
@@ -106,21 +133,22 @@ async fn list_item(
     store: Arc<StoreInternal>,
     item: &LoreStorageMutableListItem,
 ) -> Result<(), StorageError> {
-    match store
-        .mutable
-        .clone()
-        .list(item.partition, item.key_type)
-        .await
-    {
-        Ok(stream) => {
-            let mut receiver = stream.channel();
-            while let Some((key, value)) = receiver.recv().await {
-                emit_entry(item, key, value);
-            }
-            emit_complete(item, Ok(()))
+    let listed: Result<(), StoreError> = async {
+        let mut stream = store
+            .mutable
+            .clone()
+            .list(item.partition, item.key_type, ReadConsistency::Strong)
+            .await?;
+        loop {
+            let Some(pair) = stream.next().await else {
+                return Ok(());
+            };
+            let (key, value) = pair?;
+            emit_entry(item, key, value);
         }
-        Err(err) => emit_complete(item, Err(err).forward("listing mutable keys")),
     }
+    .await;
+    emit_complete(item, listed.forward("listing mutable keys"))
 }
 
 fn emit_entry(item: &LoreStorageMutableListItem, key: Hash, value: Hash) {
@@ -139,7 +167,7 @@ fn emit_complete(
 ) -> Result<(), StorageError> {
     LoreEvent::StorageMutableListItemComplete(LoreStorageMutableListItemCompleteEventData {
         id: item.id,
-        error: item_detail(&result),
+        error: LoreErrorDetail::from_result(&result),
     })
     .send();
     result

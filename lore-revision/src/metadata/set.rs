@@ -10,6 +10,7 @@ use tokio::task::JoinSet;
 use zerocopy::IntoBytes;
 
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::errors::Disconnected;
 use crate::errors::FileNotFound;
 use crate::errors::InvalidArguments;
@@ -43,6 +44,7 @@ use crate::state::State;
 
 #[error_set]
 pub enum SetError {
+    Cancelled,
     InvalidArguments,
     NodeNotFound,
     LinkNotFound,
@@ -61,20 +63,6 @@ pub enum SetError {
     NotAuthorized,
     NotSupported,
     FileNotFound,
-}
-
-impl event::EventError for SetError {
-    fn translated(&self) -> crate::interface::LoreError {
-        match self {
-            SetError::InvalidArguments(_) => crate::interface::LoreError::InvalidArguments,
-            SetError::Disconnected(_) => crate::interface::LoreError::Connection,
-            _ => crate::interface::LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 pub(crate) async fn set_revision(
@@ -105,9 +93,10 @@ pub(crate) async fn set_revision(
         .flatten()
         .unwrap_or(current_revision);
 
-    let state = state::State::deserialize(repository.clone(), staged_revision)
-        .await
-        .forward_any::<SetError>("Failed to deserialize state")?;
+    let state =
+        state::State::deserialize_staged(repository.clone(), staged_revision, current_revision)
+            .await
+            .forward_any::<SetError>("Failed to deserialize state")?;
 
     let metadata_hash = if current_revision == staged_revision {
         Hash::default()
@@ -329,9 +318,10 @@ pub async fn set_file(
         .flatten()
         .unwrap_or(current_revision);
 
-    let state = state::State::deserialize(repository.clone(), staged_revision)
-        .await
-        .forward_any::<SetError>("Failed to deserialize state")?;
+    let state =
+        state::State::deserialize_staged(repository.clone(), staged_revision, current_revision)
+            .await
+            .forward_any::<SetError>("Failed to deserialize state")?;
 
     let addresses = binary_payload_addresses(&repository, values, formats).await?;
 

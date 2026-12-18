@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic;
 
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait;
 use lore_storage::FlushOptions;
 use lore_storage::Hash;
 use lore_storage::Partition;
+use lore_storage::ReadConsistency;
 use lore_storage::immutable_store::ImmutableStore;
 use lore_storage::local::immutable_store::format_bucket_path;
 use lore_storage::local::mutable_store::*;
@@ -185,6 +187,70 @@ async fn store_keys(store: &Arc<LocalMutableStore>, partition: Partition, count:
     keys
 }
 
+/// A lookup in a store reopened from disk loads the key's bucket, an index load, at top priority on
+/// the syscall pool, both under no scope and inside a high-priority one, as the immutable store
+/// loads its buckets. Its other reads take a read's high priority.
+#[tokio::test]
+async fn a_bucket_load_queues_at_top_priority_under_any_scope() {
+    use lore_io::pool::scope::Priority;
+    use lore_storage::mutable_store::MutableStore;
+
+    for scoped in [false, true] {
+        let dir = lore_base::test_util::TempDir::new("ms_index_priority_");
+        let settings = || MutableStoreSettings {
+            flush_delay_seconds: 3600,
+            ..client_settings()
+        };
+        let key = {
+            let store = Arc::new(
+                LocalMutableStore::new(
+                    Some(dir.path()),
+                    settings(),
+                    make_in_memory_immutable().await,
+                )
+                .await
+                .expect("store opens"),
+            );
+            let key = store_keys(&store, Partition::default(), 1).await[0];
+            let dyn_store: Arc<dyn MutableStore> = store;
+            dyn_store
+                .flush(FlushOptions::default())
+                .await
+                .expect("the flush");
+            key
+        };
+        let store: Arc<dyn MutableStore> = Arc::new(
+            LocalMutableStore::new(
+                Some(dir.path()),
+                settings(),
+                make_in_memory_immutable().await,
+            )
+            .await
+            .expect("store reopens"),
+        );
+        let before = lore_io::pool::queued_on_this_thread();
+
+        let load = store.load(Partition::default(), key, KeyType::BranchMetadata);
+        let loaded = if scoped {
+            lore_io::high_priority(load).await
+        } else {
+            load.await
+        };
+
+        assert_eq!(loaded.expect("the key loads"), Hash::from_u64(1));
+        let reads = lore_io::pool::queued_on_this_thread().since(before).reads;
+        assert!(
+            reads[Priority::Top.index()] >= 1,
+            "scoped {scoped}: the bucket load queued no read at top, {reads:?}"
+        );
+        assert_eq!(
+            reads[Priority::Normal.index()],
+            0,
+            "scoped {scoped}: a read at normal, {reads:?}"
+        );
+    }
+}
+
 /// Run the background timer's flush for every group's bucket 0, and nothing else. At level 1
 /// that is the only addressable bucket.
 async fn run_delayed_flush(store: &Arc<LocalMutableStore>) {
@@ -344,7 +410,11 @@ async fn a_list_that_cannot_read_a_bucket_fails() {
     };
     let listing: Arc<dyn MutableStore> = store(dir.path().to_path_buf()).await;
     let listed = listing
-        .list(Partition::default(), KeyType::BranchMetadata)
+        .list(
+            Partition::default(),
+            KeyType::BranchMetadata,
+            ReadConsistency::Strong,
+        )
         .await
         .expect("lists")
         .collect::<Vec<_>>()
@@ -363,7 +433,11 @@ async fn a_list_that_cannot_read_a_bucket_fails() {
     let listing: Arc<dyn MutableStore> = reopened;
     assert!(
         listing
-            .list(Partition::default(), KeyType::BranchMetadata)
+            .list(
+                Partition::default(),
+                KeyType::BranchMetadata,
+                ReadConsistency::Strong
+            )
             .await
             .is_err(),
         "a list that could not read a bucket handed back a stream leaving its keys out"
@@ -414,7 +488,11 @@ async fn start_listing(
     let listing: Arc<dyn MutableStore> = store.clone();
     let mut listing = lore_base::lore_spawn!(async move {
         listing
-            .list(Partition::default(), KeyType::BranchMetadata)
+            .list(
+                Partition::default(),
+                KeyType::BranchMetadata,
+                ReadConsistency::Strong,
+            )
             .await
     });
     assert!(
@@ -523,7 +601,11 @@ async fn a_list_leaves_out_no_key_a_fan_out_moves() {
         .collect();
     let stream = store
         .clone()
-        .list(Partition::default(), KeyType::BranchMetadata)
+        .list(
+            Partition::default(),
+            KeyType::BranchMetadata,
+            ReadConsistency::Strong,
+        )
         .await
         .expect("lists");
     for pause in &sending {
@@ -603,7 +685,11 @@ async fn a_list_leaves_out_no_key_a_fan_out_moves_while_it_walks() {
     let walking = lore_storage::test_util::pause_at(PausePoint::Walking);
     let stream = store
         .clone()
-        .list(Partition::default(), KeyType::BranchMetadata)
+        .list(
+            Partition::default(),
+            KeyType::BranchMetadata,
+            ReadConsistency::Strong,
+        )
         .await
         .expect("lists");
     walking.reached.notified().await;
@@ -632,8 +718,14 @@ async fn a_list_leaves_out_no_key_a_fan_out_moves_while_it_walks() {
 
 /// The keys `stream` sends, sorted.
 async fn listed_keys(stream: lore_storage::store_types::KeyValueStream) -> Vec<Hash> {
-    use futures::StreamExt;
-    sorted_keys(stream.map(|(key, _)| key).collect::<Vec<_>>().await)
+    use futures::TryStreamExt;
+    sorted_keys(
+        stream
+            .map_ok(|(key, _)| key)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("the listing ends without an error"),
+    )
 }
 
 /// `keys`, typed as branch metadata as the store keeps them, sorted.
@@ -697,7 +789,11 @@ async fn a_list_whose_stream_is_unread_holds_back_no_flush() {
 
     let stream = store
         .clone()
-        .list(Partition::default(), KeyType::BranchMetadata)
+        .list(
+            Partition::default(),
+            KeyType::BranchMetadata,
+            ReadConsistency::Strong,
+        )
         .await
         .expect("lists");
     tokio::time::timeout(
@@ -2265,6 +2361,77 @@ async fn a_store_joins_only_a_claim_it_already_holds() {
     assert!(!lock.is_held());
 }
 
+/// **A cancel stops a store opening while it waits for the flock another process holds**, and the
+/// store then opens as before.
+#[tokio::test]
+async fn a_cancel_stops_an_opening_claim_waiting_for_the_flock() {
+    use lore_base::fs::lock::FSLock;
+
+    let dir = lore_base::test_util::TempDir::new("ms_cancel_open_");
+    let directory = dir.to_path_buf().join("mutable");
+    std::fs::create_dir_all(&directory).unwrap();
+    let elsewhere = FSLock::acquire_exact_path(&directory.join("lock"))
+        .await
+        .expect("another process takes the flock");
+
+    let immutable = make_in_memory_immutable().await;
+    let (opened, sites) = cancelled_at_its_first_wait(LocalMutableStore::new(
+        Some(dir.to_path_buf()),
+        MutableStoreSettings::default(),
+        immutable.clone(),
+    ))
+    .await;
+    assert!(matches!(opened, Err(LocalMutableStoreError::Cancelled(_))));
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),
+        "{sites:?}"
+    );
+
+    drop(elsewhere);
+    assert!(
+        LocalMutableStore::new(
+            Some(dir.to_path_buf()),
+            MutableStoreSettings::default(),
+            immutable,
+        )
+        .await
+        .is_ok()
+    );
+}
+
+/// **A cancel stops a span claim waiting for the flock another process holds**, and the span is
+/// then claimed as before.
+#[tokio::test]
+async fn a_cancel_stops_a_span_claim_waiting_for_the_flock() {
+    use lore_base::fs::lock::FSLock;
+    use lore_storage::immutable_store::StoreError;
+    use lore_storage::mutable_store::MutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("ms_cancel_span_");
+    let store = Arc::new(
+        LocalMutableStore::new(
+            Some(dir.to_path_buf()),
+            MutableStoreSettings::default(),
+            make_in_memory_immutable().await,
+        )
+        .await
+        .unwrap(),
+    );
+    let elsewhere = FSLock::acquire_exact_path(&dir.to_path_buf().join("mutable").join("lock"))
+        .await
+        .expect("another process takes the flock");
+
+    let (claimed, sites) = cancelled_at_its_first_wait(store.clone().hold_for_command()).await;
+    assert!(matches!(claimed, Err(StoreError::Cancelled(_))));
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),
+        "{sites:?}"
+    );
+
+    drop(elsewhere);
+    assert!(store.clone().hold_for_command().await.unwrap().is_some());
+}
+
 /// **A store reloads at its first claim after its flock was released, although the epoch is
 /// unchanged, unless it reuses its state across holds.** The claim records whether it reloaded.
 #[tokio::test]
@@ -2491,9 +2658,11 @@ async fn a_listing_keeps_the_store_claimed_while_it_reads() {
     let listing = lore_storage::test_util::pause_at(lore_storage::test_util::PausePoint::Listing);
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        store
-            .clone()
-            .list(Partition::default(), KeyType::BranchMetadata),
+        store.clone().list(
+            Partition::default(),
+            KeyType::BranchMetadata,
+            ReadConsistency::Strong,
+        ),
     )
     .await
     .expect("a listing hands its stream back while its producers wait")
@@ -2539,9 +2708,11 @@ async fn a_listing_keeps_the_store_claimed_past_the_span_it_started_in() {
     let listing = lore_storage::test_util::pause_at(lore_storage::test_util::PausePoint::Listing);
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        store
-            .clone()
-            .list(Partition::default(), KeyType::BranchMetadata),
+        store.clone().list(
+            Partition::default(),
+            KeyType::BranchMetadata,
+            ReadConsistency::Strong,
+        ),
     )
     .await
     .expect("a listing hands its stream back while its producers wait")
@@ -2794,7 +2965,11 @@ async fn an_untyped_listing_takes_no_claim() {
 
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        store.clone().list(Partition::default(), KeyType::Untyped),
+        store.clone().list(
+            Partition::default(),
+            KeyType::Untyped,
+            ReadConsistency::Strong,
+        ),
     )
     .await
     .expect("an untyped listing does not wait for the store")
@@ -3093,8 +3268,7 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
 
         // Phase 1: insert one Instance and one BranchMetadata in the same bucket and
         // verify list(Instance) finds the Instance. The simple two-entry shape is the
-        // original failing case from the test_background_prune_during_clone smoke
-        // flake.
+        // original failing case, which a listing of instances after a clone hit.
         let d1_inst1 = 0u8;
         let d1_meta = if stride >= 2 { 1u8 } else { 0u8 };
 
@@ -3124,12 +3298,12 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
 
         let mut stream = store
             .clone()
-            .list(partition, KeyType::Instance)
+            .list(partition, KeyType::Instance, ReadConsistency::Strong)
             .await
             .unwrap();
         let mut found_phase1: Vec<(Hash, Hash)> = Vec::new();
         while let Some(item) = stream.next().await {
-            found_phase1.push(item);
+            found_phase1.push(item.unwrap());
         }
         assert_eq!(
             found_phase1.len(),
@@ -3208,12 +3382,12 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
         // filler entries scattered through the bucket.
         let mut stream = store
             .clone()
-            .list(partition, KeyType::Instance)
+            .list(partition, KeyType::Instance, ReadConsistency::Strong)
             .await
             .unwrap();
         let mut found_phase3: Vec<Hash> = Vec::new();
-        while let Some((_k, v)) = stream.next().await {
-            found_phase3.push(v);
+        while let Some(item) = stream.next().await {
+            found_phase3.push(item.unwrap().1);
         }
         found_phase3.sort();
         let mut expected = vec![v_inst1, v_inst2, v_inst3];
@@ -3267,12 +3441,12 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
 
             let mut stream = store
                 .clone()
-                .list(partition, KeyType::Instance)
+                .list(partition, KeyType::Instance, ReadConsistency::Strong)
                 .await
                 .unwrap();
             let mut found_phase4: Vec<Hash> = Vec::new();
-            while let Some((_k, v)) = stream.next().await {
-                found_phase4.push(v);
+            while let Some(item) = stream.next().await {
+                found_phase4.push(item.unwrap().1);
             }
             found_phase4.sort();
             let mut expected = vec![v_inst1, v_inst2, v_inst3];
@@ -3286,5 +3460,102 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
                 expected.len()
             );
         }
+    }
+}
+
+mod flush_delayed {
+    use super::*;
+
+    /// Whether any bucket of the group is flagged for its delayed flush.
+    fn flagged(store: &LocalMutableStore, group_index: usize) -> bool {
+        store.group[group_index]
+            .dirty
+            .iter()
+            .any(|flag| flag.load(atomic::Ordering::Relaxed))
+    }
+
+    /// Stores a key in groups 0 and 1 of a store with `max_parallel_background_flushes` set to
+    /// `cap`, then runs group 0's delayed flush with its flush lock held, so that it is admitted and
+    /// cannot finish, and starts group 1's. Returns the store, the held lock and the two flushes.
+    async fn second_flush_behind_a_stuck_first(
+        dir: &lore_base::test_util::TempDir,
+        cap: Option<std::num::NonZeroUsize>,
+    ) -> (
+        Arc<LocalMutableStore>,
+        tokio::sync::OwnedMutexGuard<()>,
+        [tokio::task::JoinHandle<()>; 2],
+    ) {
+        let store = Arc::new(
+            LocalMutableStore::new(
+                Some(dir.path()),
+                MutableStoreSettings {
+                    flush_delay_seconds: 3600,
+                    max_parallel_background_flushes: cap,
+                    ..client_settings()
+                },
+                make_in_memory_immutable().await,
+            )
+            .await
+            .expect("store opens"),
+        );
+        store_keys(&store, Partition::default(), 2).await;
+        assert!(
+            flagged(&store, 0) && flagged(&store, 1),
+            "both groups await a flush"
+        );
+        let stuck = store.group[0].flush_lock.clone().lock_owned().await;
+
+        let first = lore_base::lore_spawn!(LocalMutableStore::flush_delayed(
+            Arc::downgrade(&store),
+            0,
+            0
+        ));
+        // The first flush runs until it waits on the held lock, admitted by then.
+        tokio::task::yield_now().await;
+        let second = lore_base::lore_spawn!(LocalMutableStore::flush_delayed(
+            Arc::downgrade(&store),
+            1,
+            0
+        ));
+        (store, stuck, [first, second])
+    }
+
+    /// **A store capped at one delayed group flush in flight starts the next group's flush only
+    /// once the running one ends.**
+    #[tokio::test]
+    async fn a_cap_of_one_holds_the_next_group_until_the_running_flush_ends() {
+        let dir = lore_base::test_util::TempDir::new("ms_flush_cap_one_");
+        let (store, stuck, [first, second]) =
+            second_flush_behind_a_stuck_first(&dir, std::num::NonZeroUsize::new(1)).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(flagged(&store, 1), "group 1 waits behind group 0");
+
+        drop(stuck);
+        first.await.expect("group 0's flush runs to its end");
+        second.await.expect("group 1's flush runs to its end");
+        assert!(!flagged(&store, 0), "group 0 is written");
+        assert!(
+            !flagged(&store, 1),
+            "group 1 is written once group 0's flush ends"
+        );
+    }
+
+    /// **A store with no cap runs every due group's delayed flush at once**, so one held up does
+    /// not hold up another.
+    #[tokio::test]
+    async fn no_cap_lets_the_next_group_flush_past_a_running_one() {
+        let dir = lore_base::test_util::TempDir::new("ms_flush_no_cap_");
+        let (store, stuck, [first, second]) = second_flush_behind_a_stuck_first(&dir, None).await;
+
+        second.await.expect("group 1's flush runs to its end");
+        assert!(
+            !flagged(&store, 1),
+            "group 1 is written while group 0's flush is held"
+        );
+        assert!(flagged(&store, 0), "group 0's flush is still held");
+
+        drop(stuck);
+        first.await.expect("group 0's flush runs to its end");
     }
 }

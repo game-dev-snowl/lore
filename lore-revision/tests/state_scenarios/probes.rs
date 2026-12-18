@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT
 //! The hooks the stress suite reads and drives: the lock probe naming the holders of a block found
 //! held, and the scheduler failing a run on it; each accessor's touch, once it holds its lock; the
-//! assertion that no task parks holding a block guard or an owned hold (C13); a State's ordinal and
-//! its count of live blocks; the lowered retry bound at each of its sites; the restore's lock point
-//! and the rename's window; the walks' points; and the wait marks, each from where its wait begins
-//! to where it ends.
+//! assertion that no task parks holding a block guard or an owned hold (the contract's Locks); a
+//! State's ordinal and its count of live blocks; the lowered retry bound at each of its sites; the
+//! restore's lock point and the rename's window; the walks' points; and the wait marks, each from
+//! where its wait begins to where it ends.
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -506,11 +506,11 @@ async fn chain_attempts_run_out_at_the_bound_their_state_sets() {
     .await;
 }
 
-/// The nodes of the probes' tree an accessor reads: a directory and a file in it.
+/// The nodes of the probes' tree an accessor reads: a directory, by its slot, and a file in it.
 #[derive(Clone, Copy)]
 struct Nodes {
     dir: usize,
-    file: usize,
+    file: NodeID,
 }
 
 /// A block of `d/f` with its names, a State made before the tree's so that the tree's names its
@@ -529,7 +529,7 @@ fn probed_block(runtime: &tokio::runtime::Runtime) -> (Tree, Arc<NodeBlock>, Nod
         assert_eq!(NodeBlock::index(tree.id("d/f")), 0);
         let nodes = Nodes {
             dir: Node::index(tree.id("d")),
-            file: Node::index(tree.id("d/f")),
+            file: tree.id("d/f"),
         };
         (tree, block, nodes)
     })
@@ -599,7 +599,7 @@ fn each_accessor_touches_its_block_as_it_takes_its_lock() {
         (
             "node",
             |block, nodes| {
-                let _ = block.node(nodes.file);
+                let _ = block.node(Node::index(nodes.file));
             },
             &[false],
         ),
@@ -1050,10 +1050,10 @@ struct NameHeld {
     writing: AtomicBool,
 }
 
-/// A task that holds a name across an await that is no scheduling point, against C13, keeps a
-/// task the scheduler runs meanwhile from the name's block: the scheduler fails the run there, as
-/// the deadlock it is on the run's one thread, naming the block by its State's ordinal and the
-/// holder by its task.
+/// A task that holds a name across an await that is no scheduling point, against the contract's
+/// Locks, keeps a task the scheduler runs meanwhile from the name's block: the scheduler fails the
+/// run there, as the deadlock it is on the run's one thread, naming the block by its State's
+/// ordinal and the holder by its task.
 #[test]
 fn a_task_finding_a_block_held_fails_the_run() {
     let holds_a_name: Op<NameHeld> = Box::new(|context: Arc<NameHeld>| {
@@ -1065,7 +1065,7 @@ fn a_task_finding_a_block_held_fails_the_run() {
                 .block_with_nametable(tree.repository.clone(), NodeBlock::index(f))
                 .await
                 .expect("the block with its names");
-            let name = block.node_name_ref(Node::index(f)).expect("the name");
+            let name = block.node_name_ref(f).expect("the name");
             // Yields, which is no scheduling point, until the writer has begun.
             for _ in 0..1_000_000 {
                 if context.writing.load(Ordering::Relaxed) {
@@ -1117,9 +1117,9 @@ fn a_task_finding_a_block_held_fails_the_run() {
 }
 
 /// A task reaching a scheduling point holding a block's borrowed guard is caught there, before
-/// it can keep every other task from the block (C13); so is one at a walk's point, where the
-/// scheduler parks walks, and a thread in a window. Blocks of two States lock in order each by its
-/// own State.
+/// it can keep every other task from the block (the contract's Locks); so is one at a walk's point,
+/// where the scheduler parks walks, and a thread in a window. Blocks of two States lock in order
+/// each by its own State.
 #[test]
 fn a_task_parking_holding_a_block_guard_is_caught() {
     let runtime = current_thread();
@@ -1183,8 +1183,8 @@ fn a_wait_ends_where_it_began() {
 }
 
 /// A task reaching a scheduling point holding an owned hold, a name, a node's name or an owned
-/// reader, is caught there too (C13); a save's, its upgradable read or its image, which a save
-/// keeps across its store writes, is not counted.
+/// reader, is caught there too (the contract's Locks); a save's, its upgradable read or its image,
+/// which a save keeps across its store writes, is not counted.
 #[test]
 fn a_task_parking_holding_an_owned_hold_is_caught_and_a_save_is_not() {
     let runtime = current_thread();

@@ -10,6 +10,7 @@ use lore_proto::BranchListResponse;
 use lore_revision::branch;
 use lore_revision::branch::BranchLatestStatus;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::allow_all_repositories;
 use lore_server::grpc::get_write_token;
 use lore_server::grpc::handlers::branch_list::*;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
@@ -29,6 +30,7 @@ async fn test_handle() {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 repository.into(),
+                allow_all_repositories(),
             ));
             let write_token = get_write_token();
             // Create the main branch (without parent)
@@ -164,6 +166,7 @@ async fn test_handle_no_branches() {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 repository.into(),
+                allow_all_repositories(),
             ));
             let mut request = Request::new(BranchListRequest {});
             request.metadata_mut().insert_bin(
@@ -203,6 +206,7 @@ async fn default_name_after_a_listing(remap: Remap) -> (Context, Context, Option
             immutable_store.clone(),
             mutable_store.clone(),
             repository.into(),
+            allow_all_repositories(),
         ));
         let write_token = get_write_token();
         let create = |name: &'static str| {
@@ -288,4 +292,53 @@ async fn default_branch_repair_replaces_a_stale_mapping() {
         let (main, _remapped, after) = default_name_after_a_listing(remap).await;
         assert_eq!(after, Some(main), "{remap:?}");
     }
+}
+
+/// A listing of the branches that the store gives up part way, throttled, ends the call with
+/// `RESOURCE_EXHAUSTED` rather than answering the branches listed before it.
+#[tokio::test]
+async fn a_listing_that_gives_up_ends_the_call() {
+    let repository = random::<Context>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    LORE_CONTEXT
+        .scope(execution.clone(), async move {
+            let context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository.into(),
+                allow_all_repositories(),
+            ));
+            lore_revision::branch::create(
+                context.clone(),
+                &get_write_token(),
+                Context::from(uuid::Uuid::now_v7()),
+                lore_revision::branch::DEFAULT_DEFAULT_NAME,
+                lore_revision::branch::default_category(),
+                "MainCreator",
+                1234,
+                vec![],
+                false,
+                false,
+            )
+            .await
+            .expect("Could not create main branch");
+
+            let mut request = Request::new(BranchListRequest {});
+            request.metadata_mut().insert_bin(
+                REPOSITORY_ID_KEY,
+                tonic::metadata::BinaryMetadataValue::from_bytes(context.id.data()),
+            );
+            let giving_up = lore_storage::test_util::HookedStore::giving_up_listing(
+                mutable_store,
+                lore_base::types::KeyType::BranchId,
+            );
+            let response = handler(request, immutable_store, giving_up).await;
+
+            assert_eq!(
+                response.map(|_| ()).map_err(|status| status.code()),
+                Err(tonic::Code::ResourceExhausted)
+            );
+        })
+        .await;
 }

@@ -318,6 +318,15 @@ pub enum OwnFlags {
     Dirty,
     /// Every change flag and its extension flags ([`Node::clear_all_change_flags`]).
     Change,
+    /// Every change flag and its extension flags but the bare staged bit, so a commit rehashes the
+    /// node as a directory staged for what lies below it alone
+    /// ([`crate::state::is_staged_for_descendants_only`]).
+    ChangeToBare,
+    /// Its action, which its staged and dirty halves share, and its merge flags, but the bare staged
+    /// bit, its dirty bit and extension flags staying: a directory staged as deleted turns into one
+    /// staged for what lies below it alone ([`crate::state::is_staged_for_descendants_only`]), its
+    /// dirty deletion going with the staged one.
+    StagedToBare,
 }
 
 impl State {
@@ -368,9 +377,9 @@ impl State {
     }
 
     /// Drops live node `node_id`'s own `flags`, held in `block`, whatever its kind, a directory's
-    /// included, and nothing above it, for a caller keeping dirty closure itself (C9), beside
-    /// which no task frees, recycles or moves the node. A directory's dirty flags go whatever its
-    /// children hold, which no served change may do, the settle's clear excepted
+    /// included, and nothing above it, for a caller keeping dirty closure itself (Unserved
+    /// writers), beside which no task frees, recycles or moves the node. A directory's dirty flags
+    /// go whatever its children hold, which no served change may do, the settle's clear excepted
     /// ([`ServedNodes::node_clear`]). Answers whether a flag changed, the block then recorded
     /// changed; a Discarded node changes nothing.
     ///
@@ -399,6 +408,14 @@ impl State {
                 OwnFlags::Staged => node.clear_staged_flags(),
                 OwnFlags::Dirty => node.clear_dirty_flags(),
                 OwnFlags::Change => node.clear_all_change_flags(),
+                OwnFlags::ChangeToBare => {
+                    node.clear_all_change_flags();
+                    node.flags |= NodeFlags::Staged.bits();
+                }
+                OwnFlags::StagedToBare => {
+                    node.flags =
+                        (node.flags & !NodeFlags::StagedBits.bits()) | NodeFlags::Staged.bits();
+                }
             }
             if (node.flags, node.ext_flags) == was {
                 #[cfg(feature = "state-hooks")]

@@ -4,19 +4,21 @@
 //! `NodeID` by walking parent pointers. Iteration costs scale with depth;
 //! per-child listings deliberately skip this work to keep their memory flat.
 
+use lore_base::cancellation::check_cancelled;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
-use lore_revision::event::EventError;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::event::revision_tree::LoreRevisionTreeNodePathEventData;
-use lore_revision::interface::LoreError;
 use lore_revision::interface::LoreString;
 use lore_revision::node::NodeID;
 use lore_revision::node::NodeIDExt;
 use lore_revision::node::ROOT_NODE;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -25,7 +27,17 @@ use crate::revision_tree::handle::LoreRevisionTree;
 
 /// Arguments for `lore_revision_tree_node_path`.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(node_path_impl)]
 pub struct LoreRevisionTreeNodePathArgs {
     /// Per-call correlation id echoed back in events
@@ -39,19 +51,7 @@ pub struct LoreRevisionTreeNodePathArgs {
 #[error_set]
 enum NodePathError {
     InvalidArguments,
-}
-
-impl EventError for NodePathError {
-    fn translated(&self) -> LoreError {
-        match self {
-            NodePathError::InvalidArguments(_) => LoreError::InvalidArguments,
-            NodePathError::Internal(_) => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
+    Cancelled,
 }
 
 fn invalid(reason: &str) -> NodePathError {
@@ -71,6 +71,12 @@ fn emit_node_path_error(id: u64, error_code: LoreErrorCode) {
     .send();
 }
 
+/// Report the call `id` stopped by a cancel, on its terminal, and make its error.
+fn cancelled(id: u64) -> NodePathError {
+    emit_node_path_error(id, LoreErrorCode::Cancelled);
+    NodePathError::from(Cancelled)
+}
+
 /// Reconstruct the full UTF-8 path for a node id by walking parent pointers.
 ///
 /// On success the caller receives `LORE_EVENT_REVISION_TREE_NODE_PATH` carrying
@@ -84,12 +90,17 @@ fn emit_node_path_error(id: u64, error_code: LoreErrorCode) {
 /// `error_code = INVALID_ARGUMENTS` — `State::node_path` does not distinguish an
 /// out-of-range id from a read failure, so both collapse to it, as in
 /// `list_children`. The verb materializes no bytes to disk.
-pub async fn node_path(
+///
+/// A cancel stops the call while it waits for the handle, as a commit holds the handle alone, and
+/// right before it walks the node's parents. Stopped there, it reports `CANCELLED` on its terminal
+/// and fails with `Cancelled`. Once the walk has started, it reads the tree for every level of the
+/// node's depth and reports its own status.
+pub fn node_path(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeNodePathArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, node_path_impl).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, node_path_impl)
 }
 
 async fn node_path_impl(
@@ -98,7 +109,7 @@ async fn node_path_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -116,9 +127,14 @@ async fn node_path_impl(
                 return Err(invalid("node id is invalid"));
             }
 
-            let access = internal.access_shared().await;
+            let Ok(access) = unless_cancelled(internal.access_shared()).await else {
+                return Err(cancelled(id));
+            };
             let state = access.state();
 
+            if check_cancelled().is_err() {
+                return Err(cancelled(id));
+            }
             let Ok(path) = state
                 .node_path(internal.repository_context.clone(), node_id)
                 .await
@@ -142,6 +158,6 @@ async fn node_path_impl(
             .send();
             Ok(())
         },
-    )
+    ))
     .await
 }

@@ -2,33 +2,19 @@
 // SPDX-License-Identifier: MIT
 use lore_error_set::prelude::*;
 
-use crate::event::EventError;
-use crate::interface::LoreError;
-
 #[error_set]
 pub enum UnhandledError {
     InvalidArguments,
 }
 
-impl EventError for UnhandledError {
-    fn translated(&self) -> LoreError {
-        match self {
-            UnhandledError::InvalidArguments(_) => LoreError::InvalidArguments,
-            UnhandledError::Internal(_) => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 // Re-export all FFI error types from lore-error (the single source of truth)
 pub(crate) use lore_base::error::AddressNotFound;
+pub(crate) use lore_base::error::AlreadyExists;
 pub(crate) use lore_base::error::AlreadyLinked;
 pub(crate) use lore_base::error::BranchAdvanced;
 pub(crate) use lore_base::error::BranchAlreadyExists;
 pub(crate) use lore_base::error::BranchNotFound;
+pub(crate) use lore_base::error::Cancelled;
 pub(crate) use lore_base::error::Conflict;
 pub(crate) use lore_base::error::DeleteCurrent;
 pub(crate) use lore_base::error::DeleteDefault;
@@ -45,6 +31,7 @@ pub(crate) use lore_base::error::LayerNotFound;
 pub(crate) use lore_base::error::LinkDivergent;
 pub(crate) use lore_base::error::LinkNotFound;
 pub(crate) use lore_base::error::LinkPathNotFound;
+pub(crate) use lore_base::error::LinkPinsDiverge;
 pub(crate) use lore_base::error::LocalModifications;
 pub(crate) use lore_base::error::LockNotFound;
 pub(crate) use lore_base::error::LockNotOwned;
@@ -65,18 +52,22 @@ pub(crate) use lore_base::error::Oversized;
 pub(crate) use lore_base::error::PayloadNotFound;
 pub(crate) use lore_base::error::RepositoryAlreadyExists;
 pub(crate) use lore_base::error::RepositoryNotFound;
+pub(crate) use lore_base::error::RepositoryRenameIncomplete;
 pub(crate) use lore_base::error::RevisionNotFound;
 pub(crate) use lore_base::error::SharedStoreNotFound;
 pub(crate) use lore_base::error::SlowDown;
 pub(crate) use lore_base::error::TokenNotFound;
+pub(crate) use lore_base::error::WouldBlock;
 pub(crate) use lore_base::error::WriteRequired;
 pub(crate) use lore_base::error::forward_refusal_or;
 pub(crate) use lore_base::error::is_refusal;
 
 #[error_set]
 pub enum StateErrors {
+    Cancelled,
     NodeNotFound,
     LinkNotFound,
+    LinkPinsDiverge,
     NotFound,
     RevisionNotFound,
     WriteRequired,
@@ -121,13 +112,11 @@ pub enum StateErrors {
     MissingIdentity,
 }
 
-impl EventError for StateErrors {
-    fn translated(&self) -> LoreError {
-        LoreError::Internal
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
+impl StateErrors {
+    /// Whether the store asked for less work or the request was cancelled: a failure no fallback
+    /// may answer.
+    pub fn is_slow_down_or_cancelled(&self) -> bool {
+        self.is_slow_down() || self.is_cancelled()
     }
 }
 
@@ -156,8 +145,20 @@ where
     }
 }
 
-/// [`absent_unless`] holding back a refusal of the caller. `Target` must declare both refusal
-/// variants, as [`forward_refusal_or`] requires, so a refusal cannot become `Internal`.
+/// Whether `error` is the remote's refusal of the caller or a cancel of the call.
+pub(crate) fn refused_or_cancelled<E: FfiError>(error: &E) -> bool {
+    is_refusal(error) || error.ffi_code() == Cancelled::FFI_CODE
+}
+
+/// Whether `error` is a throttled request or a cancel of the call.
+pub(crate) fn slowed_or_cancelled<E: FfiError>(error: &E) -> bool {
+    error.ffi_code() == SlowDown::FFI_CODE || error.ffi_code() == Cancelled::FFI_CODE
+}
+
+/// [`absent_unless`] holding back a refusal of the caller and a cancel of the call. `Target` must
+/// declare both refusal variants, as [`forward_refusal_or`] requires, and `Cancelled`, so none can
+/// become `Internal`.
+#[lore_macro::test_pub]
 #[track_caller]
 pub(crate) fn absent_unless_refused<T, Source, Target>(
     result: Result<T, Source>,
@@ -165,7 +166,7 @@ pub(crate) fn absent_unless_refused<T, Source, Target>(
 ) -> Result<Option<T>, Target>
 where
     Source: ErrorSet + FfiError,
-    Target: ErrorSet + Has<NotAuthenticated> + Has<NotAuthorized>,
+    Target: ErrorSet + Has<NotAuthenticated> + Has<NotAuthorized> + Has<Cancelled>,
 {
-    absent_unless(result, is_refusal, context)
+    absent_unless(result, refused_or_cancelled, context)
 }

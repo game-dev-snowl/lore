@@ -7,7 +7,7 @@ This document defines the standard patterns for testing across the Lore codebase
 | Type | Location | Framework | Purpose |
 | --- | --- | --- | --- |
 | **Unit tests** | `tests/unit/` in each crate | Rust/tokio | Module-level testing |
-| **Integration tests** | `lore-revision/tests/` | Rust/tokio | Cross-module testing |
+| **Standalone tests** | `tests/<name>.rs` in each crate | Rust/tokio | Tests that need a process of their own |
 | **Smoke tests** | `scripts/test/` | Python/pytest | CLI and server testing |
 | **Load tests** | Internal infrastructure | Internal harness | Performance testing |
 
@@ -83,6 +83,17 @@ The scenarios cover the interleavings written for them. A change to the node ope
 # A chaos campaign of the State node operations, after building the stress harness
 python3 scripts/state-stress/stress.py build
 python3 scripts/state-stress/stress.py chaos --minutes 30
+```
+
+### Branch and scope race tests
+
+The unit tests cover specific interleavings of branch and scope operations (`create`, `rename`, `archive`, `restore`, `protect`) using `test_util::BranchStep` checkpoints. Exhaustive interleaving searches (full or preemption-bounded) live in `lore-revision/tests/race_orders/` and share models and fixtures with the unit tests in `lore-revision/tests/support/`. Because they run hundreds of thousands of orders, they are gated behind the `race-orders` feature and skipped by plain `cargo test`.
+
+When changing branch or scope record writes (`lore-revision/src/branch.rs`, `lore-revision/src/branch/record.rs`, `lore-revision/src/scope.rs`) or the race tests themselves, run and lint this target:
+
+```bash
+cargo test --release -p lore-revision --features race-orders --test race_orders
+cargo clippy -p lore-revision --features race-orders --all-targets -- -D warnings --no-deps
 ```
 
 ---
@@ -255,7 +266,7 @@ async fn test_with_isolated_state() {
 **Key files:**
 
 - `lore-revision/tests/helper.rs` — `test_store_create()`, `setup_test_execution()`.
-- `lore-revision/tests/` — Cross-module integration tests.
+- `lore-revision/tests/<name>.rs` — Tests that need a process of their own, each its own binary.
 - `lore-integration-tests/` — Tests against real infrastructure, without mocking
 
 ### Scratch space on disk
@@ -301,6 +312,10 @@ the Rust equivalent of the smoke tests' `--keep-test-data`. The prefix is all
 there is to identify one afterwards, so give it the test's name wherever several
 tests in a module would otherwise share it.
 
+A test that moves the external root needs its global directory and its targets on one volume, outside any Lore working tree, on a file system the move reads as local and durable. It makes them in the base `lore_io::test_util::verified_scratch_base` finds, through `verified_temp_dir` in `lore-revision/tests/helper.rs`, or with the `verified_volume` marker in the smoke tests: the system temp directory where it qualifies, else the build's temp directory, else `lore-test-scratch` beside the outermost working tree that holds the build. The last lies outside pytest's base temp directory, so the session sweep doesn't reach it: the process that chose it removes it once empty as it exits, a Rust test binary only on Unix. Where no candidate qualifies, the test fails, naming each.
+
+In the Rust tests a candidate qualifies wherever it lies outside every working tree, whatever its file system, and the base is a directory of the test process's own inside it, which the process trusts from then on through `lore_io::test_util::trust_scratch`. That arms the test point `lore_io::test_util::is_trusted_scratch`: the base reads as local, and passes the rule on a new root's parent and the rule that a root is the user's alone. The tests therefore run under any umask, on any file system that passes the capability probe of a move. A test of the locality check or of those rules uses a path outside the base: `/dev/shm` for a file system Lore hasn't verified, or a `TempDir` whose access the test sets. On Windows the process leaves its base behind, empty, as it does `lore-test-scratch`. The smoke tests run the shipped binary, which has no test point, so on Linux their candidate also has to be on a file system Lore verifies.
+
 `tempfile` is the implementation and a dependency of `lore-base` only. Do not add
 it to another crate: a second guard type is a second set of rules, and it does not
 honour `LORE_KEEP_TEST_DATA`.
@@ -340,7 +355,7 @@ Fixed sleeps are acceptable only for time-based behavior such as TTL expiry, or 
 
 - `new_lore_repo` — Creates a new test repository.
 - `scratch_dir` — Hands out a path beside the repositories for the test to create
-  something at: a shared store, a clone target, a moved instance.
+  something at: a shared store, a path to clone into, a moved instance.
 - `lore_executable_path` — Path to the Lore client binary.
 - `auto_lore_local_server` — Auto starts the server for the session.
 
@@ -439,6 +454,38 @@ service process, so the client relaying to it blocks until the per-test timeout
 kills the worker. A machine without the driver should deselect the tests with
 `-m "smoke and not swfs"`.
 
+The Rust tests that mount SWFS, such as `lore-revision/tests/swfs_freeze.rs`,
+compile for Windows x86-64 only and have the same two preconditions. A machine
+without the driver sets `LORE_TEST_NO_SWFS=1`, and they return at once, passing
+without testing anything. A new Rust test that mounts SWFS must check
+that variable first.
+
+### Running the FUSE tests
+
+The tests that mount FUSE run on Linux, with `/dev/fuse` open to the user running
+them and `fusermount3` on `PATH`. Without either, the smoke tests in
+`test_fuse.py` skip, and the Rust tests return at once, passing without testing
+anything, as they do when `LORE_TEST_SKIP_FUSE` is set.
+
+A Rust test that mounts FUSE is declared in a module named `needs_fuse`, in one of
+the packages `lore_fuse::test_support::FUSE_TEST_PACKAGES` names, and starts with
+`lore_fuse::skip_without_fuse!()`, which panics in a test declared anywhere else.
+The filter `needs_fuse::` then selects every test that mounts, so CI runs them
+alone in a container that has `/dev/fuse`:
+
+```bash
+cargo test --release -p lore-fuse -p lore-revision -- needs_fuse::
+```
+
+The FUSE tests of `lore-integration-tests` also need its `integration_tests`
+feature and the services its integration tests use.
+
+A test that writes through a shared mapping of a mount its own process serves
+writes from a child process. In the test's process, the page fault waits for a
+WRITE the process's own session serves while it holds the mapping's lock, and a
+`fork` elsewhere in the process meanwhile keeps the session's threads from taking
+a page fault, so the WRITE is never served.
+
 ### Running the machine server's container tests
 
 The tests in `test_uds_containers.py` run a machine server with a container on
@@ -479,8 +526,8 @@ that service, except in the tests that manage a service of their own through
 `runs_in_process(reason)`, whose commands stay in their own process. The
 executable the relayed commands name for starting a service doesn't exist, so a
 service that stops partway fails the tests that follow instead of being replaced,
-the commands of a virtual clone included. Naming none would not do that: a
-virtual clone's commands start a service from the `lore` that ran them.
+the commands of a virtual instance included. Naming none would not do that: a
+virtual instance's commands start a service from the `lore` that ran them.
 
 ```bash
 LORE_TEST_SHARED_SERVICE=1 uv run pytest scripts/test/ -m smoke -n 4
@@ -517,33 +564,33 @@ process. Outside a call the service reads its own paths, so start it as the
 harness starts its shared service: with a directory of its own for both paths
 and `LORE_AUTH_STORE=fallback`.
 
-### Running every test over virtual clones
+### Running every test over virtual instances
 
 `LORE_TEST_VFS` names a VFS that every repository a test creates or clones
 through the harness takes where the test names none, so the suite runs over
-virtual clones. The service mounts a virtual clone, so the run needs one:
+virtual instances. The service mounts a virtual instance, so the run needs one:
 
 ```bash
 LORE_TEST_SHARED_SERVICE=1 LORE_TEST_VFS=fuse uv run pytest scripts/test/ -m smoke -n 4
 ```
 
-A bare, untracked or dry-run clone stays as the test asks, since a virtual
-clone has no such form. A virtual clone stays mounted past the test that made
-it, so the harness detaches every Lore mount below a test's directories before
-removing them.
+A test that clones bare, untracked or as a dry run keeps that form, since a
+virtual instance has no such form. A virtual instance stays mounted past the test
+that made it, so the harness detaches every Lore mount below a test's directories
+before removing them.
 
-A virtual clone always uses a shared store. A repository the run makes virtual,
+A virtual instance always uses a shared store. A repository the run makes virtual,
 where the test asks for no shared store, gets a store of its own beside it
 (`--shared-store-path <path>.store`). That keeps it apart from the test's other
 repositories, as the store in its own `.lore` did: a branch it commits to
 doesn't advance in theirs.
 
-A test that cannot run over a virtual clone keeps the VFS it names, or none,
+A test that cannot run over a virtual instance keeps the VFS it names, or none,
 with `@pytest.mark.own_vfs("<why>")`. The reason names what the test does that a
-virtual clone does not: it links or layers a repository, deletes or moves an
+virtual instance does not: it links or layers a repository, deletes or moves an
 instance's directory, reads the store in a repository's own `.lore`, or asserts
 what a plain status reports of an ordinary working tree, where a status on a
-virtual clone always scans.
+virtual instance always scans.
 
 ### Per-test timeout
 
@@ -570,12 +617,13 @@ is legitimately slower.
 | `@pytest.mark.swfs` | Tests that need the EpicVFS driver, which is available only on Windows machines where it is installed. Deselect with `-m "smoke and not swfs"` if you don't have the driver. |
 | `@pytest.mark.slow` | Slow running tests |
 | `@pytest.mark.disable_auto_server` | Tests requiring the `--disable-auto-server` flag |
+| `@pytest.mark.verified_volume` | Tests that move the external root: their global directory and scratch paths go on a volume Lore verifies, outside any Lore working tree, as [Scratch space on disk](#scratch-space-on-disk) describes |
 
 ---
 
 ## 5. Load tests
 
-Lore has a load-testing suite that exercises concurrent clone, commit, sync, lock, and compaction workloads. It runs on internal infrastructure and isn't part of the open-source repository, so its harness and scenarios aren't documented here.
+Lore has a load-testing suite that exercises concurrent cloning, commit, sync, lock, and compaction workloads. It runs on internal infrastructure and isn't part of the open-source repository, so its harness and scenarios aren't documented here.
 
 ---
 

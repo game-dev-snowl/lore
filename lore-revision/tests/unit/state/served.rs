@@ -243,6 +243,39 @@ async fn a_served_mark_keeps_the_flags_of_a_directory_already_dirty() {
     .await;
 }
 
+/// A served claim marks a clean directory and its ancestors as a served mark does, and answers
+/// whether it turned the directory dirty: a second claim, or one of a directory a change below
+/// already dirtied, answers `false` and keeps its flags.
+#[tokio::test]
+async fn a_served_claim_answers_whether_it_turned_the_directory_dirty() {
+    with_state(|repository, state| async move {
+        let dirs = chain(&state, &repository, ROOT_NODE, &["a", "b", "c"]).await;
+        let claim = async |node| {
+            state
+                .served()
+                .node_claim(&repository, node)
+                .await
+                .expect("the claim succeeds")
+        };
+
+        assert!(claim(dirs[1]).await, "the first claim turns b dirty");
+        assert!(is_dirty(&state, &repository, dirs[0]).await);
+        assert!(!is_dirty(&state, &repository, dirs[2]).await);
+        assert!(!claim(dirs[1]).await, "a second claim finds b dirty");
+        mark(
+            &state,
+            &repository,
+            dirs[2],
+            NodeFlags::DirtyAdd,
+            NodeExtFlags::LocalContent,
+        )
+        .await;
+        assert!(!claim(dirs[2]).await, "c is dirty already");
+        assert!(record(&state, &repository, dirs[2]).await.is_dirty_add());
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_served_mark_drops_the_pending_clear_of_every_level_it_marks() {
     with_state(|repository, state| async move {
@@ -511,7 +544,7 @@ async fn a_served_detach_dirties_its_directory_first() {
     .await;
 }
 
-/// H2 and H11: an RMDIR's detach goes ahead only while the directory's chain holds what its
+/// An RMDIR's detach goes ahead only while the directory's chain holds what its
 /// emptiness check read, compared under the directory's lock. One refused, as a change that marks
 /// nothing (a swap's) moved the chain, marks nothing either: the directory above stays clean.
 #[tokio::test]
@@ -1795,6 +1828,36 @@ async fn a_served_copy_up_marks_its_directory_or_finds_the_file_detached() {
                 .as_ref()
                 .is_err_and(|error| error.is_node_not_found()),
             "got {refused:?}"
+        );
+    })
+    .await;
+}
+
+/// A copy-up writes the mode the working tree holds and keeps the file's unmergeability decision,
+/// which the working tree doesn't hold.
+#[tokio::test]
+async fn a_served_copy_up_keeps_the_unmergeability_decision() {
+    with_state(|repository, state| async move {
+        let dirs = chain(&state, &repository, ROOT_NODE, &["a"]).await;
+        let decided = Node {
+            mode: NodeFileMode::UNMERGEABLE,
+            ..file("f")
+        };
+        let f = add(&state, &repository, dirs[0], decided, "f").await;
+        state
+            .served()
+            .node_copy_up(
+                &repository,
+                f,
+                dirs[0],
+                (NodeFileMode::Executable.bits(), 4),
+                (NodeFlags::DirtyModify, NodeExtFlags::LocalContent),
+            )
+            .await
+            .expect("the copy-up succeeds");
+        assert_eq!(
+            record(&state, &repository, f).await.mode,
+            NodeFileMode::UNMERGEABLE | NodeFileMode::Executable.bits()
         );
     })
     .await;

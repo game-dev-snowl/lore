@@ -1,19 +1,29 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 
+use lore_base::env::CallEnvironment;
+use lore_base::env::GLOBAL_PATH_VAR;
 use lore_base::error::Disconnected;
+use lore_base::test_util::TempDir;
 use lore_base::types::Address;
 use lore_base::types::Fragment;
 use lore_base::types::FragmentFlags;
 use lore_base::types::FragmentReference;
 use lore_revision::filter::Filter;
+use lore_revision::interface::ExecutionContext;
+use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFlags;
 use lore_revision::protocol::RemoteConnections;
 use lore_revision::protocol::RemoteEndpoint;
+use lore_revision::relay::EventDispatcher;
+use lore_revision::repository::CONFIG;
+use lore_revision::repository::DOT_LORE;
+use lore_revision::repository::ID;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
@@ -39,6 +49,31 @@ pub async fn counted_endpoint(partition: RepositoryId) -> (Arc<RemoteEndpoint>, 
     let connection = Connection::detached(vec![serving_remote(&empty, Serving::default())]);
     let connections = RemoteConnections::with_connection(partition, connection.clone());
     (Arc::new(RemoteEndpoint::over(connections)), connection)
+}
+
+/// A remote URL of its own that reaches `connection`, which the process's connection cache holds as
+/// the connection the URL's first connect opened, for the call's credential store.
+pub fn cached_remote_url(connection: Arc<Connection>) -> String {
+    let url = format!("lore://remote-{}.invalid", uuid::Uuid::now_v7());
+    let (parsed, _) = lore_transport::connection::parse(&url).expect("the URL parses");
+    let auth_mode = lore_revision::lore::execution_context().globals().auth_mode;
+    lore_transport::connection::add_connection(parsed.as_str(), "", false, auth_mode, connection);
+    url
+}
+
+/// An execution whose call names `auth` as its credential store, in the global directory the tests
+/// share.
+pub fn with_auth_path(auth: &TempDir) -> Arc<ExecutionContext> {
+    Arc::new(
+        ExecutionContext::new_client(LoreGlobalArgs::default(), EventDispatcher::no_dispatch())
+            .with_environment(CallEnvironment {
+                values: [
+                    std::env::var(GLOBAL_PATH_VAR).ok(),
+                    Some(auth.path().display().to_string()),
+                    None,
+                ],
+            }),
+    )
 }
 
 /// A context on the zero partition, set up by `build`, whose connect failed, so it is not offline
@@ -70,6 +105,15 @@ pub async fn working_tree_repository_filtered(
     path: &Path,
     filter: Filter,
 ) -> Arc<RepositoryContext> {
+    working_tree_repository_over(path, filter, None).await
+}
+
+/// [`working_tree_repository_filtered`] whose working tree `provider` serves where given.
+pub async fn working_tree_repository_over(
+    path: &Path,
+    filter: Filter,
+    provider: Option<Arc<dyn lore_revision::fs::filesystem_provider::FilesystemProvider>>,
+) -> Arc<RepositoryContext> {
     let immutable_store = lore_storage::local::immutable_store::create(
         None::<&str>,
         lore_storage::local::immutable_store::ImmutableStoreCreateOptions::none(),
@@ -86,13 +130,14 @@ pub async fn working_tree_repository_filtered(
     .await
     .expect("in-memory mutable store");
 
+    let mut args = default_repository_creation_args(immutable_store, mutable_store)
+        .with_path(path)
+        .with_filter(Arc::new(filter));
+    if let Some(provider) = provider {
+        args = args.with_filesystem_provider(provider);
+    }
     Arc::new(
-        RepositoryContext::new(
-            default_repository_creation_args(immutable_store, mutable_store)
-                .with_path(path)
-                .with_filter(Arc::new(filter)),
-        )
-        .with_write_token(RepositoryWriteToken::acquire(path).await),
+        RepositoryContext::new(args).with_write_token(RepositoryWriteToken::acquire(path).await),
     )
 }
 
@@ -155,4 +200,30 @@ pub async fn stored_as_list(
     )
     .await;
     node
+}
+
+/// The ID of the repository an [`instance`] holds, as text.
+pub const ID_TEXT: &str = "019e3be9efcd761194d2fbcbb44d249f";
+
+/// The ID of the repository an [`instance`] holds.
+pub fn id() -> RepositoryId {
+    RepositoryId::from_str(ID_TEXT).expect("the ID parses")
+}
+
+/// An instance of the repository [`id`], whose config names `remote_url` when given, in a
+/// directory named for the test with `prefix`.
+#[allow(clippy::disallowed_methods)]
+pub fn instance(prefix: &str, remote_url: Option<&str>) -> TempDir {
+    let dir = TempDir::new(prefix);
+    let dot_lore = dir.child(DOT_LORE);
+    std::fs::create_dir(&dot_lore).expect("making the Lore directory");
+    std::fs::write(dot_lore.join(ID), id().as_bytes()).expect("writing the ID");
+    let config = remote_url.map_or_else(String::new, |url| format!("remote_url = \"{url}\"\n"));
+    std::fs::write(dot_lore.join(CONFIG), config).expect("writing the config");
+    dir
+}
+
+/// The path of `dir` as UTF-8.
+pub fn path(dir: &TempDir) -> &str {
+    dir.path().to_str().expect("a UTF-8 path")
 }

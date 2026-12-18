@@ -72,6 +72,25 @@ async fn access_token_alone_authorizes_without_an_authentication_token() {
     assert_eq!(identity, "alice");
 }
 
+/// Without a repository, a supplied access token is still the authorization token, so the
+/// repository service, which needs no repository, has a credential to present.
+#[tokio::test]
+async fn access_token_alone_authorizes_without_a_repository() {
+    let (authentication_token, authorization_token, identity) = auth_exchange(
+        &AuthEndpoint::resolve("ucs-auth://auth.example.com").expect("a registered scheme"),
+        "example.com",
+        "alice",
+        RepositoryId::default(),
+        "",
+        "supplied-authz",
+    )
+    .await;
+
+    assert!(authentication_token.is_empty());
+    assert_eq!(authorization_token, "supplied-authz");
+    assert_eq!(identity, "alice");
+}
+
 #[tokio::test]
 async fn no_auth_endpoint_with_an_identity_sends_an_unsigned_identity_token() {
     let (authentication_token, authorization_token, identity) = auth_exchange(
@@ -413,13 +432,20 @@ mod refused {
             test_partition(),
             credentials,
             None,
+            lore_transport::quic::client::CongestionAlgorithm::default(),
         )
         .await
         .expect("connect to the test server")
     }
 
     /// A session start for alice through `endpoint` with `credentials`, on a server that refuses
-    /// `refused`. Returns the server and what the session start returned.
+    /// `refused`. Returns the server, once it has recorded the client's connection, and what the
+    /// session start returned.
+    ///
+    /// The client's connect returns before the server has recorded the connection, and a session
+    /// start that fails locally sends nothing that would order the two, so this waits for the
+    /// record with the client still connected: dropping the client could close the connection
+    /// before the server accepts it.
     async fn session_start(
         endpoint: &AuthEndpoint,
         refused: &[&str],
@@ -428,6 +454,11 @@ mod refused {
         let server = TestStorageServer::start_refusing_authorizations(refused);
         let client = connect(&server, endpoint, &Arc::new(credentials)).await;
         let started = client.session_start(test_partition(), "test").await;
+        wait_until(
+            || !server.requested_session_starts_per_connection().is_empty(),
+            "the server did not record the connection",
+        )
+        .await;
         (server, started)
     }
 
@@ -598,6 +629,111 @@ mod refused {
         .expect("authorized");
         assert_eq!(authorized, AUTHZ_TWO);
         assert_eq!(stub.exchanges(), 3);
+    }
+
+    /// A session start for a repository the auth service refused, as not authorized or not
+    /// found, fails as the server refuses a start without an authorization, and the server is not
+    /// asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_exchange_fails_the_session_start_locally() {
+        let refusals: [fn() -> ProtocolError; 2] = [
+            || lore_base::error::NotAuthorized.into(),
+            || lore_base::error::NotFound.into(),
+        ];
+        for (case, refusal) in refusals.into_iter().enumerate() {
+            let endpoint = AuthEndpoint::new(
+                format!("stub-auth://auth.refused-exchange-{case}.test.invalid"),
+                StubAuthentication::failing_exchanges(refusal),
+            );
+            let (server, started) =
+                session_start(&endpoint, &[], SuppliedCredentials::new(AUTHN_ONE, "")).await;
+
+            assert!(started.is_err_and(|err| err.is_not_authorized()), "{case}");
+            assert_eq!(
+                server.requested_session_starts_per_connection(),
+                [0],
+                "{case}"
+            );
+        }
+    }
+
+    /// A session start whose exchange could not reach the auth service goes to the server without
+    /// an authorization.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreachable_auth_service_leaves_the_session_start_to_the_server() {
+        let endpoint = AuthEndpoint::new(
+            "stub-auth://auth.unreachable-exchange.test.invalid".to_string(),
+            StubAuthentication::failing_exchanges(|| lore_base::error::Disconnected.into()),
+        );
+        let (server, started) =
+            session_start(&endpoint, &[], SuppliedCredentials::new(AUTHN_ONE, "")).await;
+
+        assert!(started.is_ok(), "the session must start: {started:?}");
+        assert_eq!(server.presented_authorizations(), [""]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_clock_ahead_succeeds_after_one_refresh_on_quic_session_start() {
+        const AUTH_URL: &str = "oidc+https://quic-clock-ahead.test.invalid";
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Client clock is 2 hours ahead of server: both old and newly refreshed tokens have `exp`
+        // in the past on the local wall clock, but the refreshed token has a 1-hour `exp - iat`
+        // lifetime and was just received.
+        let expired_authn = super::jwt("alice", "example.com", super::EXPIRED);
+        let drifted_fresh_authn =
+            super::jwt_with_iat("alice", "example.com", now_secs - 7200, now_secs - 3600);
+        let drifted_authz =
+            super::jwt_with_iat("alice", "example.com", now_secs - 7200, now_secs - 6600);
+
+        token_store::store_user_token_and_refresh_token(
+            AUTH_URL,
+            "alice",
+            &expired_authn,
+            vec!["example.com".to_owned()],
+            Some("refresh-1"),
+            0,
+            None,
+        )
+        .await
+        .expect("store login");
+
+        let drifted_authn_expected = drifted_fresh_authn.clone();
+        let drifted_authz_resp = drifted_authz.clone();
+        let stub = StubAuthentication::with_exchange(
+            move |authn_token, _| {
+                assert_eq!(authn_token, drifted_authn_expected);
+                Ok(drifted_authz_resp.clone())
+            },
+            Some(Box::new(move |_| {
+                Ok(super::refreshed(&drifted_fresh_authn, "refresh-2"))
+            })),
+        );
+        let endpoint = AuthEndpoint::new(AUTH_URL.to_string(), stub.clone());
+        let server = TestStorageServer::start_refusing_authorizations(&[]);
+        let client = connect(
+            &server,
+            &endpoint,
+            &Arc::new(SuppliedCredentials::default()),
+        )
+        .await;
+
+        let first = client.session_start(test_partition(), "test-1").await;
+        let second = client.session_start(test_partition(), "test-2").await;
+
+        assert!(first.is_ok(), "first session must start: {first:?}");
+        assert!(
+            second.is_ok(),
+            "second session must reuse cached token: {second:?}"
+        );
+        assert_eq!(stub.presented(), ["refresh-1"]);
+        assert_eq!(stub.exchanges(), 1);
+        assert_eq!(
+            server.presented_authorizations(),
+            [drifted_authz.clone(), drifted_authz]
+        );
     }
 }
 
@@ -779,6 +915,23 @@ fn jwt(subject: &str, audience: &str, exp: u64) -> String {
     )
 }
 
+fn jwt_with_iat(subject: &str, audience: &str, iat: u64, exp: u64) -> String {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let claims = serde_json::json!({
+        "iss": "lore",
+        "sub": subject,
+        "aud": [audience],
+        "iat": iat,
+        "exp": exp,
+    });
+    format!(
+        "{}.{}.signature",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    )
+}
+
 const EXPIRED: u64 = 1_000_000_000;
 const REFRESHED_REFRESH_EXPIRES: u64 = 1_950_000_000_000;
 
@@ -788,6 +941,7 @@ fn refreshed(token: &str, refresh_token: &str) -> lore_transport::types::Authent
         user_id: "alice".to_owned(),
         user_name: String::new(),
         expires_ms: 2_000_000_000_000,
+        lifetime_ms: None,
         acceptable_root_domains: Vec::new(),
         refresh_token: Some(refresh_token.to_owned()),
         refresh_expires_ms: REFRESHED_REFRESH_EXPIRES,
@@ -1088,6 +1242,12 @@ fn a_repository() -> RepositoryId {
         .expect("a valid repository id")
 }
 
+fn another_repository() -> RepositoryId {
+    "11223344556677881122334455667788"
+        .parse()
+        .expect("a valid repository id")
+}
+
 /// Every identity and repository combination [`auth_exchange_for_stored_identity`] is asked
 /// with: any stored identity or the one named, and with or without a repository.
 fn identity_and_repository_cases() -> [(&'static str, RepositoryId); 4] {
@@ -1347,6 +1507,115 @@ async fn a_dead_identity_does_not_hide_another_identitys_answer() {
     );
 }
 
+/// A repository the auth service refused is refused to every caller waiting on the exchange and to
+/// later ones, as the same kind, without asking it again until the refusal expires. Another
+/// repository is still asked for.
+#[tokio::test]
+async fn a_refusal_is_given_again_without_asking() {
+    let cases: [ExchangeFailureCase; 2] = [
+        (
+            "not-authorized",
+            || lore_base::error::NotAuthorized.into(),
+            ExchangeError::is_not_authorized,
+        ),
+        (
+            "not-found",
+            || lore_base::error::NotFound.into(),
+            ExchangeError::is_not_found,
+        ),
+    ];
+    for (name, refusal, refused_as) in cases {
+        let stub = StubAuthentication::with_exchange(
+            move |_, served| {
+                if served == 0 {
+                    Err(refusal())
+                } else {
+                    Ok(AUTHZ_ONE.to_string())
+                }
+            },
+            None,
+        );
+        let endpoint = AuthEndpoint::new(
+            format!("stub-auth://refusal-{name}.test.invalid"),
+            stub.clone(),
+        );
+        let authorize = |repository| {
+            exchange(
+                &endpoint,
+                "alice",
+                repository,
+                "example.com".to_string(),
+                AUTHN_ONE,
+                "",
+            )
+        };
+
+        let waiting = futures::future::join_all((0..3).map(|_| authorize(a_repository()))).await;
+        let later = authorize(a_repository()).await;
+        for refused in waiting.into_iter().chain([later]) {
+            assert!(refused.is_err_and(|err| refused_as(&err)), "{name}");
+        }
+        assert_eq!(authorize(another_repository()).await.unwrap(), AUTHZ_ONE);
+        assert_eq!(stub.exchanges(), 2, "{name}");
+
+        expire_refusal(&endpoint, "alice", a_repository(), "example.com", AUTHN_ONE).await;
+        assert_eq!(authorize(a_repository()).await.unwrap(), AUTHZ_ONE);
+        assert_eq!(stub.exchanges(), 3, "{name}");
+    }
+}
+
+/// An exchange that failed without the auth service refusing the repository is asked again.
+#[tokio::test]
+async fn a_failure_to_ask_is_asked_again() {
+    let cases: [ExchangeFailureCase; 3] = [
+        (
+            "unreachable",
+            || lore_base::error::Disconnected.into(),
+            ExchangeError::is_disconnected,
+        ),
+        (
+            "slow-down",
+            || lore_base::error::SlowDown.into(),
+            ExchangeError::is_slow_down,
+        ),
+        (
+            "revoked",
+            || lore_base::error::NotAuthenticated.into(),
+            ExchangeError::is_not_authenticated,
+        ),
+    ];
+    for (name, failure, failed_as) in cases {
+        let stub = StubAuthentication::with_exchange(
+            move |_, served| {
+                if served == 0 {
+                    Err(failure())
+                } else {
+                    Ok(AUTHZ_ONE.to_string())
+                }
+            },
+            None,
+        );
+        let endpoint = AuthEndpoint::new(
+            format!("stub-auth://failure-{name}.test.invalid"),
+            stub.clone(),
+        );
+        let authorize = || {
+            exchange(
+                &endpoint,
+                "alice",
+                a_repository(),
+                "example.com".to_string(),
+                AUTHN_ONE,
+                "",
+            )
+        };
+
+        let failed = authorize().await.expect_err("the first exchange fails");
+        assert!(failed_as(&failed), "{name}: {failed}");
+        assert_eq!(authorize().await.unwrap(), AUTHZ_ONE, "{name}");
+    }
+}
+
 /// A grant that failed after it may have reached the issuer drops the refresh token, so the
 /// session is over.
 #[tokio::test]
@@ -1406,4 +1675,188 @@ async fn an_exchange_whose_refresh_is_unsent_is_disconnected() {
     assert!(err.is_disconnected(), "{err}");
     assert_eq!(stub.presented(), ["refresh-1", "refresh-1"]);
     assert_eq!(stub.exchanges(), 0);
+}
+
+#[tokio::test]
+async fn exchange_succeeds_after_one_refresh_when_client_clock_is_ahead() {
+    const AUTH_URL: &str = "oidc+https://exchange-clock-ahead.test.invalid";
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Client clock is 2 hours ahead of the issuer: the refreshed login token and the exchanged
+    // authz token both have `exp` in the past according to the local wall clock, but have a
+    // 1-hour `exp - iat` lifetime.
+    let old_authn = jwt("alice", "example.com", EXPIRED);
+    let drifted_authn = jwt_with_iat("alice", "example.com", now_secs - 7200, now_secs - 3600);
+    let drifted_authz = jwt_with_iat("alice", "example.com", now_secs - 7200, now_secs - 6600);
+
+    token_store::store_user_token_and_refresh_token(
+        AUTH_URL,
+        "alice",
+        &old_authn,
+        vec!["example.com".to_owned()],
+        Some("refresh-1"),
+        0,
+        None,
+    )
+    .await
+    .expect("store login");
+
+    let expected_authn = drifted_authn.clone();
+    let expected_authz = drifted_authz.clone();
+    let stub = StubAuthentication::with_exchange(
+        move |authn_token, _| {
+            assert_eq!(authn_token, expected_authn);
+            Ok(expected_authz.clone())
+        },
+        Some(Box::new(move |_| {
+            Ok(refreshed(&drifted_authn, "refresh-2"))
+        })),
+    );
+    let endpoint = AuthEndpoint::new(AUTH_URL.to_string(), stub.clone());
+
+    for _ in 0..2 {
+        let token = exchange(
+            &endpoint,
+            "alice",
+            a_repository(),
+            "example.com".to_string(),
+            "",
+            "",
+        )
+        .await
+        .expect("exchange succeeds despite client clock ahead");
+        assert_eq!(token, drifted_authz);
+    }
+
+    assert_eq!(stub.presented(), ["refresh-1"]);
+    assert_eq!(stub.exchanges(), 1);
+}
+
+#[tokio::test]
+async fn exchange_refreshes_when_client_clock_is_behind_and_lifetime_elapsed() {
+    const AUTH_URL: &str = "oidc+https://exchange-clock-behind-elapsed.test.invalid";
+    let now_ms = lore_credential::now_ms();
+    let now_secs = now_ms / 1000;
+    // Client clock is 2 hours behind the issuer: exp is far in the future on the local clock,
+    // but the token had a 1-hour lifetime and was stored 61 minutes ago.
+    let stale_authn = jwt_with_iat("alice", "example.com", now_secs + 3600, now_secs + 7200);
+    let fresh_authn = jwt_with_iat("alice", "example.com", now_secs + 7200, now_secs + 10800);
+    let fresh_authz = jwt_with_iat("alice", "example.com", now_secs + 7200, now_secs + 7800);
+
+    token_store::store_user_token_and_refresh_token_with_receipt(
+        AUTH_URL,
+        "alice",
+        &stale_authn,
+        vec!["example.com".to_owned()],
+        Some("refresh-1"),
+        0,
+        None,
+        token_store::TokenReceipt {
+            received_at: Some(now_ms - 3_660_000),
+            lifetime_ms: None,
+        },
+    )
+    .await
+    .expect("store login");
+
+    let expected_authn = fresh_authn.clone();
+    let expected_authz = fresh_authz.clone();
+    let stub = StubAuthentication::with_exchange(
+        move |authn_token, _| {
+            assert_eq!(authn_token, expected_authn);
+            Ok(expected_authz.clone())
+        },
+        Some(Box::new(move |_| Ok(refreshed(&fresh_authn, "refresh-2")))),
+    );
+    let endpoint = AuthEndpoint::new(AUTH_URL.to_string(), stub.clone());
+
+    let token = exchange(
+        &endpoint,
+        "alice",
+        a_repository(),
+        "example.com".to_string(),
+        "",
+        "",
+    )
+    .await
+    .expect("exchange refreshes once lifetime elapsed");
+
+    assert_eq!(token, fresh_authz);
+    assert_eq!(stub.presented(), ["refresh-1"]);
+    assert_eq!(stub.exchanges(), 1);
+}
+
+#[tokio::test]
+async fn tier1_unexchanged_authz_inherits_login_receipt_for_repo_and_custom_resource() {
+    const AUTH_URL: &str = "oidc+https://tier1-receipt.test.invalid";
+    let now_ms = lore_credential::now_ms();
+    let now_secs = now_ms / 1000;
+    // Login token with 1-hour lifetime received 30 minutes ago, while client clock is 2 hours behind.
+    let login_receipt = token_store::TokenReceipt {
+        received_at: Some(now_ms - 1_800_000),
+        lifetime_ms: Some(3_600_000),
+    };
+    let login_token = jwt_with_iat("alice", "example.com", now_secs + 7200, now_secs + 10800);
+
+    token_store::store_user_token_and_refresh_token_with_receipt(
+        AUTH_URL,
+        "alice",
+        &login_token,
+        vec!["example.com".to_owned()],
+        Some("refresh-1"),
+        0,
+        None,
+        login_receipt,
+    )
+    .await
+    .expect("store login");
+
+    // Tier 1 returns the login token itself as the authorization token.
+    let stub =
+        StubAuthentication::with_exchange(|authn_token, _| Ok(authn_token.to_string()), None);
+    let endpoint = AuthEndpoint::new(AUTH_URL.to_string(), stub);
+    let repo = a_repository();
+
+    let token = exchange(&endpoint, "alice", repo, "example.com".to_string(), "", "")
+        .await
+        .expect("tier 1 repo exchange succeeds");
+    assert_eq!(token, login_token);
+
+    let stored_authz = token_store::load_stored_token_from_store(
+        &authorization_store_key(&endpoint, &repo.to_string()),
+        "alice",
+        token_store::vulnerable_all_tokens(),
+    )
+    .await
+    .expect("stored repo authz entry");
+    assert_eq!(
+        stored_authz.receipt, login_receipt,
+        "tier 1 repo authz must inherit the login token's receipt rather than resetting its lifetime"
+    );
+
+    let custom_token = exchange_custom_resource(
+        &endpoint,
+        "alice",
+        "urc-user-service",
+        "example.com".to_string(),
+        "",
+        "",
+    )
+    .await
+    .expect("tier 1 custom resource exchange succeeds");
+    assert_eq!(custom_token, login_token);
+
+    let stored_custom = token_store::load_stored_token_from_store(
+        &authorization_store_key(&endpoint, "urc-user-service"),
+        "alice",
+        token_store::vulnerable_all_tokens(),
+    )
+    .await
+    .expect("stored custom resource authz entry");
+    assert_eq!(
+        stored_custom.receipt, login_receipt,
+        "tier 1 custom resource authz must inherit the login token's receipt"
+    );
 }

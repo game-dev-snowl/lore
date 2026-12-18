@@ -94,7 +94,7 @@ struct ColdPasses {
 /// Notes an unfinished change on its State where dropped armed ([`State::note_unfinished_change`]):
 /// armed by a C API change before it marks the directories above its node, and disarmed once its
 /// node changed, so a change that fails or is dropped between leaves a note of the directories it
-/// staged with no change below them (H8).
+/// staged with no change below them (the hazard A dropped add or change).
 pub(in crate::state) struct UnfinishedChange<'a>(Option<&'a State>);
 
 /// Under `state-hooks`, the log's record of a served mark's level refused on `read`, the word of
@@ -168,11 +168,56 @@ fn hook_guard(state: &State, event: log::GuardEvent) {
 /// Whether a directory holding `flags` holds both base bits a C API change's climb sets, as its
 /// ancestors then do too, or a climb that set them is on its way up: a climb from it stops there.
 /// A climb that failed midway, on a block it could not load, leaves its levels below marked and
-/// those above not (C12).
+/// those above not (Cancellation).
 #[inline]
 pub(in crate::state) fn holds_base_marks(flags: u16) -> bool {
     let marked = (NodeFlags::Staged | NodeFlags::Dirty).bits();
     flags & marked == marked
+}
+
+/// The action bits of a dirty move, add or copy: the dirty changes of a directory that a staged
+/// change below it stages with it.
+const STAGED_WITH_CONTENT: u16 =
+    (NodeFlags::DirtyMove.bits() | NodeFlags::DirtyAdd.bits() | NodeFlags::DirtyCopy.bits())
+        & NodeFlags::ActionBits.bits();
+
+/// The action bits a bare `Staged` bit takes on a node holding `node`: the dirty move, add or copy
+/// of a node not staged, which a staged change below a directory stages with it. None for a dirty
+/// deletion, which such a change leaves out of the directory, its children keeping theirs.
+#[inline]
+fn staged_with_content(node: u16) -> u16 {
+    let base = (NodeFlags::Staged | NodeFlags::Dirty).bits();
+    let action = node & NodeFlags::ActionBits.bits();
+    if node & base == NodeFlags::Dirty.bits()
+        && action & NodeFlags::DirtyDelete.bits() == 0
+        && action & STAGED_WITH_CONTENT != 0
+    {
+        action
+    } else {
+        0
+    }
+}
+
+/// The flags a dirty mark of `flags` leaves on a node holding `node`: the latest dirty action in
+/// place of the previous one, the staged and merge bits kept. The action bits under a `Staged` bit
+/// are the node's staged action, so on a staged node the mark sets the `Dirty` bit alone: a staged
+/// action stands, and under a bare `Staged` bit, which a staged change below carries, as does the
+/// rehash of a directory a child's staged move left, the dirty action is not recorded. A caller
+/// that stages it with that change marks it staged; a commit that finds such a directory gone
+/// deletes it with what it holds, but keeps it where it holds a child not staged and no gone
+/// directory above it carries a staged change of its own.
+#[inline]
+fn dirty_marked(node: u16, flags: u16) -> u16 {
+    let dirty = NodeFlags::Dirty.bits();
+    if node & NodeFlags::Staged.bits() != 0 {
+        return node | dirty;
+    }
+    let kept = if flags != dirty || node & dirty != 0 {
+        node & !NodeFlags::DirtyBits.bits()
+    } else {
+        node
+    };
+    kept | flags
 }
 
 /// How an unserved mark's target takes extension flags ([`Mark::dirty`]).
@@ -218,6 +263,14 @@ impl Mark {
             dirty: Some((flags, ext, force)),
         }
     }
+
+    /// The deletion `lore file dirty` marks on a node the working tree lacks, in place of its dirty
+    /// action, its extension flags cleared.
+    pub const DIRTY_DELETE: Self = Self::dirty(
+        NodeFlags::DirtyDelete,
+        Ext::Set(NodeExtFlags::NoFlags),
+        true,
+    );
 
     /// A staged change and the matching dirty change, both forced, as the working-tree staging
     /// path records them: a staged change recorded without its dirty counterpart leaves the two
@@ -300,6 +353,20 @@ impl Halves {
         self.staged.is_some() || self.dirty.is_some()
     }
 
+    /// Whether the staged half, climbing with no action of its own, stages the dirty move of
+    /// `node`, a directory: the move of a node not staged, which [`staged_with_content`] stages
+    /// with the change below it.
+    #[inline]
+    fn promotes_move(&self, node: &Node) -> bool {
+        self.staged
+            .is_some_and(|half| half.flags & NodeFlags::ActionBits.bits() == 0)
+            && node.is_directory()
+            && staged_with_content(node.flags)
+                & NodeFlags::DirtyMove.bits()
+                & NodeFlags::ActionBits.bits()
+                != 0
+    }
+
     /// One level of the mark on `node`, under its block's write lock: the staged half, then the
     /// dirty half, each where still climbing, each stopping where `node` holds it already.
     /// Answers whether either wrote; a half that wrote climbs on with the base bit alone, and the
@@ -320,6 +387,9 @@ impl Halves {
                 } else {
                     flags |= node.flags & merge & NodeFlags::StagedMergeConflict.bits();
                 }
+                if flags & NodeFlags::ActionBits.bits() == 0 {
+                    flags |= staged_with_content(node.flags);
+                }
                 node.flags &= !NodeFlags::StagedBits.bits();
                 node.flags |= (NodeFlags::Staged.bits() | flags) & NodeFlags::StagedBits.bits();
                 self.staged = Some(Half {
@@ -339,13 +409,7 @@ impl Halves {
             {
                 self.dirty = None;
             } else {
-                // The latest action replaces the previous one; staged and merge bits stay. The
-                // base bit alone on a clean node keeps the action bits its staged action holds,
-                // which the two halves share.
-                if flags != NodeFlags::Dirty.bits() || node.is_dirty() {
-                    node.flags &= !NodeFlags::DirtyBits.bits();
-                }
-                node.flags |= flags;
+                node.flags = dirty_marked(node.flags, flags);
                 if self.set_ext {
                     node.ext_flags = self.ext;
                     self.set_ext = false;
@@ -362,14 +426,23 @@ impl Halves {
 }
 
 impl State {
-    /// The staged and dirty flags an edit to `node` should record.
-    ///
-    /// A node staged for addition stays staged for addition however it is edited
-    /// afterwards: it is in no revision yet, so there is nothing for a commit to
-    /// record a modification against.
+    /// The staged and dirty flags an edit to `node` records, for the working-tree staging path
+    /// staging a node again and for the C API's modify: a node staged for addition stays an
+    /// addition, as it is in no revision yet for a commit to record a modification against; one
+    /// staged as moved stays a move, which carries the new content; a file marked dirty as moved
+    /// and not staged is staged as moved with the modification beside it, which the commit records
+    /// as a move with modify set; and any other, one staged as copied among them, is staged as
+    /// modified.
     pub fn staged_edit_flags(node: &Node) -> (NodeFlags, NodeFlags) {
         if node.is_staged_add() {
             (NodeFlags::StagedAdd, NodeFlags::DirtyAdd)
+        } else if node.is_staged_move() {
+            (NodeFlags::StagedMove, NodeFlags::DirtyMove)
+        } else if node.is_file() && node.is_dirty_move() && !node.is_staged() {
+            (
+                NodeFlags::StagedMove | NodeFlags::StagedModify,
+                NodeFlags::DirtyMove | NodeFlags::DirtyModify,
+            )
         } else {
             (NodeFlags::StagedModify, NodeFlags::DirtyModify)
         }
@@ -384,7 +457,11 @@ impl State {
     ///
     /// A staged half replaces the target's staged action and keeps its merge flags, a conflict's
     /// resolution and side with them, where the mark sets no merge bit; a mark that sets one, as
-    /// a merge's and a resolve's do, keeps a merge and a conflict and sets the rest.
+    /// a merge's and a resolve's do, keeps a merge and a conflict and sets the rest. A staged half
+    /// setting no action stages a dirty move, add or copy of a node not staged with it; a
+    /// directory's move staged so is noted for the caller to stage whole
+    /// ([`State::take_promoted_moves`]). A dirty half on a staged node sets the `Dirty` bit alone
+    /// ([`dirty_marked`]).
     ///
     /// The unserved tiers' mark: a dirty node is marked before its parent, so a concurrent reader
     /// may see a dirty node under a clean directory until the walk reaches it. An unserved clear
@@ -425,8 +502,12 @@ impl State {
                     let mut wrote = false;
                     let parent = loop {
                         let node = writer.node(Node::index(at));
+                        let promoted = halves.promotes_move(node);
                         if !halves.apply(node) {
                             break None;
+                        }
+                        if promoted {
+                            self.note_promoted_move(at);
                         }
                         wrote = true;
                         lore_trace!("Node {at} marked, now flags {:x}", node.flags);
@@ -475,7 +556,7 @@ impl State {
 
 impl<'s> ServedNodes<'s> {
     /// Marks directory `node` `Dirty` with its ancestors, top-down, as the served chain rule
-    /// requires (C11a): a directory already dirty keeps its action and extension flags, and one
+    /// requires: a directory already dirty keeps its action and extension flags, and one
     /// that is not takes the base `Dirty` bit alone.
     ///
     /// Each level is marked under its parent's block lock and its own, and only where the parent
@@ -494,6 +575,46 @@ impl<'s> ServedNodes<'s> {
     {
         self.state.served_mark(repository, node)
     }
+
+    /// [`Self::node_mark`] of directory `node`, answering whether this mark turned it dirty, read
+    /// under the block lock that marks it: of marks racing on one clean directory, one answers
+    /// `true`. Its ancestors are marked first, then `node` alone under the pair lock with its
+    /// parent. A directory found dirty answers `false` unmarked, keeping any pending clear.
+    pub async fn node_claim(
+        self,
+        repository: &Arc<RepositoryContext>,
+        node: NodeID,
+    ) -> Result<bool, StateError> {
+        let state = self.state;
+        for _ in 0..state.chain_change_attempts() {
+            let block = state
+                .block(repository.clone(), NodeBlock::index(node))
+                .await?;
+            let parent = {
+                let reader = block.read();
+                let held = reader.node(Node::index(node));
+                if held.is_discarded() {
+                    return Err(NodeNotFound.into());
+                }
+                if held.is_dirty() {
+                    return Ok(false);
+                }
+                held.parent
+            };
+            state.served_mark(repository, parent).await?;
+            let parent_block = state
+                .block(repository.clone(), NodeBlock::index(parent))
+                .await?;
+            match state.served_mark_level((parent, &parent_block), (node, &block)) {
+                (Pass::Done, claimed) => return Ok(claimed),
+                (Pass::NotFound, _) => return Err(NodeNotFound.into()),
+                _ => {}
+            }
+        }
+        #[cfg(feature = "state-hooks")]
+        log::arm(&state.hooks, log::Arm::SlowDown);
+        Err(StateError::from(SlowDown))
+    }
 }
 
 /// Whether every node of `path`, a served mark's climb from its target, or the part of it below
@@ -502,8 +623,8 @@ impl<'s> ServedNodes<'s> {
 /// moves a node out of a Discarded directory, so for a Discarded `ancestor`, read before, each
 /// link read top-down still held when the next was read: the target was in a detached subtree
 /// when its own link was read. (A non-Discarded directory inside a detached subtree may still
-/// lose a child to a served reattach where it admits one, which H11's windows can leave
-/// possible; the answer is then a spurious `NodeNotFound`, never a lost change.)
+/// lose a child to a served reattach where it admits one, which an emptiness check outside the
+/// lock can leave possible; the answer is then a spurious `NodeNotFound`, never a lost change.)
 fn hangs_from(path: &[(NodeID, Arc<NodeBlock>)], ancestor: NodeID) -> bool {
     let mut above = ancestor;
     path.iter().rev().all(|(node, block)| {
@@ -676,7 +797,7 @@ impl State {
                         crate::state::node::hooks::Point::DescentStep,
                     )
                     .await;
-                    match self.served_mark_level(parent, (*child, child_block)) {
+                    match self.served_mark_level(parent, (*child, child_block)).0 {
                         Pass::Done => parent = (*child, child_block),
                         // A detached level is the target's only where the path below still
                         // hangs from it.
@@ -819,12 +940,13 @@ impl State {
 
     /// One level of a served mark's descent: under the pair lock, `child`, still below `parent`,
     /// which still admits a served change, takes `Dirty` and loses any pending clear. Reaching the
-    /// root dirties its block, as every walk that marks up to the root does.
+    /// root dirties its block, as every walk that marks up to the root does. Answers how the level
+    /// ended, and whether it turned `child` dirty.
     fn served_mark_level(
         &self,
         (parent, parent_block): (NodeID, &Arc<NodeBlock>),
         (child, child_block): (NodeID, &Arc<NodeBlock>),
-    ) -> Pass {
+    ) -> (Pass, bool) {
         #[cfg(feature = "state-hooks")]
         let _label = log::label(log::Section::ServedMark);
         let mut locks = PairLock::lock((parent, parent_block), (child, child_block));
@@ -835,11 +957,11 @@ impl State {
         if discarded {
             #[cfg(feature = "state-hooks")]
             hook_level_gone(self, child, child, locks.child());
-            return Pass::NotFound;
+            return (Pass::NotFound, false);
         }
         // A child moved away from `parent` follows its new path, whatever became of `parent`.
         if below != parent {
-            return Pass::Retry;
+            return (Pass::Retry, false);
         }
         if parent != ROOT_NODE {
             let held = locks.parent();
@@ -847,12 +969,12 @@ impl State {
             if held.is_discarded() {
                 #[cfg(feature = "state-hooks")]
                 hook_level_gone(self, child, parent, held);
-                return Pass::NotFound;
+                return (Pass::NotFound, false);
             }
             if !held.is_dirty() || parent_block.clear_pending(Node::index(parent)) {
                 drop(locks);
                 self.served_refused();
-                return Pass::Retry;
+                return (Pass::Retry, false);
             }
         }
         if !dirty {
@@ -866,7 +988,7 @@ impl State {
         if parent == ROOT_NODE && !(written && NodeBlock::index(child) == 0) {
             self.dirty_block(parent_block, 0);
         }
-        Pass::Done
+        (Pass::Done, !dirty)
     }
 
     /// Dirties block 0 and the State, as a mark reaching the root does. A mark of the root, or of

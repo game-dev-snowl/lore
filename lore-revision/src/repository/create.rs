@@ -14,24 +14,22 @@ use super::StoreConfig;
 use super::VfsConfig;
 use super::VfsType;
 use super::get_dot_lore_path;
-use super::load_repository_config_from_dot_dir;
 use crate::branch;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
 use crate::hash;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lore::Context;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
+use crate::lore_warn;
 use crate::protocol;
 use crate::repository;
 use crate::util;
 
 /// Data for the event emitted when a repository is created.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryCreateEventData {
     /// Identifier of the created repository.
@@ -44,6 +42,8 @@ pub struct LoreRepositoryCreateEventData {
 
 #[error_set]
 pub enum CreateError {
+    Cancelled,
+    LinkPinsDiverge,
     RepositoryAlreadyExists,
     InvalidPath,
     Disconnected,
@@ -88,24 +88,6 @@ pub enum CreateError {
     TokenNotFound,
     WriteRequired,
     MissingIdentity,
-}
-
-impl EventError for CreateError {
-    fn translated(&self) -> LoreError {
-        match self {
-            CreateError::Disconnected(_) => LoreError::Connection,
-            CreateError::SlowDown(_) => LoreError::SlowDown,
-            CreateError::Oversized(_) => LoreError::Oversized,
-            CreateError::NotFound(_) => LoreError::NotFound,
-            CreateError::RepositoryAlreadyExists(_) => LoreError::AlreadyExists,
-            CreateError::InvalidPath(_) => LoreError::InvalidArguments,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -203,7 +185,7 @@ pub(crate) async fn create_with_metadata(
         // Blame whatever the name actually came from. Without an argument it came from the
         // directory; under `--offline` the argument is the name itself, so calling it a
         // broken URL would point the reader at a scheme they deliberately did not pass.
-        return Err(CreateError::internal(if repository_url.is_empty() {
+        let reason = if repository_url.is_empty() {
             format!("Directory name '{name}' is not a valid repository name, pass a name or URL")
         } else if local_only {
             format!(
@@ -212,7 +194,8 @@ pub(crate) async fn create_with_metadata(
             )
         } else {
             "Invalid repository URL".to_string()
-        }));
+        };
+        return Err(InvalidArguments { reason }.into());
     }
 
     if options.vfs_options.vfs_type == VfsType::Swfs {
@@ -221,12 +204,10 @@ pub(crate) async fn create_with_metadata(
     } else {
         repository::refuse_nesting_in_swfs_mount(path)?;
     }
-    let existing_dot_dir = get_dot_lore_path(path)?;
+    let existing_dot_dir =
+        get_dot_lore_path(path).forward::<CreateError>("finding the Lore directory")?;
     if existing_dot_dir.exists() {
-        let existing_repository_is_swfs =
-            load_repository_config_from_dot_dir(existing_dot_dir.as_path())
-                .is_ok_and(|config| config.vfs_type() == VfsType::Swfs);
-        if call.force() && !existing_repository_is_swfs {
+        if call.force() && repository::force_may_replace(path, &existing_dot_dir) {
             if call.dry_run() {
                 dry_run_created(id_or_new(&options), name, path);
                 return Ok(());
@@ -377,12 +358,14 @@ pub(crate) async fn create_with_metadata(
     }
 
     // The create command goes through dispatch_call, not repository_call,
-    // so the normal spawn_flush_stores path that flushes dirty mutable store
-    // buckets after each command does not run. Flush explicitly to ensure
-    // branch creation, instance registration, and metadata are written
-    // before the process exits — synced to disk only under `--sync-data`, as
-    // every other command's flush is.
-    let _ = repository.flush(call.flush_options()).await;
+    // so the post-command flush of the stores and the instance records
+    // (`RepositoryContext::try_spawn_post_command_flush`) does not run. Flush
+    // explicitly to ensure branch creation, instance registration, and
+    // metadata are written before the process exits — synced to disk only
+    // under `--sync-data`, as every other command's flush is.
+    if let Err(err) = repository.flush(call.flush_options()).await {
+        lore_warn!("Failed to flush the created repository's stores: {err}");
+    }
 
     drop(repository);
     drop(connection);

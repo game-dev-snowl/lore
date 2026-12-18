@@ -97,6 +97,22 @@ fn a_wait_ends_on_its_claims_release_though_the_name_retakes_the_slot() {
     drop(again);
 }
 
+/// Opening the local files of a missing external directory fails, and makes neither it nor
+/// `write/`.
+#[test]
+fn opening_the_local_files_of_a_missing_external_directory_makes_nothing() {
+    let dir = TempDir::new("lore-fuse-open-missing-");
+    let external = dir.path().join("external");
+
+    let opened = LocalFiles::open(&external.join("write"));
+
+    match opened {
+        Ok(_) => panic!("the open succeeded"),
+        Err(error) => assert!(error.is_internal(), "{error}"),
+    }
+    assert!(!external.exists(), "the external directory isn't made");
+}
+
 /// A host file taken aside and dropped before it is settled, as by a panic, goes back.
 #[test]
 fn a_host_file_taken_aside_and_dropped_unsettled_goes_back() {
@@ -155,14 +171,7 @@ fn a_settle_dropped_by_a_panic_releases_its_name_and_wakes_its_waiters() {
 fn a_copy_up_gate_allocates_only_itself() {
     let dir = TempDir::new("lore-fuse-copy-up-gates-");
     let local = LocalFiles::open(&dir.path().join("write")).expect("open");
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    lore_base::allocator::set_allocation_counting(true);
-    let _restore = Restore;
+    let _counting = lore_base::allocator::count_allocations();
     for ino in 2..258 {
         let before = lore_base::allocator::thread_allocation_count();
         let gate = local.copy_up_gate(ino);

@@ -10,23 +10,26 @@ use tokio::task::JoinSet;
 
 use crate::change;
 use crate::change::NodeChange;
+use crate::errors::Cancelled;
 use crate::errors::InvalidArguments;
 use crate::errors::SlowDown;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FilesystemDiffTree;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::with_read_operation;
 use crate::lore_debug;
 use crate::path::emit_path_ignore;
 use crate::repository::RepositoryContext;
 use crate::state;
+use crate::state::DiffFlags;
 use crate::state::State;
 use crate::util::path::RelativePath;
 
 #[error_set]
 pub enum DiffError {
+    Cancelled,
     InvalidArguments,
     SlowDown,
 }
@@ -43,7 +46,9 @@ const PATH_LOOKAHEAD: NonZeroUsize = NonZeroUsize::new(256).expect("a nonzero li
 /// that describe going from revision 'source' to revision 'target',
 /// optionally filtered by a set of paths. Emits each change into `tx` as
 /// the per-path tasks discover them; concurrent per-path tasks may
-/// interleave their items on the channel.
+/// interleave their items on the channel. A link whose node changes is
+/// reported once as a change of its node, under
+/// [`state::DiffFlags::NotesLinkNodes`].
 ///
 /// Each per-path task streams its `state::diff` output directly into the
 /// shared sender, buffering no more than `PATH_LOOKAHEAD`, so a slow
@@ -77,13 +82,14 @@ pub async fn diff_revision_paths(
             let walker_repo = repository.clone();
             let mut walk =
                 state::ChangeStream::spawn_with_lookahead(PATH_LOOKAHEAD, async move |changes| {
-                    state::diff(
+                    state::diff_flagged(
                         walker_repo.clone(),
                         state_source,
                         walker_repo,
                         state_target,
                         path,
                         None,
+                        DiffFlags::NotesLinkNodes,
                         &changes,
                         FilterMode::View,
                     )
@@ -150,7 +156,7 @@ pub async fn diff_filesystem_paths(
     paths: Option<Vec<RelativePath>>,
 ) -> Result<Vec<NodeChange>, DiffError> {
     let filesystem = repository.file_system();
-    with_operation(filesystem, async |operation| {
+    with_read_operation(filesystem, async |operation| {
         diff_filesystem_paths_in(operation, repository, state_from, state_current, paths).await
     })
     .await
@@ -159,7 +165,7 @@ pub async fn diff_filesystem_paths(
 /// The changes every path in `paths` shows against the filesystem, walked concurrently
 /// through one operation.
 async fn diff_filesystem_paths_in(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
     state_current: Arc<State>,
@@ -177,11 +183,11 @@ async fn diff_filesystem_paths_in(
             let mut exists_in_state = false;
             let mut exists_in_filesystem = false;
 
-            let node_link = state_from
-                .find_node_link(repository.clone(), path.as_str())
+            let found = state_from
+                .locate_node(repository.clone(), path.as_str())
                 .await
                 .unwrap_or_default();
-            if node_link.is_valid() {
+            if found.is_valid() {
                 exists_in_state = true;
             } else {
                 let repository_path = path.clone();

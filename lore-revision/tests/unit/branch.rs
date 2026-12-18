@@ -5,14 +5,18 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::TryStreamExt;
 use lore_base::error::AddressNotFound;
 use lore_base::error::Disconnected;
 use lore_base::error::NotAuthorized;
 use lore_base::lore_spawn;
+use lore_base::lore_spawn_blocking;
 use lore_base::runtime::LORE_CONTEXT;
+use lore_base::runtime::core_blocking_threads;
+use lore_base::runtime::thread_counts;
 use lore_base::types::Address;
 use lore_base::types::BranchPoint;
 use lore_base::types::Context;
@@ -23,65 +27,75 @@ use lore_revision::change;
 use lore_revision::change::FileAction;
 use lore_revision::change::NodeChange;
 use lore_revision::event::LoreEvent;
+use lore_revision::immutable;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreEventCallback;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::lore::*;
+use lore_revision::node::Node;
 use lore_revision::node::NodeFlags;
+use lore_revision::node::ROOT_NODE;
 use lore_revision::relay::EventDispatcher;
 use lore_revision::repository::BranchSwitchOptions;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::SALT_LORE;
 use lore_revision::revision;
 use lore_revision::revision::DiffItem;
 use lore_revision::state;
 use lore_revision::state::State;
-use lore_revision::state::StateData;
+use lore_revision::state::allow_all_repositories;
 use lore_storage::KeyType;
 use lore_storage::MutableStore;
+use lore_storage::ReadOptions;
 use lore_storage::StoreError;
 use lore_storage::WriteOptions;
 use lore_transport::ProtocolError;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+mod advance;
+mod carry;
+mod merge_source;
 mod push;
 mod races;
+mod repin;
 
 use lore_revision::branch::*;
+pub(crate) use lore_revision::test_util::write_not_a_state;
+use lore_revision::test_util::write_state_revision;
 use lore_revision::util::path::RelativePathBuf;
+use lore_storage::test_util::Answered;
+use lore_storage::test_util::HookedImmutableStore;
+use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::ImmutableCall;
+use lore_storage::test_util::StoreCall;
+use lore_storage::test_util::answered;
 
 use crate::helper::committed_repository;
 use crate::helper::create_branch_on_instance;
 use crate::helper::forced_execution;
 use crate::helper::in_memory;
+use crate::helper::recorded;
 use crate::helper::setup_test_execution;
 use crate::helper::stage_paths;
 use crate::helper::test_execution_with;
 use crate::helper::test_file_write;
-use crate::hooked_store::Answered;
-use crate::hooked_store::HookedStore;
-use crate::hooked_store::StoreCall;
-use crate::hooked_store::answered;
 use crate::paged_remote::PagedRemote;
 use crate::paged_remote::above_unverified;
+use crate::paged_remote::anchors;
+use crate::paged_remote::branch_metadata;
 use crate::paged_remote::client_stores;
 use crate::paged_remote::hooked_client_stores;
+use crate::paged_remote::paging_remote;
+use crate::paged_remote::remote_line;
 use crate::paged_remote::writing_client_on;
-
-fn branch_id(byte: u8) -> BranchId {
-    BranchId::from([byte; 16])
-}
-
-fn revision(byte: u8) -> Hash {
-    Hash::from([byte; 32])
-}
-
-fn branch_point(branch: u8, revision_byte: u8) -> BranchPoint {
-    BranchPoint {
-        branch: branch_id(branch),
-        revision: revision(revision_byte),
-    }
-}
+use crate::race_fixture::branch_id;
+use crate::race_fixture::branch_point;
+use crate::race_fixture::create_on;
+use crate::race_fixture::mapped;
+pub(crate) use crate::race_fixture::null_repository;
+use crate::race_fixture::revision;
+use crate::race_fixture::with_execution;
 
 /// Names bytes that are not metadata, stored in `repository`'s local store, as the metadata of
 /// `branch`, so a read of the local copy fails.
@@ -109,6 +123,42 @@ pub(crate) async fn store_unreadable_metadata(
     mutable_store_metadata(repository.clone(), branch, hash)
         .await
         .expect("storing the metadata hash");
+}
+
+/// The keys of a branch's values in the mutable store hash the lower-case hex of the repository
+/// and branch ids, whose digits here cover `0` to `f`: the expected values are the keys the stores
+/// already hold for these ids, so a change to the encoding fails here.
+#[test]
+fn branch_keys_hash_the_lower_case_hex_of_the_ids() {
+    let repository: RepositoryId = "00112233445566778899aabbccddeeff"
+        .parse()
+        .expect("a repository id");
+    let branch: BranchId = "fedcba98765432100123456789abcdef"
+        .parse()
+        .expect("a branch id");
+    let key = |hex: &str| hex.parse::<Hash>().expect("a key");
+
+    assert_eq!(
+        [
+            mutable_key(SALT_LORE, LATEST, repository, branch),
+            revision_step_key(SALT_LORE, repository, branch, 1234, 100),
+            revision_list_step_key(SALT_LORE, repository, branch, 1234, 100),
+        ],
+        [
+            (
+                key("8814b6c01de6ebaf28014bba0d7c525fa2e22d65fe9edb78be95e0cb6c6c0a3d"),
+                KeyType::BranchLatestPointer
+            ),
+            (
+                key("0559528277025a9a765665a5912c0c47993dc4d4a4cfd1a641f3c2ca999aad10"),
+                KeyType::Untyped
+            ),
+            (
+                key("c85784409597ca859b4bc8922b30ccf7b2300de0080ce9da7ff2ee3dced2f4a6"),
+                KeyType::Untyped
+            ),
+        ]
+    );
 }
 
 /// A branch merging the branch it was created from: the shared branch is the
@@ -250,41 +300,64 @@ fn empty_stacks_are_unresolvable() {
     );
 }
 
-/// Run a body with an execution context installed, which the revision store
-/// reads through `execution_context()`.
-async fn with_execution<F: Future>(body: F) -> F::Output {
-    let execution = Arc::new(lore_revision::interface::ExecutionContext::new_client(
-        lore_revision::interface::LoreGlobalArgs::default(),
-        lore_revision::relay::EventDispatcher::no_dispatch(),
-    ));
-    lore_base::runtime::LORE_CONTEXT
-        .scope(execution, body)
-        .await
+/// A child branch's stack is its branch point, then the parent's stack: the one the parent's
+/// metadata holds, the one branch point an older client recorded without a stack, or none.
+#[test]
+fn child_stack_puts_the_branch_point_ahead_of_the_parents_stack() {
+    let point = branch_point(9, 90);
+    let parent = |stack: Vec<BranchPoint>| {
+        let mut metadata = lore_revision::metadata::Metadata::new();
+        metadata_populate(&mut metadata, branch_id(1), "parent", "", "ana", 0, stack)
+            .expect("populates the parent's metadata");
+        metadata
+    };
+    let mut older = lore_revision::metadata::Metadata::new();
+    older
+        .set_context(PARENT_DEPRECATED, branch_id(2))
+        .expect("sets the parent");
+    older
+        .set_hash(BRANCH_POINT_DEPRECATED, revision(20))
+        .expect("sets the branch point");
+
+    assert_eq!(
+        child_stack(
+            point.clone(),
+            &parent(vec![branch_point(2, 20), branch_point(3, 30)])
+        ),
+        [point.clone(), branch_point(2, 20), branch_point(3, 30)]
+    );
+    assert_eq!(
+        child_stack(point.clone(), &older),
+        [point.clone(), branch_point(2, 20)]
+    );
+    assert_eq!(child_stack(point.clone(), &parent(Vec::new())), [point]);
 }
 
-/// A repository backed by in-memory stores and no remote, so every read has to
-/// come from the revisions the test wrote.
-pub(crate) async fn null_repository() -> Arc<RepositoryContext> {
-    let immutable_store = lore_storage::local::immutable_store::create(
-        None::<&str>,
-        lore_storage::local::immutable_store::ImmutableStoreCreateOptions::none(),
-        false,
-        lore_storage::ImmutableStoreSettings::default(),
-    )
-    .await
-    .expect("in-memory immutable store");
-    let mutable_store = lore_storage::local::mutable_store::create(
-        None::<&str>,
-        lore_storage::MutableStoreSettings::default(),
-        immutable_store.clone(),
-    )
-    .await
-    .expect("in-memory mutable store");
+/// The creator filter reads a blob's creator only where it names one: with no filter, a blob
+/// without a creator, as older clients wrote, costs no allocation, where a read of the missing
+/// entry would build an error. A filter keeps a blob whose creator equals it, compared
+/// case-sensitively, and leaves out a blob without a creator.
+#[test]
+fn metadata_creator_matches_reads_the_creator_only_for_a_filter() {
+    let mut creatorless = lore_revision::metadata::Metadata::new();
+    creatorless
+        .set_string(NAME, "older")
+        .expect("sets the name");
+    let mut by_ana = lore_revision::metadata::Metadata::new();
+    by_ana.set_string(CREATOR, "ana").expect("sets the creator");
 
-    Arc::new(RepositoryContext::new_null_context(
-        immutable_store,
-        mutable_store,
-    ))
+    let (kept, allocated) = crate::util::allocations_during(|| {
+        metadata_creator_matches(None, std::hint::black_box(&creatorless))
+    });
+
+    assert!(kept);
+    assert_eq!(
+        allocated, 0,
+        "allocations of a creator read no filter needs"
+    );
+    assert!(!metadata_creator_matches(Some("ana"), &creatorless));
+    assert!(metadata_creator_matches(Some("ana"), &by_ana));
+    assert!(!metadata_creator_matches(Some("Ana"), &by_ana));
 }
 
 /// Write a revision carrying nothing but its parent and number, which is all
@@ -315,21 +388,11 @@ pub(crate) async fn write_branch_revision(
     revision_number: u64,
     distinguisher: u8,
 ) -> Hash {
-    let token = repository
-        .try_write_token()
-        .expect("a null context carries a write token");
-    let state = State::new();
-    state.set_parent_self(parent);
-    state.set_revision_number(revision_number);
-    state.set_metadata_hash(revision(distinguisher));
-    state
-        .serialize(repository.clone(), token)
-        .await
-        .expect("serializing the revision state")
+    write_state_revision(repository, parent, revision_number, revision(distinguisher)).await
 }
 
 /// Write a merge revision, carrying the revision merged in as its other parent.
-async fn write_merge_revision(
+pub(crate) async fn write_merge_revision(
     repository: &Arc<RepositoryContext>,
     parent_self: Hash,
     parent_other: Hash,
@@ -363,20 +426,6 @@ pub(crate) async fn write_line(
         line.push(parent);
     }
     line
-}
-
-/// Write a blob of a revision state's size that is not a revision state: zeroed, so its header
-/// lacks the state magic. Read as a state, it is a revision numbered 0 without parents.
-pub(crate) async fn write_not_a_state(repository: &Arc<RepositoryContext>) -> Hash {
-    lore_revision::immutable::write(
-        repository.clone(),
-        Context::default(),
-        Bytes::from(vec![0u8; size_of::<StateData>()]),
-        WriteOptions::default(),
-    )
-    .await
-    .expect("writes the blob")
-    .hash
 }
 
 /// The branch point of a branch that has not moved since it was created is
@@ -800,8 +849,7 @@ async fn common_ancestor_of_equal_numbered_points_is_where_lines_meet() {
 }
 
 /// Nothing found either way still answers, with the older of the two branch
-/// points. It is a guess, and it beats refusing a diff the caller cannot
-/// repair.
+/// points. That point is a guess. The caller's merge search checks it.
 #[tokio::test]
 async fn common_ancestor_falls_back_to_the_older_branch_point() {
     Box::pin(with_execution(async {
@@ -834,6 +882,27 @@ async fn common_ancestor_falls_back_to_the_older_branch_point() {
         );
     }))
     .await;
+}
+
+/// The common ancestor [`search_common_ancestor_from_merges`] finds.
+async fn find_common_ancestor_from_merges(
+    repository: Arc<RepositoryContext>,
+    source_branch: BranchId,
+    source_revision: Hash,
+    target_branch: BranchId,
+    target_revision: Hash,
+    floor_revision: Hash,
+) -> Result<Option<Hash>, BranchError> {
+    Box::pin(search_common_ancestor_from_merges(
+        repository,
+        source_branch,
+        source_revision,
+        target_branch,
+        target_revision,
+        floor_revision,
+    ))
+    .await
+    .map(|search| search.found)
 }
 
 /// A trunk 2000 revisions past the branch point, against a search depth of 500,
@@ -964,6 +1033,312 @@ async fn common_ancestor_is_what_the_trunk_already_merged_of_the_branch() {
         );
     }))
     .await;
+}
+
+/// Two branches that parted at a branch point and never merged. Both walks reach the branch
+/// point, and nothing above it, so the search proves that no merge joins them.
+#[tokio::test]
+async fn merges_search_proves_nothing_joins_branches_that_never_merged() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let trunk = write_line(&repository, Hash::default(), 1, 1500).await;
+        let branch_point = trunk[999];
+        let trunk_tip = *trunk.last().expect("the trunk has revisions");
+        let branch_first = write_branch_revision(&repository, branch_point, 1001, 230).await;
+        let branch_tip = write_branch_revision(&repository, branch_first, 1002, 231).await;
+
+        let search = search_common_ancestor_from_merges(
+            repository,
+            branch_id(9),
+            trunk_tip,
+            branch_id(1),
+            branch_tip,
+            branch_point,
+        )
+        .await
+        .expect("the walk must not fail on readable history");
+
+        assert_eq!(
+            search,
+            MergeSearch {
+                found: Some(branch_point),
+                none_above_floor: true,
+                floor_unrefuted: false,
+            },
+            "Only the branch point is reached from both sides"
+        );
+    }))
+    .await;
+}
+
+/// The branch merged the trunk once since the branch point, so the search finds a base above
+/// the floor and proves nothing about merges.
+#[tokio::test]
+async fn merges_search_proves_nothing_once_a_merge_joins_the_branches() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let trunk = write_line(&repository, Hash::default(), 1, 1500).await;
+        let branch_point = trunk[999];
+        let merged_in = trunk[1199];
+        let trunk_tip = *trunk.last().expect("the trunk has revisions");
+        let branch_first = write_branch_revision(&repository, branch_point, 1001, 240).await;
+        let branch_merge = write_merge_revision(&repository, branch_first, merged_in, 1201).await;
+
+        let search = search_common_ancestor_from_merges(
+            repository,
+            branch_id(9),
+            trunk_tip,
+            branch_id(1),
+            branch_merge,
+            branch_point,
+        )
+        .await
+        .expect("the walk must not fail on readable history");
+
+        assert_eq!(
+            search,
+            MergeSearch {
+                found: Some(merged_in),
+                none_above_floor: false,
+                floor_unrefuted: false,
+            },
+            "The merged revision is the base, above the floor"
+        );
+    }))
+    .await;
+}
+
+/// Both walks first reach a revision below the floor, the branch point of a floor only the source
+/// holds, so the search stops above a revision the target merged from the source's history, which
+/// it never read. That revision is numbered above the base, so the search proves nothing about
+/// merges.
+#[tokio::test]
+async fn merges_search_proves_nothing_where_the_walks_meet_below_the_floor() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let trunk = write_line(&repository, Hash::default(), 1, 5).await;
+        let branch_point = trunk[4];
+        let merged = write_branch_revision(&repository, branch_point, 6, 200).await;
+        let floor = write_branch_revision(&repository, merged, 10, 201).await;
+        let source = write_merge_revision(&repository, branch_point, floor, 11).await;
+        let target = write_merge_revision(&repository, branch_point, merged, 12).await;
+
+        let search = search_common_ancestor_from_merges(
+            repository,
+            branch_id(9),
+            source,
+            branch_id(1),
+            target,
+            floor,
+        )
+        .await
+        .expect("the walk must not fail on readable history");
+
+        assert_eq!(
+            search,
+            MergeSearch {
+                found: Some(branch_point),
+                none_above_floor: false,
+                floor_unrefuted: false,
+            },
+            "The target merged a revision of the source's history above the base"
+        );
+    }))
+    .await;
+}
+
+/// A merged revision one walk cannot read leaves part of its history unwalked, so the search
+/// finds the branch point both walks reach and proves nothing about merges.
+#[tokio::test]
+async fn merges_search_proves_nothing_where_a_revision_cannot_be_read() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let trunk = write_line(&repository, Hash::default(), 1, 20).await;
+        let branch_point = trunk[9];
+        let trunk_tip = *trunk.last().expect("the trunk has revisions");
+        let branch_first = write_branch_revision(&repository, branch_point, 11, 250).await;
+        let unreadable = Hash::from([0x5A; 32]);
+        let branch_merge = write_merge_revision(&repository, branch_first, unreadable, 21).await;
+
+        let search = search_common_ancestor_from_merges(
+            repository,
+            branch_id(9),
+            trunk_tip,
+            branch_id(1),
+            branch_merge,
+            branch_point,
+        )
+        .await
+        .expect("the walks meet at the branch point");
+
+        assert_eq!(
+            search,
+            MergeSearch {
+                found: Some(branch_point),
+                none_above_floor: false,
+                floor_unrefuted: false,
+            },
+            "The merged revision may join the branches above the branch point"
+        );
+    }))
+    .await;
+}
+
+/// A base that cannot be read leaves the search without a floor, so walks that never meet prove
+/// nothing about merges above it.
+#[tokio::test]
+async fn merges_search_proves_nothing_where_the_base_cannot_be_read() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let one = write_line(&repository, Hash::default(), 1, 5).await;
+        let other = write_line(&repository, Hash::default(), 101, 5).await;
+
+        let search = search_common_ancestor_from_merges(
+            repository,
+            branch_id(9),
+            *one.last().expect("the line has revisions"),
+            branch_id(1),
+            *other.last().expect("the line has revisions"),
+            Hash::from([0x5B; 32]),
+        )
+        .await
+        .expect("the walks read both lines");
+
+        assert_eq!(
+            search,
+            MergeSearch {
+                found: None,
+                none_above_floor: false,
+                floor_unrefuted: false,
+            },
+            "Without the base the search has no floor to prove anything above"
+        );
+    }))
+    .await;
+}
+
+/// The walks read a line the local store lacks from the remote a page at a time, down to the
+/// floor, rather than a revision per request.
+#[tokio::test]
+async fn merges_search_reads_a_remote_line_a_page_at_a_time() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let mut line: Vec<crate::paged_remote::RemoteRevision> = Vec::new();
+            for number in 1..=20 {
+                let parent = line.last().map_or(Hash::default(), |below| below.signature);
+                line.push(
+                    crate::paged_remote::remote_revision(number, parent, Hash::from([0xA0; 32]))
+                        .await,
+                );
+            }
+            let tip = line[19].signature;
+            let remote = Arc::new(
+                PagedRemote::new(branch_id(9), tip).holding(&line).page(
+                    crate::paged_remote::Anchor::Signature(tip),
+                    line.iter()
+                        .rev()
+                        .zip((1..=20).rev())
+                        .map(|(revision, number)| (number, revision.signature))
+                        .collect(),
+                    Hash::default(),
+                ),
+            );
+            let stores = client_stores().await;
+            // A local revision on a branch from revision 4 of the remote line, the floor.
+            let state = State::new();
+            state.set_parent_self(line[3].signature);
+            state.set_revision_number(5);
+            let token = stores
+                .writer
+                .try_write_token()
+                .expect("a null context carries a write token");
+            let local = state
+                .serialize(stores.writer.clone(), token)
+                .await
+                .expect("serializing the local revision");
+            let client = crate::paged_remote::client_on(&stores, remote.clone());
+
+            let search = search_common_ancestor_from_merges(
+                client,
+                branch_id(9),
+                tip,
+                branch_id(1),
+                local,
+                local,
+            )
+            .await
+            .expect("the walks read the remote line");
+
+            assert_eq!(
+                search,
+                MergeSearch {
+                    found: None,
+                    none_above_floor: true,
+                    floor_unrefuted: false,
+                }
+            );
+            assert_eq!(
+                remote.lists(),
+                1,
+                "One page holds the line down to the floor"
+            );
+        })
+        .await;
+}
+
+/// A line too long for the walk's first two pages is read by its pages ahead, by number on the
+/// branch its revisions were created on, and the search answers as it does reading each page by
+/// hash signature.
+#[tokio::test]
+async fn merges_search_reads_a_long_remote_line_ahead_by_number() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let stores = client_stores().await;
+            let metadata = branch_metadata(&stores, branch_id(9)).await;
+            let line = remote_line(1000, metadata).await;
+            let latest = line[999].signature;
+            let remote = Arc::new(paging_remote(branch_id(9), &line));
+            // A local revision on a branch from revision 4 of the remote line, the floor.
+            let state = State::new();
+            state.set_parent_self(line[3].signature);
+            state.set_revision_number(5);
+            let token = stores
+                .writer
+                .try_write_token()
+                .expect("a null context carries a write token");
+            let local = state
+                .serialize(stores.writer.clone(), token)
+                .await
+                .expect("serializing the local revision");
+            let client = crate::paged_remote::client_on(&stores, remote.clone());
+
+            let search = search_common_ancestor_from_merges(
+                client,
+                branch_id(9),
+                latest,
+                branch_id(1),
+                local,
+                local,
+            )
+            .await
+            .expect("the walks read the remote line");
+
+            assert_eq!(
+                search,
+                MergeSearch {
+                    found: None,
+                    none_above_floor: true,
+                    floor_unrefuted: false,
+                }
+            );
+            let (signatures, numbers) = anchors(&remote);
+            assert_eq!(
+                (signatures.len(), numbers.len()),
+                (2, 8),
+                "The two pages from latest are read by signature, the eight below by number"
+            );
+        })
+        .await;
 }
 
 /// The source carries the earlier merge, and the revision it took sits 1500
@@ -1104,6 +1479,616 @@ async fn common_ancestor_is_absent_only_for_unshared_stacks() {
         .expect("unshared stacks are not a failure of the search");
 
         assert_eq!(found, None);
+    }))
+    .await;
+}
+
+/// A stack naming its parent alone, as a linked repository's branches record it, completes from
+/// the stacks of the branches it names, up to the branch that names none.
+#[tokio::test]
+async fn a_stack_naming_its_parent_alone_completes_from_its_parents_stack() {
+    Box::pin(with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let (main, feature) = (branch_id(1), branch_id(2));
+        for (branch, stack) in [(main, vec![]), (feature, stack_of(&[main]))] {
+            let mut metadata = lore_revision::metadata::Metadata::new();
+            metadata_populate(&mut metadata, branch, "branch", "", "ana", 0, stack)
+                .expect("populating the branch's metadata");
+            let hash = metadata
+                .serialize(writer.clone())
+                .await
+                .expect("storing the branch's metadata");
+            mutable_store_metadata(writer.clone(), branch, hash)
+                .await
+                .expect("storing the branch's local metadata hash");
+        }
+
+        let mut stack = stack_of(&[feature]);
+        complete_stack(writer, &mut stack)
+            .await
+            .expect("completing the stack");
+
+        assert_eq!(stack, stack_of(&[feature, main]));
+    }))
+    .await;
+}
+
+/// A trunk of eight revisions on branch 9, and a revision of branch 1 made on trunk revision 3.
+/// The stack of branch 1 records the trunk revision numbered `recorded` as its branch point.
+/// Answers the repository, the trunk oldest first, and the revision of branch 1.
+async fn branched_at_three_recording(recorded: usize) -> (Arc<RepositoryContext>, Vec<Hash>, Hash) {
+    let repository = null_repository().await;
+    let trunk = write_line(&repository, Hash::default(), 1, 8).await;
+    let branched = write_branch_revision(&repository, trunk[2], 4, 210).await;
+    store_local_metadata(
+        &repository,
+        branch_id(1),
+        vec![BranchPoint {
+            branch: branch_id(9),
+            revision: trunk[recorded - 1],
+        }],
+        None,
+    )
+    .await;
+    (repository, trunk, branched)
+}
+
+/// Resolves the base of the branch [`branched_at_three_recording`] makes and the trunk's latest
+/// revision, first with the branch as the source and then as the target. Answers the trunk and
+/// the two results.
+async fn bases_of_branch_and_trunk(
+    recorded: usize,
+) -> (Vec<Hash>, [(&'static str, Result<Hash, BranchError>); 2]) {
+    let (repository, trunk, branched) = branched_at_three_recording(recorded).await;
+    let into_trunk = resolve_diff3_base(
+        repository.clone(),
+        branch_id(1),
+        branched,
+        branch_id(9),
+        trunk[7],
+    )
+    .await;
+    let into_branch =
+        resolve_diff3_base(repository, branch_id(9), trunk[7], branch_id(1), branched).await;
+    let bases = [
+        ("the branch into the trunk", into_trunk),
+        ("the trunk into the branch", into_branch),
+    ];
+    (trunk, bases)
+}
+
+/// A recorded branch point that both histories hold is the base. The result is the same with
+/// the branch as the source and as the target.
+#[tokio::test]
+async fn diff_base_is_the_branch_point_both_histories_hold() {
+    Box::pin(with_execution(async {
+        let (trunk, bases) = bases_of_branch_and_trunk(3).await;
+
+        for (direction, base) in bases {
+            assert_eq!(base.expect(direction), trunk[2], "{direction}");
+        }
+    }))
+    .await;
+}
+
+/// The branch was made on trunk revision 3, and its stack records trunk revision 6 as its branch
+/// point. The branch's history does not hold revision 6. With revision 6 as the base, the branch
+/// appears to have undone the trunk's changes in revisions 4 to 6, and a merge would revert
+/// them. The resolve refuses that base, with the branch as the source and as the target.
+#[tokio::test]
+async fn diff_base_outside_the_history_of_a_branch_is_refused() {
+    Box::pin(with_execution(async {
+        let (_, bases) = bases_of_branch_and_trunk(6).await;
+
+        for (direction, base) in bases {
+            let error = base.expect_err(direction);
+            assert!(error.is_divergent(), "{direction}: {error:?}");
+        }
+    }))
+    .await;
+}
+
+/// Two revisions of one branch that share no history have no base. A branch with no branch
+/// point has no candidate, and the resolve is refused. A branch point that only the source's
+/// history holds is no base either, and the resolve is refused.
+#[tokio::test]
+async fn diff_base_of_one_branch_is_refused_where_its_revisions_share_no_history() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let trunk = write_line(&repository, Hash::default(), 1, 6).await;
+        let on_trunk = write_branch_revision(&repository, trunk[5], 7, 220).await;
+        let elsewhere = write_line(&repository, Hash::default(), 101, 3).await;
+
+        let error = resolve_diff3_base(
+            repository.clone(),
+            branch_id(1),
+            on_trunk,
+            branch_id(1),
+            elsewhere[2],
+        )
+        .await
+        .expect_err("a branch with no branch point");
+        assert!(error.is_divergent(), "no branch point: {error:?}");
+
+        store_local_metadata(
+            &repository,
+            branch_id(1),
+            vec![BranchPoint {
+                branch: branch_id(9),
+                revision: trunk[5],
+            }],
+            None,
+        )
+        .await;
+        let error = resolve_diff3_base(
+            repository,
+            branch_id(1),
+            on_trunk,
+            branch_id(1),
+            elsewhere[2],
+        )
+        .await
+        .expect_err("a branch point only the source's history holds");
+        assert!(error.is_divergent(), "a branch point: {error:?}");
+    }))
+    .await;
+}
+
+/// One side is a staged state, numbered 0. The walk from the staged state stops on that state
+/// and reads none of its history, so the walks neither confirm nor refute the branch point that
+/// the state's branch records. That branch point stays the base, and the resolve answers
+/// `NoneAboveBase`. The result is the same with the staged state as the source and as the
+/// target. A staged merge state resolves the same way: its walk reads neither parent, so the
+/// revision it merged does not become the base.
+#[tokio::test]
+async fn diff_base_of_a_staged_state_is_its_recorded_branch_point() {
+    Box::pin(with_execution(async {
+        let (repository, trunk, branched) = branched_at_three_recording(3).await;
+        let staged = write_branch_revision(&repository, branched, 0, 212).await;
+        let staged_merge = write_merge_revision(&repository, branched, trunk[5], 0).await;
+
+        for (kind, staged) in [("a staged state", staged), ("a staged merge", staged_merge)] {
+            let into_trunk = resolve_diff3_base_and_merges(
+                repository.clone(),
+                branch_id(1),
+                staged,
+                branch_id(9),
+                trunk[7],
+            )
+            .await;
+            let into_branch = resolve_diff3_base_and_merges(
+                repository.clone(),
+                branch_id(9),
+                trunk[7],
+                branch_id(1),
+                staged,
+            )
+            .await;
+
+            for (direction, resolved) in [("into the trunk", into_trunk), ("from it", into_branch)]
+            {
+                assert_eq!(
+                    resolved.unwrap_or_else(|error| panic!("{kind} {direction}: {error:?}")),
+                    (trunk[2], revision::MergesAcross::NoneAboveBase),
+                    "{kind} {direction}"
+                );
+            }
+        }
+
+        let search = search_common_ancestor_from_merges(
+            repository,
+            branch_id(1),
+            staged,
+            branch_id(9),
+            trunk[7],
+            trunk[2],
+        )
+        .await;
+        assert_eq!(
+            search.expect("the walks read both lines"),
+            MergeSearch {
+                found: None,
+                none_above_floor: true,
+                floor_unrefuted: true,
+            },
+            "The staged side's walk reads none of its history"
+        );
+    }))
+    .await;
+}
+
+/// One side is a staged state, numbered 0, and the other side's history does not hold the
+/// candidate. The walk from the other side reads its whole history and never reaches the
+/// candidate, so the candidate is not in both histories and the resolve is refused. The result
+/// is the same with the staged state as the source and as the target.
+#[tokio::test]
+async fn diff_base_of_a_staged_state_is_refused_where_the_other_history_lacks_the_candidate() {
+    Box::pin(with_execution(async {
+        let (repository, trunk, branched) = branched_at_three_recording(3).await;
+        let staged = write_branch_revision(&repository, branched, 0, 216).await;
+        let elsewhere = write_line(&repository, Hash::default(), 101, 3).await;
+
+        let from_staged = resolve_diff3_base(
+            repository.clone(),
+            branch_id(1),
+            staged,
+            branch_id(9),
+            elsewhere[2],
+        )
+        .await;
+        let into_staged = resolve_diff3_base(
+            repository.clone(),
+            branch_id(9),
+            elsewhere[2],
+            branch_id(1),
+            staged,
+        )
+        .await;
+
+        for (direction, base) in [
+            ("the staged state as the source", from_staged),
+            ("the staged state as the target", into_staged),
+        ] {
+            let error = base.expect_err(direction);
+            assert!(error.is_divergent(), "{direction}: {error:?}");
+        }
+
+        let search = search_common_ancestor_from_merges(
+            repository,
+            branch_id(1),
+            staged,
+            branch_id(9),
+            elsewhere[2],
+            trunk[2],
+        )
+        .await;
+        assert_eq!(
+            search.expect("the walks read both lines"),
+            MergeSearch {
+                found: None,
+                none_above_floor: true,
+                floor_unrefuted: false,
+            },
+            "The other side's walk reads its whole history and never reaches the floor"
+        );
+    }))
+    .await;
+}
+
+/// A staged state on the branch that the other branch was created from is one of the two branch
+/// points, and the branch points can give it as the candidate. The other side's walk reads its
+/// history and never reaches that state, so the resolve is refused. A staged side with no
+/// candidate is refused too. The staged state here has no parent. With one, its line would run
+/// from number 0 up to the parent's number, and `find_common_revision_in_history_lines` fails
+/// on a line whose numbers do not decrease.
+#[tokio::test]
+async fn diff_base_of_a_staged_state_is_refused_without_a_candidate_the_other_side_reaches() {
+    Box::pin(with_execution(async {
+        let (repository, _, branched) = branched_at_three_recording(3).await;
+        let staged_root = write_branch_revision(&repository, Hash::default(), 0, 213).await;
+        let elsewhere = write_line(&repository, Hash::default(), 101, 3).await;
+
+        let candidate_is_staged = resolve_diff3_base(
+            repository.clone(),
+            branch_id(1),
+            branched,
+            branch_id(9),
+            staged_root,
+        )
+        .await;
+        let no_candidate = resolve_diff3_base(
+            repository,
+            branch_id(5),
+            staged_root,
+            branch_id(5),
+            elsewhere[2],
+        )
+        .await;
+
+        for (case, base) in [
+            ("the staged state is the candidate", candidate_is_staged),
+            ("a branch with no branch point", no_candidate),
+        ] {
+            let error = base.expect_err(case);
+            assert!(error.is_divergent(), "{case}: {error:?}");
+        }
+    }))
+    .await;
+}
+
+/// A link merge committed over a change staged inside the link leaves the staged state,
+/// numbered 0, as the first parent of the link's merge revision. The parent of that staged
+/// state is the revision the link pinned before the change was staged.
+/// `test_link_merge_after_one_committed_over_a_staged_change` in
+/// `scripts/test/link/test_link_merge_scoped.py` builds that history with commands. Here that
+/// revision is the candidate. A walk stops on the state numbered 0, so the merge revision's
+/// side never reaches the candidate. That side starts on the merge revision, not on the state
+/// numbered 0, so the resolve is refused although the merge revision's history holds the
+/// candidate, with the merge revision as the source and as the target. A merge revision whose
+/// second parent is the state numbered 0 is refused the same way.
+#[tokio::test]
+async fn diff_base_search_that_stops_on_a_state_numbered_0_below_its_start_is_refused() {
+    Box::pin(with_execution(async {
+        let (repository, trunk, _) = branched_at_three_recording(3).await;
+        let merged_in = write_branch_revision(&repository, trunk[1], 3, 214).await;
+        let staged = write_branch_revision(&repository, trunk[2], 0, 215).await;
+        let merge = write_merge_revision(&repository, staged, merged_in, 4).await;
+        let second_parent_merge = write_merge_revision(&repository, merged_in, staged, 4).await;
+
+        for (kind, merge) in [
+            ("first parent", merge),
+            ("second parent", second_parent_merge),
+        ] {
+            let into_trunk = resolve_diff3_base(
+                repository.clone(),
+                branch_id(1),
+                merge,
+                branch_id(9),
+                trunk[7],
+            )
+            .await;
+            let into_branch = resolve_diff3_base(
+                repository.clone(),
+                branch_id(9),
+                trunk[7],
+                branch_id(1),
+                merge,
+            )
+            .await;
+
+            for (direction, base) in [
+                ("the merge revision as the source", into_trunk),
+                ("the merge revision as the target", into_branch),
+            ] {
+                let error = base.expect_err(&format!("{kind}, {direction}"));
+                assert!(error.is_divergent(), "{kind}, {direction}: {error:?}");
+            }
+        }
+    }))
+    .await;
+}
+
+/// A commit numbers a revision one above its highest-numbered parent, and a staged parent
+/// counts as 0.
+/// So a merge revision committed on a staged state can be numbered at or below the revision
+/// that state was staged on. Here that revision is the candidate. A walk stops at a revision
+/// numbered at or below the candidate without reading its parents, so the walk from the merge
+/// revision never reaches the state numbered 0. The resolve is refused although the merge
+/// revision's history holds the candidate.
+#[tokio::test]
+async fn diff_base_below_a_merge_revision_numbered_no_higher_is_refused() {
+    Box::pin(with_execution(async {
+        let (repository, trunk, _) = branched_at_three_recording(3).await;
+        let merged_in = write_branch_revision(&repository, trunk[0], 2, 218).await;
+        let staged = write_branch_revision(&repository, trunk[2], 0, 219).await;
+        let merge = write_merge_revision(&repository, staged, merged_in, 3).await;
+
+        let into_trunk = resolve_diff3_base(
+            repository.clone(),
+            branch_id(1),
+            merge,
+            branch_id(9),
+            trunk[7],
+        )
+        .await;
+        let into_branch =
+            resolve_diff3_base(repository, branch_id(9), trunk[7], branch_id(1), merge).await;
+
+        for (direction, base) in [
+            ("the merge revision as the source", into_trunk),
+            ("the merge revision as the target", into_branch),
+        ] {
+            let error = base.expect_err(direction);
+            assert!(error.is_divergent(), "{direction}: {error:?}");
+        }
+    }))
+    .await;
+}
+
+/// Both sides are staged states, each on a revision of its own branch, and both branches record
+/// the same branch point. Neither walk reads its side's history, so neither refutes the branch
+/// point, and it stays the base.
+#[tokio::test]
+async fn diff_base_of_two_staged_states_is_their_recorded_branch_point() {
+    Box::pin(with_execution(async {
+        let (repository, trunk, branched) = branched_at_three_recording(3).await;
+        store_local_metadata(
+            &repository,
+            branch_id(2),
+            vec![BranchPoint {
+                branch: branch_id(9),
+                revision: trunk[2],
+            }],
+            None,
+        )
+        .await;
+        let other_branched = write_branch_revision(&repository, trunk[2], 4, 220).await;
+        let staged = write_branch_revision(&repository, branched, 0, 221).await;
+        let other_staged = write_branch_revision(&repository, other_branched, 0, 222).await;
+
+        let base = resolve_diff3_base(repository, branch_id(1), staged, branch_id(2), other_staged)
+            .await
+            .expect("no walk refutes the branch point");
+
+        assert_eq!(base, trunk[2]);
+    }))
+    .await;
+}
+
+/// Two branches whose stacks record the zero revision as their branch point on the branch they
+/// share have no candidate. Each side is a staged state on a line of its own branch, so the walk
+/// of each side starts and stops on a state numbered 0 that has a parent, and the search answers
+/// `floor_unrefuted`. With no candidate to keep, the resolve is refused. It does not answer the
+/// zero revision.
+#[tokio::test]
+async fn diff_base_is_refused_where_both_walks_stop_on_staged_states_and_there_is_no_candidate() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        for branch in [branch_id(1), branch_id(2)] {
+            store_local_metadata(
+                &repository,
+                branch,
+                vec![BranchPoint {
+                    branch: branch_id(9),
+                    revision: Hash::default(),
+                }],
+                None,
+            )
+            .await;
+        }
+        let line = write_line(&repository, Hash::default(), 101, 3).await;
+        let other_line = write_line(&repository, Hash::default(), 201, 3).await;
+        let staged = write_branch_revision(&repository, line[2], 0, 223).await;
+        let other_staged = write_branch_revision(&repository, other_line[2], 0, 224).await;
+
+        let search = search_common_ancestor_from_merges(
+            repository.clone(),
+            branch_id(1),
+            staged,
+            branch_id(2),
+            other_staged,
+            Hash::default(),
+        )
+        .await
+        .expect("the walks read both lines");
+        let error =
+            resolve_diff3_base(repository, branch_id(1), staged, branch_id(2), other_staged)
+                .await
+                .expect_err("branch points that give no candidate");
+
+        assert!(
+            search.found.is_none() && search.floor_unrefuted,
+            "{search:?}"
+        );
+        assert!(error.is_divergent(), "{error:?}");
+    }))
+    .await;
+}
+
+/// A staged state with no parent has no history below it, so its walk leaves nothing unread.
+/// The other side reaches the candidate and the staged side does not, so the resolve is
+/// refused, with the staged state as the source and as the target.
+#[tokio::test]
+async fn diff_base_of_a_staged_state_with_no_parent_is_refused() {
+    Box::pin(with_execution(async {
+        let (repository, trunk, _) = branched_at_three_recording(3).await;
+        let staged_root = write_branch_revision(&repository, Hash::default(), 0, 225).await;
+
+        let from_staged = resolve_diff3_base(
+            repository.clone(),
+            branch_id(1),
+            staged_root,
+            branch_id(9),
+            trunk[7],
+        )
+        .await;
+        let into_staged = resolve_diff3_base(
+            repository.clone(),
+            branch_id(9),
+            trunk[7],
+            branch_id(1),
+            staged_root,
+        )
+        .await;
+
+        for (direction, base) in [
+            ("the staged state as the source", from_staged),
+            ("the staged state as the target", into_staged),
+        ] {
+            let error = base.expect_err(direction);
+            assert!(error.is_divergent(), "{direction}: {error:?}");
+        }
+
+        let search = search_common_ancestor_from_merges(
+            repository,
+            branch_id(1),
+            staged_root,
+            branch_id(9),
+            trunk[7],
+            trunk[2],
+        )
+        .await;
+        assert_eq!(
+            search.expect("the walks read both lines"),
+            MergeSearch {
+                found: None,
+                none_above_floor: true,
+                floor_unrefuted: false,
+            },
+            "The staged state's walk leaves no history unread"
+        );
+    }))
+    .await;
+}
+
+/// A walk stops at a revision it cannot read, and the history below that revision stays unread.
+/// Where the walks then find no common revision, the resolve fails with the read's error. It
+/// does not report the histories as divergent.
+#[tokio::test]
+async fn diff_base_search_that_cannot_read_a_revision_fails_with_the_read() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let trunk = write_line(&repository, Hash::default(), 1, 8).await;
+        let on_missing_parent = write_branch_revision(&repository, revision(0x5C), 4, 211).await;
+        store_local_metadata(
+            &repository,
+            branch_id(1),
+            vec![BranchPoint {
+                branch: branch_id(9),
+                revision: trunk[2],
+            }],
+            None,
+        )
+        .await;
+
+        let error = resolve_diff3_base(
+            repository,
+            branch_id(1),
+            on_missing_parent,
+            branch_id(9),
+            trunk[7],
+        )
+        .await
+        .expect_err("the source's walk reads a revision the store lacks");
+
+        assert!(error.is_not_found(), "{error:?}");
+    }))
+    .await;
+}
+
+/// The remote serves a page from a cached segment, and the page also holds revisions newer than
+/// the one asked for. A branch created from revision 3 of the remote's line does not have those
+/// revisions on its line. The base of that branch and the remote's latest revision is revision 3.
+#[tokio::test]
+async fn diff_base_is_the_branch_point_when_a_remote_page_starts_above_its_anchor() {
+    Box::pin(with_execution(async {
+        let branched = crate::paged_remote::branched_from_cached_segment().await;
+        store_local_metadata(
+            &branched.writer,
+            branch_id(1),
+            vec![BranchPoint {
+                branch: branch_id(7),
+                revision: branched.remote_line[2],
+            }],
+            None,
+        )
+        .await;
+
+        let base = resolve_diff3_base(
+            branched.client,
+            branch_id(1),
+            branched.local,
+            branch_id(7),
+            branched.remote_line[5],
+        )
+        .await
+        .expect("the remote lists both lines");
+
+        assert_eq!(
+            base, branched.remote_line[2],
+            "The local branch was created from revision 3"
+        );
     }))
     .await;
 }
@@ -1444,6 +2429,76 @@ async fn the_auto_resolve_step_does_not_hold_the_text_merge() {
     .await;
 }
 
+/// The text merge runs on the core workers, so a conflict auto-resolves while every core blocking
+/// thread is held.
+#[tokio::test]
+async fn a_conflict_auto_resolves_while_the_core_blocking_pool_is_held() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let state = State::new();
+        let context = Context::from(uuid::Uuid::now_v7());
+        let file = async |name: &str, text: &'static str| {
+            let address = immutable::write(
+                repository.clone(),
+                context,
+                Bytes::from_static(text.as_bytes()),
+                WriteOptions::default(),
+            )
+            .await
+            .expect("writing the file's content");
+            let node = Node {
+                size: text.len() as u64,
+                address,
+                ..in_memory::file(name)
+            };
+            in_memory::add(&state, repository.clone(), ROOT_NODE, node, name).await
+        };
+        let base = file("base", "one\ntwo\nthree\n").await;
+        let mine = file("mine", "one\ntwo\nmine\n").await;
+        let theirs = file("theirs", "theirs\ntwo\nthree\n").await;
+        let change = |to| {
+            let mut change = node_change(
+                &repository,
+                &state,
+                FileAction::Keep,
+                NodeFlags::File,
+                "file.txt",
+                None,
+            );
+            change.from.mapping.node = base;
+            change.to.mapping.node = to;
+            change
+        };
+        let (source, target) = (change(theirs), change(mine));
+
+        let mut releases = Vec::new();
+        for _ in 0..core_blocking_threads(thread_counts()) {
+            let (parked, ready) = tokio::sync::oneshot::channel::<()>();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            drop(lore_spawn_blocking!(move || {
+                let _ = parked.send(());
+                let _ = released.recv();
+            }));
+            ready.await.expect("a blocking thread parks");
+            releases.push(release);
+        }
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(10),
+            try_auto_resolve_conflict(&source, &target),
+        )
+        .await;
+        drop(releases);
+
+        let resolved = resolved
+            .expect("the merge must not wait on the blocking pool")
+            .expect("auto-resolving must succeed")
+            .expect("the text merges cleanly");
+        assert!(resolved.flags.contains(change::Flags::ConflictAutomerged));
+        assert_eq!(resolved.to.mapping.node, mine);
+    }))
+    .await;
+}
+
 /// A resolved conflict replaces the item in place, so the auto-resolve step holds its item
 /// once, and the relay holds no item beside the step.
 #[tokio::test]
@@ -1474,6 +2529,8 @@ async fn each_relayed_diff_item_is_held_once() {
             None,
             None,
             None,
+            revision::MergesAcross::Unknown,
+            revision::LinkSettlement::Tree,
             inner_tx,
         ));
         let relay = relay_revision_diff3(driver, inner_rx, true, &tx);
@@ -1497,15 +2554,6 @@ async fn each_relayed_diff_item_is_held_once() {
 /// The name the name-claim tests claim, release and look up.
 const CLAIMED_NAME: &str = "claimed";
 
-/// The id the mapping of `name` holds in `repository`'s local store, `None` where it holds none.
-async fn mapped(repository: &Arc<RepositoryContext>, name: &str) -> Option<BranchId> {
-    match load_name_to_id_local(repository.clone(), name).await {
-        Ok(id) => Some(id),
-        Err(err) if err.is_branch_not_found() => None,
-        Err(err) => panic!("reading the mapping of {name}: {err:?}"),
-    }
-}
-
 /// Stores `latest` as the latest revision of the id derived from `name`, the shape of a branch
 /// that takes its id from its name.
 async fn store_derived_latest(repository: &Arc<RepositoryContext>, name: &str, latest: Hash) {
@@ -1525,8 +2573,9 @@ async fn name_entries(repository: &Arc<RepositoryContext>) -> Vec<BranchId> {
     let mut entries: Vec<BranchId> = lore_revision::branch::list(repository.clone())
         .await
         .expect("listing the name mappings")
-        .collect()
-        .await;
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("the listing ends without an error");
     entries.sort();
     entries
 }
@@ -1555,6 +2604,7 @@ async fn answering_repository(
             hook,
             answered,
         ),
+        allow_all_repositories(),
     ))
 }
 
@@ -1644,6 +2694,47 @@ async fn archived_name_repository(name: &str) -> Arc<RepositoryContext> {
         .await
         .expect("the holder releases its name");
     repository
+}
+
+/// A teardown whose listing of the name mappings gives up after its first mapping removes the
+/// mapping it listed and leaves the one it never reached.
+#[tokio::test]
+async fn purging_mapped_branches_removes_the_mappings_listed_before_the_listing_gives_up() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let giving_up = Arc::new(RepositoryContext::new_null_context(
+            repository.immutable_store(),
+            HookedStore::giving_up_listing_after(
+                repository
+                    .try_mutable_store_arc()
+                    .expect("a null context holds a write token"),
+                KeyType::BranchId,
+                1,
+            ),
+            allow_all_repositories(),
+        ));
+        let names = [("first", branch_id(1)), ("second", branch_id(2))];
+        for (name, id) in names {
+            claim_name(repository.clone(), name, BranchId::default(), id)
+                .await
+                .expect("an absent mapping is claimed");
+        }
+
+        purge_mapped_branches(giving_up).await;
+
+        let mut left = Vec::new();
+        for (name, id) in names {
+            match mapped(&repository, name).await {
+                None => {}
+                Some(mapped) => {
+                    assert_eq!(mapped, id, "{name}");
+                    left.push(name);
+                }
+            }
+        }
+        assert_eq!(left.len(), 1, "{left:?}");
+    }))
+    .await;
 }
 
 /// A claim against an absent mapping takes the name, and a second claim that read it absent is
@@ -2063,25 +3154,270 @@ async fn lookup_name_local_unwritten_answers_a_held_mapping() {
     .await;
 }
 
-/// A failed read of the name's mapping, or of the latest revision of the id derived from the
-/// name, fails the lookup.
+/// A repository holding a latest revision of the id derived from [`CLAIMED_NAME`], whose metadata
+/// key names bytes that are not metadata.
+async fn corrupt_derived_metadata() -> Arc<RepositoryContext> {
+    let repository = null_repository().await;
+    store_derived_latest(&repository, CLAIMED_NAME, revision(1)).await;
+    store_unreadable_metadata(&repository, fallback_id(CLAIMED_NAME)).await;
+    repository
+}
+
+/// A failed read of the name's mapping, or of the latest revision, the metadata key or the metadata
+/// blob of the id derived from the name, fails the lookup with the read's error.
 #[tokio::test]
 async fn lookup_name_local_unwritten_reports_a_failed_read() {
     Box::pin(with_execution(async {
-        for failing in [KeyType::BranchId, KeyType::BranchLatestPointer] {
-            let repository = hooked_repository(move |call, _key, key_type| match call {
-                StoreCall::Load if key_type == failing => Err(StoreError::from(Disconnected)),
-                _ => Ok(()),
-            })
-            .await;
-
+        let failing_mapping = hooked_repository(|call, _key, key_type| match call {
+            StoreCall::Load if key_type == KeyType::BranchId => Err(StoreError::from(Disconnected)),
+            _ => Ok(()),
+        })
+        .await;
+        let failing_mapping: (&str, _, fn(&BranchError) -> bool) = (
+            "a failed mapping load",
+            failing_mapping,
+            BranchError::is_disconnected,
+        );
+        for (shape, repository, failed) in
+            std::iter::once(failing_mapping).chain(unreadable_derived_branches().await)
+        {
             let found = lookup_name_local_unwritten(repository, CLAIMED_NAME).await;
 
-            assert!(
-                found.as_ref().is_err_and(|err| err.is_disconnected()),
-                "a failed {failing:?} read: got {found:?}"
+            assert!(found.as_ref().is_err_and(failed), "{shape}: got {found:?}");
+        }
+    }))
+    .await;
+}
+
+/// A branch whose id derives from its name, archived as this version archives it (name released,
+/// metadata stamped archived, latest revision kept), names no branch: the lookup in the local
+/// store answers none, the name lookup finds no branch and maps the name to nothing, and a create
+/// takes the name.
+#[tokio::test]
+async fn an_archived_derived_branch_names_no_branch() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        archive_branch(&repository, fallback_id(CLAIMED_NAME), CLAIMED_NAME).await;
+
+        let found = lookup_name_local_unwritten(repository.clone(), CLAIMED_NAME)
+            .await
+            .expect("the lookup reads the local store");
+        let loaded = load_name_to_id(repository.clone(), CLAIMED_NAME).await;
+
+        assert_eq!(found, None);
+        assert!(
+            loaded.as_ref().is_err_and(|err| err.is_branch_not_found()),
+            "got {loaded:?}"
+        );
+        assert_eq!(
+            name_entries(&repository).await,
+            Vec::<BranchId>::new(),
+            "the name lookup maps the name to nothing"
+        );
+        create_root(&repository, branch_id(2), CLAIMED_NAME)
+            .await
+            .expect("the archived branch's name is free");
+        assert_eq!(mapped(&repository, CLAIMED_NAME).await, Some(branch_id(2)));
+    }))
+    .await;
+}
+
+/// The metadata of a branch whose id derives from [`CLAIMED_NAME`], naming it `name`.
+fn derived_metadata(name: &str) -> lore_revision::metadata::Metadata {
+    let mut metadata = lore_revision::metadata::Metadata::new();
+    metadata_populate(
+        &mut metadata,
+        fallback_id(CLAIMED_NAME),
+        name,
+        default_category(),
+        "creator",
+        1,
+        Vec::new(),
+    )
+    .expect("populating the branch's metadata");
+    metadata
+}
+
+/// A repository whose local store holds `metadata` as the metadata of the id derived from
+/// [`CLAIMED_NAME`].
+async fn with_derived_metadata(
+    metadata: lore_revision::metadata::Metadata,
+) -> Arc<RepositoryContext> {
+    let repository = null_repository().await;
+    let hash = metadata
+        .serialize(repository.clone())
+        .await
+        .expect("storing the branch's metadata");
+    mutable_store_metadata(repository.clone(), fallback_id(CLAIMED_NAME), hash)
+        .await
+        .expect("storing the branch's metadata hash");
+    repository
+}
+
+/// A name with no mapping names the id derived from it where that id has a latest revision and no
+/// metadata that says it is archived or names it otherwise: none, metadata naming the branch so in
+/// any case, metadata a restore left, metadata without a name, or a key naming a blob the store
+/// doesn't hold. Metadata naming the branch so is also what an older version's archive leaves
+/// (name released, metadata unchanged), which reads as live: the known limit. The name lookup maps
+/// the name to it.
+#[tokio::test]
+async fn a_live_derived_branch_still_resolves() {
+    Box::pin(with_execution(async {
+        let id = fallback_id(CLAIMED_NAME);
+        let mut restored = derived_metadata(CLAIMED_NAME);
+        restored
+            .set_u64(ARCHIVED, 1)
+            .expect("sets the archive time");
+        restored
+            .set_u64(RESTORED, 2)
+            .expect("sets the restore time");
+        let mut nameless = lore_revision::metadata::Metadata::new();
+        nameless.set_binary(ID, id.data()).expect("sets the id");
+        let unheld = null_repository().await;
+        mutable_store_metadata(unheld.clone(), id, revision(9))
+            .await
+            .expect("storing a metadata hash");
+
+        for (shape, repository) in [
+            ("no metadata", null_repository().await),
+            (
+                "live metadata, as an older version's archive leaves it",
+                with_derived_metadata(derived_metadata(CLAIMED_NAME)).await,
+            ),
+            (
+                "metadata naming it in another case",
+                with_derived_metadata(derived_metadata(&CLAIMED_NAME.to_uppercase())).await,
+            ),
+            ("restored metadata", with_derived_metadata(restored).await),
+            (
+                "metadata without a name",
+                with_derived_metadata(nameless).await,
+            ),
+            ("a metadata blob the store doesn't hold", unheld),
+        ] {
+            store_derived_latest(&repository, CLAIMED_NAME, revision(1)).await;
+
+            let found = lookup_name_local_unwritten(repository.clone(), CLAIMED_NAME)
+                .await
+                .expect("the lookup reads the local store");
+            let loaded = load_name_to_id(repository.clone(), CLAIMED_NAME).await;
+
+            assert_eq!(found, Some(NamedBranch::Derived(id)), "{shape}");
+            assert_eq!(loaded.ok(), Some(id), "{shape}");
+            assert_eq!(
+                mapped(&repository, CLAIMED_NAME).await,
+                Some(id),
+                "{shape}: the name lookup maps the name"
             );
         }
+    }))
+    .await;
+}
+
+/// A branch whose id derives from its name, archived, then restored under another name, holds the
+/// new name alone: the old name names no branch in the local store, the name lookup finds no
+/// branch and maps it to nothing, and a create takes it.
+#[tokio::test]
+async fn a_derived_branch_restored_under_another_name_frees_its_old_name() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let id = fallback_id(CLAIMED_NAME);
+        archive_branch(&repository, id, CLAIMED_NAME).await;
+        create_root(&repository, id, "renamed")
+            .await
+            .expect("the archived branch is restored under another name");
+
+        let found = lookup_name_local_unwritten(repository.clone(), CLAIMED_NAME)
+            .await
+            .expect("the lookup reads the local store");
+        let loaded = load_name_to_id(repository.clone(), CLAIMED_NAME).await;
+
+        assert_eq!(found, None);
+        assert!(
+            loaded.as_ref().is_err_and(|err| err.is_branch_not_found()),
+            "got {loaded:?}"
+        );
+        assert_eq!(
+            name_entries(&repository).await,
+            [id],
+            "the new name alone maps to the branch"
+        );
+        create_root(&repository, branch_id(2), CLAIMED_NAME)
+            .await
+            .expect("the old name is free");
+        assert_eq!(mapped(&repository, CLAIMED_NAME).await, Some(branch_id(2)));
+        assert_eq!(mapped(&repository, "renamed").await, Some(id));
+    }))
+    .await;
+}
+
+/// A branch whose id derives from its name, archived, is restored under its name by a create given
+/// its id, and the name maps to it again.
+#[tokio::test]
+async fn an_archived_derived_branch_is_restored_under_its_name() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let id = fallback_id(CLAIMED_NAME);
+        archive_branch(&repository, id, CLAIMED_NAME).await;
+
+        let restored = create_root(&repository, id, CLAIMED_NAME).await;
+
+        assert_eq!(restored.as_ref().ok(), Some(&id), "got {restored:?}");
+        assert_eq!(mapped(&repository, CLAIMED_NAME).await, Some(id));
+        assert_eq!(
+            lookup_name_local_unwritten(repository.clone(), CLAIMED_NAME)
+                .await
+                .expect("the lookup reads the local store"),
+            Some(NamedBranch::Mapped(id))
+        );
+    }))
+    .await;
+}
+
+/// The lookup in the local store reads the metadata of the id derived from the name from the local
+/// store alone: metadata only the remote holds, which says the branch is archived, reads as a blob
+/// the store doesn't hold, so the branch reads as live, and the local store still lacks the blob.
+#[tokio::test]
+async fn derived_metadata_only_the_remote_holds_reads_as_live() {
+    Box::pin(with_execution(async {
+        let id = fallback_id(CLAIMED_NAME);
+        let source = null_repository().await;
+        let mut archived = derived_metadata(CLAIMED_NAME);
+        archived
+            .set_u64(ARCHIVED, 1)
+            .expect("sets the archive time");
+        let hash = archived
+            .serialize(source.clone())
+            .await
+            .expect("storing the branch's metadata at the remote");
+        let stores = client_stores().await;
+        store_derived_latest(&stores.writer, CLAIMED_NAME, revision(1)).await;
+        mutable_store_metadata(stores.writer.clone(), id, hash)
+            .await
+            .expect("storing the branch's metadata hash");
+        let storage = crate::immutable::serving::serving_remote(
+            &source,
+            crate::immutable::serving::Serving::default(),
+        );
+        let remote = PagedRemote::new(branch_id(7), Hash::default());
+        let client =
+            crate::paged_remote::client_on_storage(&stores, Arc::new(remote), vec![storage]);
+
+        let found = lookup_name_local_unwritten(client, CLAIMED_NAME)
+            .await
+            .expect("the lookup reads the local store");
+
+        assert_eq!(found, Some(NamedBranch::Derived(id)));
+        let local = lore_revision::metadata::Metadata::deserialize_with(
+            stores.writer.clone(),
+            hash,
+            ReadOptions::default().no_remote(),
+        )
+        .await;
+        assert!(
+            matches!(&local, Err(err) if err.is_address_not_found()),
+            "the local store holds no copy of the blob"
+        );
     }))
     .await;
 }
@@ -2130,6 +3466,228 @@ async fn load_name_to_id_without_a_derived_latest_finds_no_branch() {
     .await;
 }
 
+/// A repository holding a latest revision of the id derived from [`CLAIMED_NAME`], whose loads of
+/// that id's `function` value fail with `Disconnected`, and no other loads.
+async fn failing_derived_load(function: &'static str) -> Arc<RepositoryContext> {
+    let failing = Arc::new(std::sync::OnceLock::new());
+    let hooked = failing.clone();
+    let repository = hooked_repository(move |call, key, _key_type| {
+        if call == StoreCall::Load && hooked.get() == Some(&key) {
+            return Err(StoreError::from(Disconnected));
+        }
+        Ok(())
+    })
+    .await;
+    let (key, _) = mutable_key(
+        repository.salt(),
+        function,
+        repository.id,
+        fallback_id(CLAIMED_NAME),
+    );
+    failing.set(key).expect("the failing key is set once");
+    store_derived_latest(&repository, CLAIMED_NAME, revision(1)).await;
+    repository
+}
+
+/// A repository holding a latest revision of the id derived from [`CLAIMED_NAME`] and metadata
+/// that says the branch is archived, whose immutable store fails each read of that metadata blob
+/// with `Disconnected`.
+async fn failing_derived_metadata_read() -> Arc<RepositoryContext> {
+    let failing = Arc::new(std::sync::OnceLock::new());
+    let hooked = failing.clone();
+    let stores = null_repository().await;
+    let repository = Arc::new(RepositoryContext::new_null_context(
+        HookedImmutableStore::wrap(stores.immutable_store(), move |call, _, address| {
+            if call == ImmutableCall::Get && hooked.get() == Some(&address.hash) {
+                return Err(StoreError::from(Disconnected));
+            }
+            Ok(())
+        }),
+        stores
+            .try_mutable_store_arc()
+            .expect("a null context holds a write token"),
+        allow_all_repositories(),
+    ));
+    let mut archived = derived_metadata(CLAIMED_NAME);
+    archived
+        .set_u64(ARCHIVED, 1)
+        .expect("sets the archive time");
+    let hash = archived
+        .serialize(repository.clone())
+        .await
+        .expect("storing the branch's metadata");
+    mutable_store_metadata(repository.clone(), fallback_id(CLAIMED_NAME), hash)
+        .await
+        .expect("storing the branch's metadata hash");
+    failing.set(hash).expect("the failing blob is set once");
+    store_derived_latest(&repository, CLAIMED_NAME, revision(1)).await;
+    repository
+}
+
+/// Repositories where the id derived from [`CLAIMED_NAME`] has a latest revision, and a read of its
+/// latest, its metadata key or its metadata blob fails, the blob as a failed read and as bytes that
+/// are not metadata. Each with the shape's name and the test of the error the read fails with.
+async fn unreadable_derived_branches() -> [(
+    &'static str,
+    Arc<RepositoryContext>,
+    fn(&BranchError) -> bool,
+); 4] {
+    [
+        (
+            "a failed latest load",
+            failing_derived_load(LATEST).await,
+            BranchError::is_disconnected,
+        ),
+        (
+            "a failed metadata key load",
+            failing_derived_load(METADATA).await,
+            BranchError::is_disconnected,
+        ),
+        (
+            "a failed metadata blob read",
+            failing_derived_metadata_read().await,
+            BranchError::is_disconnected,
+        ),
+        (
+            "corrupt metadata",
+            corrupt_derived_metadata().await,
+            BranchError::is_internal,
+        ),
+    ]
+}
+
+/// Without a remote, a name with no mapping whose derived id's latest or metadata can't be read
+/// fails the name lookup with the read's error, and the lookup writes no mapping.
+#[tokio::test]
+async fn load_name_to_id_fails_on_an_unreadable_derived_branch() {
+    Box::pin(with_execution(async {
+        for (shape, repository, failed) in unreadable_derived_branches().await {
+            let found = load_name_to_id(repository.clone(), CLAIMED_NAME).await;
+
+            assert!(found.as_ref().is_err_and(failed), "{shape}: got {found:?}");
+            assert_eq!(
+                name_entries(&repository).await,
+                Vec::<BranchId>::new(),
+                "{shape}: the lookup writes no mapping"
+            );
+        }
+    }))
+    .await;
+}
+
+/// A create of a name with no mapping whose derived id's latest or metadata can't be read fails
+/// with the read's error and takes no name: the derived id may name a live branch.
+#[tokio::test]
+async fn a_create_fails_on_an_unreadable_derived_branch() {
+    Box::pin(with_execution(async {
+        for (shape, repository, failed) in unreadable_derived_branches().await {
+            let created = create_root(&repository, branch_id(2), CLAIMED_NAME).await;
+
+            assert!(
+                created.as_ref().is_err_and(failed),
+                "{shape}: got {created:?}"
+            );
+            assert_eq!(
+                name_entries(&repository).await,
+                Vec::<BranchId>::new(),
+                "{shape}: the create claims no name"
+            );
+        }
+    }))
+    .await;
+}
+
+/// A restore under another name of an archived branch whose old name has no mapping, where a read
+/// of the id derived from the old name fails, fails with the read's error and claims no name.
+#[tokio::test]
+async fn a_restore_under_another_name_fails_on_an_unreadable_derived_branch() {
+    Box::pin(with_execution(async {
+        for (shape, repository, failed) in unreadable_derived_branches().await {
+            write_record(
+                &repository,
+                branch_id(2),
+                BranchLatestStatus::Divergent,
+                BranchId::default(),
+            )
+            .await
+            .expect("an unclaimed name is written");
+            let hash = metadata_hash(repository.clone(), branch_id(2))
+                .await
+                .expect("the record holds metadata");
+            let metadata = lore_revision::branch::metadata(repository.clone(), branch_id(2))
+                .await
+                .expect("the record holds metadata");
+            archive_record(
+                repository.clone(),
+                branch_id(2),
+                CLAIMED_NAME,
+                hash,
+                metadata,
+            )
+            .await
+            .expect("the branch holds its name");
+
+            let restored = create_root(&repository, branch_id(2), "renamed").await;
+
+            assert!(
+                restored.as_ref().is_err_and(failed),
+                "{shape}: got {restored:?}"
+            );
+            assert_eq!(
+                name_entries(&repository).await,
+                Vec::<BranchId>::new(),
+                "{shape}: the restore claims no name"
+            );
+        }
+    }))
+    .await;
+}
+
+/// An archive of a branch whose id derives from its name, which the local store doesn't map, where
+/// the read of that id's latest revision fails, fails with the read's error and archives nothing.
+/// The latest's read is the one that fails: a failed read of the metadata fails the archive before
+/// its lookup of the name.
+#[tokio::test]
+async fn an_archive_fails_on_an_unreadable_derived_branch() {
+    Box::pin(with_execution(async {
+        let repository = failing_derived_load(LATEST).await;
+        let (id, _) = branch_named_elsewhere(&repository, true).await;
+
+        let archived = lore_revision::branch::delete(repository.clone(), id).await;
+
+        assert!(
+            archived.as_ref().is_err_and(|err| err.is_disconnected()),
+            "got {archived:?}"
+        );
+        let metadata = lore_revision::branch::metadata(repository, id)
+            .await
+            .expect("the branch keeps its metadata");
+        assert!(
+            metadata.get_u64(ARCHIVED).is_err(),
+            "the metadata records no archive"
+        );
+    }))
+    .await;
+}
+
+/// A resolution of a name with no mapping, where a read of the id derived from the name fails,
+/// fails with the read's error rather than asking the remote, as the commands that resolve a branch
+/// by name do: a switch, a push, branch info and diff, and the lock commands.
+#[tokio::test]
+async fn resolve_fails_on_an_unreadable_derived_branch() {
+    Box::pin(with_execution(async {
+        for (shape, repository, failed) in unreadable_derived_branches().await {
+            let resolved = lore_revision::branch::resolve(repository, CLAIMED_NAME).await;
+
+            assert!(
+                resolved.as_ref().is_err_and(failed),
+                "{shape}: got {resolved:?}"
+            );
+        }
+    }))
+    .await;
+}
+
 /// Creates the root branch `id` named `name` with [`create_on`].
 async fn create_root(
     repository: &Arc<RepositoryContext>,
@@ -2137,29 +3695,6 @@ async fn create_root(
     name: &str,
 ) -> Result<BranchId, BranchError> {
     create_on(repository, id, name, Vec::new()).await
-}
-
-/// Creates the branch `id` named `name`, with `stack` as its branch points, with [`create`], as a
-/// file-system create does.
-async fn create_on(
-    repository: &Arc<RepositoryContext>,
-    id: BranchId,
-    name: &str,
-    stack: Vec<BranchPoint>,
-) -> Result<BranchId, BranchError> {
-    create(
-        repository.clone(),
-        &in_memory::token(),
-        id,
-        name,
-        default_category(),
-        "creator",
-        1,
-        stack,
-        false,
-        false,
-    )
-    .await
 }
 
 /// Writes the record of the root branch `id` named [`CLAIMED_NAME`] at a latest revision, claiming
@@ -2178,6 +3713,7 @@ async fn write_record(
         "creator",
         1,
         Vec::new(),
+        None,
         revision(1),
         status,
         name_expected,
@@ -2756,14 +4292,13 @@ async fn restored_at(repository: &Arc<RepositoryContext>, id: BranchId) -> u64 {
         .expect("the metadata holds a restore time")
 }
 
-/// A metadata set of any key an archive or a restore writes, or a clear of one by name, fails with
-/// `InvalidArguments` before it reads anything: the keys decide what a later archive or restore of
-/// the branch does.
+/// A metadata set of any key no metadata write may add, or a clear of one by name, fails with
+/// `InvalidArguments` before it reads anything.
 #[tokio::test]
-async fn a_metadata_write_refuses_the_archive_keys() {
+async fn a_metadata_write_refuses_the_never_added_keys() {
     Box::pin(with_execution(async {
         let repository = null_repository().await;
-        for &key in lore_revision::metadata::branch::ARCHIVE_KEYS {
+        for &key in lore_revision::metadata::branch::NEVER_ADDED_KEYS {
             let set = lore_revision::metadata::branch::set_boxed(
                 repository.clone(),
                 branch_id(1),
@@ -2915,6 +4450,133 @@ async fn a_rename_of_an_archived_branch_without_a_latest_revision_fails() {
             .await
             .expect("a create under the old name restores the branch");
         assert_eq!(mapped(&repository, "archived").await, Some(branch_id(2)));
+    }))
+    .await;
+}
+
+/// A create that restores an archived branch without a latest revision, which its claim alone
+/// restores, fails with `BranchAlreadyExists` naming the branch where it names another scope than
+/// the branch's, and writes nothing. One that names the branch's scope restores it.
+#[tokio::test]
+async fn a_restore_of_a_branch_without_a_latest_revision_into_another_scope_fails() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        create_root(&repository, branch_id(2), "archived")
+            .await
+            .expect("an unclaimed name is created");
+        release_name(repository.clone(), "archived", branch_id(2))
+            .await
+            .expect("the branch releases its name");
+        let archived = metadata_hash(repository.clone(), branch_id(2))
+            .await
+            .expect("an archived branch keeps its metadata");
+        let token = in_memory::token();
+        let restore = |scope| {
+            create_at(
+                repository.clone(),
+                &token,
+                branch_id(2),
+                "archived",
+                default_category(),
+                "creator",
+                1,
+                Vec::new(),
+                CreateScope::Named(Some(scope)),
+                false,
+                false,
+            )
+        };
+
+        let moved = restore(lore_revision::scope::ScopeId::from([4; 16])).await;
+
+        let Err(BranchError::BranchAlreadyExists(exists)) = &moved else {
+            panic!("got {:?}", moved.as_ref().err());
+        };
+        assert_eq!(exists.branch, branch_id(2).to_string());
+        assert_eq!(
+            metadata_hash(repository.clone(), branch_id(2)).await.ok(),
+            Some(archived)
+        );
+        assert_eq!(mapped(&repository, "archived").await, None);
+        restore(lore_revision::scope::default_scope_id(repository.id))
+            .await
+            .expect("a restore that names the branch's scope restores it");
+        assert_eq!(mapped(&repository, "archived").await, Some(branch_id(2)));
+    }))
+    .await;
+}
+
+/// A create that inherits its scope as the server gives it ([`CreateScope::InheritedKnown`]) fails
+/// with `NotFound`, and writes nothing, where the scope a restore keeps, or the scope a new branch
+/// inherits from an archived branch, isn't known, as a purge leaves it. A scope inherited from a
+/// live branch isn't checked. The client's local create ([`CreateScope::Inherited`]) doesn't
+/// check, so it restores a branch in a scope the instance doesn't hold.
+#[tokio::test]
+async fn only_a_create_as_the_server_gives_it_refuses_a_purged_scope() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let purged = lore_revision::scope::ScopeId::from([4; 16]);
+        let token = in_memory::token();
+        let create = |branch, name, scope| {
+            create_at(
+                repository.clone(),
+                &token,
+                branch,
+                name,
+                default_category(),
+                "creator",
+                1,
+                vec![branch_point(9, 9)],
+                scope,
+                false,
+                false,
+            )
+        };
+        let server = |from_live_branch| {
+            CreateScope::InheritedKnown(InheritedScope {
+                scope: purged,
+                from_live_branch,
+            })
+        };
+        for (id, name) in [(branch_id(2), "kept"), (branch_id(3), "local")] {
+            create(id, name, CreateScope::Named(Some(purged)))
+                .await
+                .expect("a create in a named scope");
+            lore_revision::branch::delete(repository.clone(), id)
+                .await
+                .expect("the branch is archived");
+        }
+        let archived = metadata_hash(repository.clone(), branch_id(2)).await.ok();
+
+        let restored = create(branch_id(2), "kept", server(true)).await;
+        assert!(
+            restored.as_ref().is_err_and(BranchError::is_not_found),
+            "{:?}",
+            restored.err()
+        );
+        assert_eq!(
+            metadata_hash(repository.clone(), branch_id(2)).await.ok(),
+            archived
+        );
+        assert_eq!(mapped(&repository, "kept").await, None);
+        let inherited = create(branch_id(4), "inherited", server(false)).await;
+        assert!(
+            inherited.as_ref().is_err_and(BranchError::is_not_found),
+            "{:?}",
+            inherited.err()
+        );
+        assert!(
+            metadata_hash(repository.clone(), branch_id(4))
+                .await
+                .is_err()
+        );
+
+        create(branch_id(5), "from-live", server(true))
+            .await
+            .expect("a scope inherited from a live branch isn't checked");
+        create(branch_id(3), "local", CreateScope::Inherited)
+            .await
+            .expect("a local restore keeps its scope unchecked");
     }))
     .await;
 }
@@ -3125,7 +4787,9 @@ async fn a_restore_whose_record_lands_before_it_fails_is_settled_later() {
             );
             assert_eq!(mapped(&repository, CLAIMED_NAME).await, None);
             let settled = if settle_by_archive {
-                lore_revision::branch::delete(repository.clone(), branch_id(2)).await
+                lore_revision::branch::delete(repository.clone(), branch_id(2))
+                    .await
+                    .map(|_archived| ())
             } else {
                 create_root(&repository, branch_id(2), CLAIMED_NAME)
                     .await
@@ -3772,6 +5436,8 @@ fn recording_execution(globals: LoreGlobalArgs) -> (SentEvents, Arc<ExecutionCon
 fn archive_events(events: &SentEvents) -> usize {
     let archive = std::mem::discriminant(&LoreEvent::BranchArchive(LoreBranchArchiveEventData {
         name: String::new().into(),
+        local: 0,
+        remote: 0,
     }));
     events
         .lock()
@@ -3825,7 +5491,7 @@ async fn a_delete_fails_when_the_mapping_changed_after_its_read() {
                             && armed.swap(false, Ordering::SeqCst);
                         async move {
                             if change {
-                                let value = held.map(Hash::from_context).unwrap_or_default();
+                                let value = held.map_or_default(Hash::from_context);
                                 inner.store(partition, key, value, key_type).await
                             } else {
                                 Ok(())
@@ -3861,7 +5527,8 @@ async fn a_delete_fails_when_the_mapping_changed_after_its_read() {
     .await;
 }
 
-/// A delete of a branch archived already fails `BranchNotFound` and sends no `BranchArchive` event.
+/// A delete answers the name it archived and that the local store named the branch, and a delete
+/// of a branch archived already fails `BranchNotFound`. Neither sends a `BranchArchive` event.
 #[tokio::test]
 async fn deleting_an_archived_branch_again_fails_branch_not_found() {
     let (events, execution) = recording_execution(LoreGlobalArgs::default());
@@ -3876,9 +5543,16 @@ async fn deleting_an_archived_branch_again_fails_branch_not_found() {
         )
         .await
         .expect("an unclaimed name is created");
-        delete(repository.clone(), branch_id(2))
+        let archived = delete(repository.clone(), branch_id(2))
             .await
             .expect("a live branch is archived");
+        assert_eq!(
+            archived,
+            ArchivedName {
+                name: CLAIMED_NAME.to_owned(),
+                local: true,
+            }
+        );
         delete(repository, branch_id(2)).await
     }))
     .await;
@@ -3890,8 +5564,8 @@ async fn deleting_an_archived_branch_again_fails_branch_not_found() {
     );
     assert_eq!(
         archive_events(&events),
-        1,
-        "only the archive sends the event"
+        0,
+        "a delete sent the archive event"
     );
 }
 
@@ -4012,8 +5686,10 @@ async fn branch_named_elsewhere(
 }
 
 /// A delete of a branch whose name the local store doesn't map, and only the remote's mapping or
-/// the id derived from the name names, succeeds and sends the event. A delete releases the mapping
-/// its lookup caches, which leaves no entry for the name, and a dry run writes none.
+/// the id derived from the name names, succeeds and answers the name, and that the archive changes
+/// the local store's names only for the derived id. A delete releases the mapping its lookup
+/// caches, which leaves no entry for the name, and a dry run writes none. No delete sends a
+/// `BranchArchive` event.
 #[tokio::test]
 async fn a_delete_of_a_name_the_local_store_does_not_map_succeeds() {
     Box::pin(with_execution(async {
@@ -4033,14 +5709,56 @@ async fn a_delete_of_a_name_the_local_store_does_not_map_succeeds() {
                 .await;
                 execution.dispatcher.drain().await;
 
-                assert!(deleted.is_ok(), "{case}: got {deleted:?}");
-                assert_eq!(archive_events(&events), 1, "{case}");
+                assert!(
+                    deleted.as_ref().is_ok_and(
+                        |archived| archived.name == CLAIMED_NAME && archived.local == derived
+                    ),
+                    "{case}: got {deleted:?}"
+                );
+                assert_eq!(
+                    archive_events(&events),
+                    0,
+                    "{case}: a delete sent the archive event"
+                );
                 assert_eq!(
                     name_entries(&stores.writer).await,
                     Vec::<BranchId>::new(),
                     "{case}: no mapping of the name is left, cached or released"
                 );
             }
+        }
+    }))
+    .await;
+}
+
+/// A delete of a branch whose id is the one derived from its name, and whose name the remote's
+/// mapping names too, answers that the archive changes the local store's names, on a dry run and
+/// on a real one: the archive swaps the metadata the local store holds for the derived id.
+#[tokio::test]
+async fn a_delete_of_a_derived_branch_the_remote_maps_reaches_the_local_store() {
+    Box::pin(with_execution(async {
+        for dry_run in [1, 0] {
+            let stores = client_stores().await;
+            let (id, _) = branch_named_elsewhere(&stores.writer, true).await;
+            let metadata = mutable_load(stores.writer.clone(), METADATA, id)
+                .await
+                .expect("loads the metadata key");
+            let remote = Arc::new(PagedRemote::new(id, revision(1)).metadata(metadata));
+
+            let (_events, execution) = recording_execution(LoreGlobalArgs {
+                dry_run,
+                ..Default::default()
+            });
+            let deleted = Box::pin(LORE_CONTEXT.scope(execution.clone(), async {
+                delete(writing_client_on(&stores, Some(remote)), id).await
+            }))
+            .await;
+            execution.dispatcher.drain().await;
+
+            assert!(
+                deleted.as_ref().is_ok_and(|archived| archived.local),
+                "dry run {dry_run}: got {deleted:?}"
+            );
         }
     }))
     .await;
@@ -4405,6 +6123,295 @@ async fn reset_and_switch_onto_a_branch_whose_name_another_branch_holds_leave_th
             }))
             .await;
         }
+    }
+}
+
+/// What happens to a branch reset's swap of the latest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ResetSwap {
+    /// Another instance over the same store advances the branch after each read of the latest, so
+    /// the swap fails with `BranchAdvanced`.
+    Advanced,
+    /// Another instance over the same store resets the branch to the same revision once the reset
+    /// clears the last sync, so the swap fails with `BranchAdvanced`.
+    ResetAlongside,
+    /// [`ResetSwap::Advanced`], and another instance stores the revision reset to as the latest
+    /// once the reset puts the last sync back.
+    PutBackOvertaken,
+    /// The store fails the reset's clear of the last sync before its swap of the latest.
+    ClearFailed,
+    /// Another instance stores a last sync at another revision once the reset reads it.
+    ClearLost,
+    /// The store fails the swap before it lands.
+    Failed,
+    /// The swap succeeds.
+    Stored,
+}
+
+/// What [`reset_with_last_sync`] answers.
+struct ResetOutcome {
+    reset: Result<(), reset::ResetError>,
+    /// The stored last sync before the reset.
+    before: Hash,
+    /// The stored last sync after the reset.
+    after: Hash,
+    /// The latest before the reset.
+    latest_before: Hash,
+    /// The latest after the reset.
+    latest_after: Hash,
+    /// Whether the reset wrote the last sync before it swapped the latest.
+    cleared_before_swap: bool,
+}
+
+/// A write another instance makes from a [`reset_with_last_sync`] hook.
+enum PeerWrite {
+    /// The latest, and whether the last sync is then cleared, as a reset clears it.
+    Latest(Hash, bool),
+    LastSync(Hash),
+}
+
+/// A branch reset of the target of [`instance_whose_target_name_another_branch_holds`] to its
+/// branch point, the default branch's latest, which the instance is on, so the reset runs no sync.
+/// The stored last sync is at the branch point where `at_reset_revision`, and at the target's
+/// latest otherwise, and the reset goes as `swap` says.
+async fn reset_with_last_sync(at_reset_revision: bool, swap: ResetSwap) -> ResetOutcome {
+    let target = branch_id(8);
+    let (instance, _tempdir, _main, latest, target_latest) =
+        instance_whose_target_name_another_branch_holds(target).await;
+    let before = if at_reset_revision {
+        latest
+    } else {
+        target_latest
+    };
+    lore_revision::branch::store_last_sync(instance.clone(), target, before).await;
+    let token = instance
+        .try_write_token()
+        .expect("The repository was opened for writing");
+    let shared = instance
+        .try_mutable_store_arc()
+        .expect("the instance holds a write token");
+    let other = Arc::new(
+        RepositoryContext::new_with_state(
+            None,
+            instance.immutable_store(),
+            shared.clone(),
+            instance.id,
+            lore_revision::instance::InstanceId::generate(),
+            lore_revision::repository::RemoteState::Offline,
+            Arc::default(),
+            None,
+        )
+        .with_write_token(token.share()),
+    );
+    let (latest_key, _key_type) = mutable_key(instance.salt(), LATEST, instance.id, target);
+    let (last_sync_key, _key_type) = mutable_key(instance.salt(), LAST_SYNC, instance.id, target);
+    let last_sync_written = Arc::new(AtomicBool::new(false));
+    let cleared_before_swap = Arc::new(AtomicBool::new(false));
+    let seen_cleared = cleared_before_swap.clone();
+    let last_sync_swaps = Arc::new(AtomicUsize::new(0));
+    let last_sync_loads = Arc::new(AtomicUsize::new(0));
+    let clear_failures = Arc::new(AtomicUsize::new(0));
+    let advances = Arc::new(AtomicUsize::new(0));
+    let resetting = Arc::new(
+        RepositoryContext::new_with_state(
+            instance.paths.clone(),
+            instance.immutable_store(),
+            HookedStore::wrap(
+                shared,
+                move |call, key, _key_type| {
+                    let write = matches!(call, StoreCall::Store | StoreCall::CompareAndSwap);
+                    if write && key == last_sync_key {
+                        if swap == ResetSwap::ClearFailed
+                            && clear_failures.fetch_add(1, Ordering::SeqCst) == 0
+                        {
+                            return Err(StoreError::from(Disconnected));
+                        }
+                        last_sync_written.store(true, Ordering::SeqCst);
+                    }
+                    if call == StoreCall::CompareAndSwap && key == latest_key {
+                        seen_cleared
+                            .fetch_or(last_sync_written.load(Ordering::SeqCst), Ordering::SeqCst);
+                        if swap == ResetSwap::Failed {
+                            return Err(StoreError::from(Disconnected));
+                        }
+                    }
+                    Ok(())
+                },
+                answered(move |_inner, _partition, call, key, _key_type| {
+                    let other = other.clone();
+                    let advancing =
+                        matches!(swap, ResetSwap::Advanced | ResetSwap::PutBackOvertaken);
+                    let write = if advancing && call == StoreCall::Load && key == latest_key {
+                        let advance = advances.fetch_add(1, Ordering::SeqCst) as u8;
+                        Some(PeerWrite::Latest(revision(0x40 + advance), false))
+                    } else if call == StoreCall::CompareAndSwap && key == last_sync_key {
+                        match (swap, last_sync_swaps.fetch_add(1, Ordering::SeqCst)) {
+                            (ResetSwap::ResetAlongside, 0) => Some(PeerWrite::Latest(latest, true)),
+                            (ResetSwap::PutBackOvertaken, 1) => {
+                                Some(PeerWrite::Latest(latest, false))
+                            }
+                            _ => None,
+                        }
+                    } else if swap == ResetSwap::ClearLost
+                        && call == StoreCall::Load
+                        && key == last_sync_key
+                        && last_sync_loads.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        Some(PeerWrite::LastSync(target_latest))
+                    } else {
+                        None
+                    };
+                    async move {
+                        match write {
+                            Some(PeerWrite::Latest(advance, clear)) => {
+                                let held = load_latest(other.clone(), target)
+                                    .await
+                                    .expect("the other instance reads the latest");
+                                store_latest(
+                                    other.clone(),
+                                    target,
+                                    held,
+                                    advance,
+                                    BranchLatestStatus::Divergent,
+                                )
+                                .await
+                                .expect("the other instance advances the branch");
+                                if clear {
+                                    store_last_sync(other, target, Hash::default()).await;
+                                }
+                            }
+                            Some(PeerWrite::LastSync(last_sync)) => {
+                                store_last_sync(other, target, last_sync).await;
+                            }
+                            None => {}
+                        }
+                        Ok(())
+                    }
+                }),
+            ),
+            instance.id,
+            instance.instance_id,
+            lore_revision::repository::RemoteState::Offline,
+            instance.filter.clone(),
+            Some(instance.file_system()),
+        )
+        .with_write_token(token.share()),
+    );
+
+    let reset = reset::reset(resetting, token, target.to_string(), latest.to_string()).await;
+
+    ResetOutcome {
+        reset,
+        before,
+        after: load_stored_last_sync(instance.clone(), target).await,
+        latest_before: target_latest,
+        latest_after: load_latest(instance.clone(), target)
+            .await
+            .expect("the latest reads"),
+        cleared_before_swap: cleared_before_swap.load(Ordering::SeqCst),
+    }
+}
+
+/// A branch reset whose swap of the latest another instance over the same store wins fails with
+/// `BranchAdvanced` and leaves the stored last sync as it was: one at another revision, and one at
+/// the revision reset to, which the reset clears before the swap.
+#[tokio::test]
+async fn a_reset_that_another_instance_advances_the_branch_under_keeps_the_last_sync() {
+    for at_reset_revision in [false, true] {
+        Box::pin(LORE_CONTEXT.scope(setup_test_execution(), async {
+            let outcome = reset_with_last_sync(at_reset_revision, ResetSwap::Advanced).await;
+
+            let case = format!("last sync at the reset revision {at_reset_revision}");
+            assert!(
+                outcome
+                    .reset
+                    .as_ref()
+                    .is_err_and(|err| err.is_branch_advanced()),
+                "{case}: got {:?}",
+                outcome.reset
+            );
+            assert_eq!(outcome.after, outcome.before, "{case}");
+        }))
+        .await;
+    }
+}
+
+/// A branch reset whose swap of the latest loses to another instance's reset to the same revision,
+/// before the reset puts the last sync back or after, fails with `BranchAdvanced` and leaves no
+/// stored last sync, so the latest the other instance stored does not read as a push the peer
+/// accepted and never recorded.
+#[tokio::test]
+async fn a_reset_that_loses_to_a_reset_to_the_same_revision_leaves_no_last_sync() {
+    for swap in [ResetSwap::ResetAlongside, ResetSwap::PutBackOvertaken] {
+        Box::pin(LORE_CONTEXT.scope(setup_test_execution(), async {
+            let outcome = reset_with_last_sync(true, swap).await;
+
+            assert!(
+                outcome
+                    .reset
+                    .as_ref()
+                    .is_err_and(|err| err.is_branch_advanced()),
+                "{swap:?}: got {:?}",
+                outcome.reset
+            );
+            assert_eq!(outcome.after, Hash::default(), "{swap:?}");
+        }))
+        .await;
+    }
+}
+
+/// A branch reset whose clear of a last sync at the revision reset to fails fails before it stores
+/// the latest, and leaves both records as they were.
+#[tokio::test]
+async fn a_reset_whose_clear_of_the_last_sync_fails_stores_no_latest() {
+    Box::pin(LORE_CONTEXT.scope(setup_test_execution(), async {
+        let outcome = reset_with_last_sync(true, ResetSwap::ClearFailed).await;
+
+        assert!(
+            outcome
+                .reset
+                .as_ref()
+                .is_err_and(|err| err.is_disconnected()),
+            "got {:?}",
+            outcome.reset
+        );
+        assert_eq!(
+            (outcome.latest_after, outcome.after),
+            (outcome.latest_before, outcome.before)
+        );
+    }))
+    .await;
+}
+
+/// A branch reset whose swap of the latest succeeds, or fails other than as `BranchAdvanced`,
+/// leaves no stored last sync, whether it was at the revision reset to or at another. One at the
+/// revision reset to is cleared before the swap, so a reset stopped at the swap leaves none. One
+/// another instance moves off the revision reset to before the clear is cleared after the swap.
+#[tokio::test]
+async fn a_reset_that_stores_or_fails_to_store_the_latest_clears_the_last_sync() {
+    for (swap, at_reset_revision) in [
+        (ResetSwap::Stored, false),
+        (ResetSwap::Stored, true),
+        (ResetSwap::Failed, false),
+        (ResetSwap::Failed, true),
+        (ResetSwap::ClearLost, true),
+    ] {
+        Box::pin(LORE_CONTEXT.scope(setup_test_execution(), async {
+            let outcome = reset_with_last_sync(at_reset_revision, swap).await;
+
+            let case = format!("{swap:?}, last sync at the reset revision {at_reset_revision}");
+            assert_eq!(
+                outcome.reset.is_ok(),
+                swap != ResetSwap::Failed,
+                "{case}: got {:?}",
+                outcome.reset
+            );
+            assert_eq!(outcome.after, Hash::default(), "{case}");
+            if swap != ResetSwap::ClearLost {
+                assert_eq!(outcome.cleared_before_swap, at_reset_revision, "{case}");
+            }
+        }))
+        .await;
     }
 }
 
@@ -4847,4 +6854,1020 @@ mod resolve_through_the_remote {
         .await;
         assert!(differing.is_empty(), "{differing:#?}");
     }
+}
+
+/// Repinning a cascade's links keeps the write of the repinned state in a box of its own, so a
+/// branch create over links that repins nothing holds no state write.
+#[tokio::test]
+async fn repinning_links_keeps_the_state_write_out_of_its_future() {
+    let (immutable, mutable, _execution) = crate::helper::test_store_create()
+        .await
+        .expect("creating the stores");
+    let repository = in_memory::repository(immutable, mutable);
+    let token = in_memory::token();
+    let state = State::new();
+
+    let repin =
+        lore_revision::branch::test_util::repin_links_future_size(&repository, &token, &state);
+    let write = state.serialize(repository.clone(), &token);
+
+    assert!(
+        repin < size_of_val(&write),
+        "repinning links holds {repin} bytes, a state write {}",
+        size_of_val(&write)
+    );
+}
+
+/// Commits `count` revisions on a line from `parent` in `repository`, each adding a file named
+/// after `line`, returning the hash and number of each.
+async fn commit_line(
+    repository: &Arc<RepositoryContext>,
+    line_name: &str,
+    parent: Hash,
+    count: usize,
+) -> Vec<(Hash, u64)> {
+    let branch = in_memory::branch_id();
+    let mut line = Vec::with_capacity(count);
+    let mut current = parent;
+    for _ in 0..count {
+        let state = if current.is_zero() {
+            State::new()
+        } else {
+            in_memory::revision_state(repository, current).await
+        };
+        in_memory::add(
+            &state,
+            repository.clone(),
+            lore_revision::node::ROOT_NODE,
+            in_memory::file(&format!("{line_name}{}.txt", line.len())),
+            &format!("{line_name}{}.txt", line.len()),
+        )
+        .await;
+        current = in_memory::commit(repository, &state, current, branch).await;
+        let number = in_memory::revision_state(repository, current)
+            .await
+            .revision_number();
+        line.push((current, number));
+    }
+    line
+}
+
+/// The repository `repository` reached through a link at each of `pins`, as (pin, number, leads).
+fn reached_at(
+    repository: &Arc<RepositoryContext>,
+    pins: &[(Hash, u64, bool)],
+) -> lore_revision::link::ReachedRepository {
+    lore_revision::link::ReachedRepository {
+        repository: repository.id,
+        context: repository.clone(),
+        reaches: pins
+            .iter()
+            .enumerate()
+            .map(
+                |(position, &(pin, _number, leads))| lore_revision::link::LinkReach {
+                    repository: repository.id,
+                    pin,
+                    branch: in_memory::branch_id(),
+                    source: lore_revision::link::LinkSource {
+                        revision: pin,
+                        node: lore_revision::node::ROOT_NODE,
+                    },
+                    place: lore_revision::link::LinkPlace::Mounted(
+                        format!("mount{position}").parse().expect("a path"),
+                    ),
+                    depth: 1,
+                    leads,
+                },
+            )
+            .collect(),
+        pins: pins
+            .iter()
+            .map(|&(pin, number, _leads)| lore_revision::link::WalkedPin {
+                pin,
+                number,
+                linked: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+/// A linked repository several links reach starts its branch at the newest of their pins when
+/// they are on one line, and where the walk spends its budget first, at the higher numbered one.
+/// Pins on lines that diverged refuse the create, unless the diverged link is one the staged state
+/// replaces.
+#[tokio::test]
+async fn a_cascade_starts_at_the_newest_pin_on_one_line() {
+    let (immutable, mutable, execution) = crate::helper::test_store_create()
+        .await
+        .expect("creating the stores");
+    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+        let repository = in_memory::repository(immutable, mutable);
+        let base = commit_line(&repository, "base", Hash::default(), 1).await[0];
+        let line = commit_line(&repository, "line", base.0, 2).await;
+        let other = commit_line(&repository, "other", base.0, 1).await[0];
+        let start = |pins: &[(Hash, u64, bool)]| {
+            lore_revision::branch::cascade_start(reached_at(&repository, pins))
+        };
+
+        let newer = start(&[(base.0, base.1, true), (line[1].0, line[1].1, true)])
+            .await
+            .expect("pins on one line");
+        assert_eq!(newer.start().pin, line[1].0);
+
+        let refused = start(&[(line[1].0, line[1].1, true), (other.0, other.1, true)])
+            .await
+            .err()
+            .expect("pins on diverged lines");
+        assert!(refused.is_invalid_arguments(), "{refused}");
+
+        let staged = start(&[(line[1].0, line[1].1, true), (other.0, other.1, false)])
+            .await
+            .expect("a replaced link doesn't choose the pin");
+        assert_eq!(staged.start().pin, line[1].0);
+
+        let long = commit_line(
+            &repository,
+            "long",
+            base.0,
+            lore_revision::branch::MAX_DIVERGENT_HISTORY_LENGTH + lore_revision::find::BATCH_COUNT,
+        )
+        .await;
+        let tip = long[long.len() - 1];
+        let exhausted = start(&[(other.0, other.1, true), (tip.0, tip.1, true)])
+            .await
+            .expect("a spent budget proves neither");
+        assert_eq!(exhausted.start().pin, tip.0);
+    }))
+    .await
+    .expect("the test task");
+}
+
+/// A repository is repinned after every repository it links, and a link cycle is cut.
+#[test]
+fn repin_levels_order_each_repository_after_those_it_links() {
+    // 0 links 1 and 2, 2 links 1, and 3 and 4 link each other.
+    let levels = repin_levels(&[vec![1, 2], vec![], vec![1], vec![4], vec![3]]);
+    assert_eq!(levels, [vec![1, 4], vec![2, 3], vec![0]]);
+}
+
+/// `archive_local` archives a live branch and answers `Now`; an archive of the branch after
+/// answers `Already` and writes nothing: the metadata key stays as the first archive left it.
+#[tokio::test]
+async fn archive_local_answers_already_for_an_archived_branch() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        create_on(
+            &repository,
+            branch_id(2),
+            "feature",
+            vec![branch_point(9, 9)],
+        )
+        .await
+        .expect("the branch is created");
+
+        let first = archive_local(repository.clone(), branch_id(2)).await;
+        let archived_key = mutable_value(repository.clone(), METADATA, branch_id(2)).await;
+        let second = archive_local(repository.clone(), branch_id(2)).await;
+
+        assert_eq!(first.ok(), Some(Archived::Now));
+        assert_eq!(second.ok(), Some(Archived::Already));
+        assert_eq!(
+            mutable_value(repository.clone(), METADATA, branch_id(2))
+                .await
+                .ok(),
+            archived_key.ok()
+        );
+        assert_eq!(mapped(&repository, "feature").await, None);
+    }))
+    .await;
+}
+
+/// `archive_local` archives the branch an instance's current anchor names, which `delete` refuses
+/// with `DeleteCurrent`.
+#[tokio::test]
+async fn archive_local_skips_the_current_anchor_check() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        create_on(
+            &repository,
+            branch_id(2),
+            "feature",
+            vec![branch_point(9, 9)],
+        )
+        .await
+        .expect("the branch is created");
+        lore_revision::instance::store_current_anchor_branch(&repository, branch_id(2))
+            .await
+            .expect("the current branch is stored");
+
+        let deleted = delete(repository.clone(), branch_id(2)).await;
+        let archived = archive_local(repository.clone(), branch_id(2)).await;
+
+        assert!(
+            deleted.as_ref().is_err_and(|err| err.is_delete_current()),
+            "got {deleted:?}"
+        );
+        assert_eq!(archived.ok(), Some(Archived::Now));
+        assert_eq!(mapped(&repository, "feature").await, None);
+    }))
+    .await;
+}
+
+/// `archives_locally` answers whether the branch's name names it in the local store, by its
+/// mapping or by the id derived from it with no mapping, and writes nothing: false for a branch
+/// the store lacks and for one archived already.
+#[tokio::test]
+async fn archives_locally_follows_the_name_its_mapping_or_derived_id_gives() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let derived = fallback_id("legacy");
+        create_on(
+            &repository,
+            branch_id(2),
+            "feature",
+            vec![branch_point(9, 9)],
+        )
+        .await
+        .expect("the branch is created");
+        create_on(&repository, derived, "legacy", vec![branch_point(9, 9)])
+            .await
+            .expect("the derived branch is created");
+        release_name(repository.clone(), "legacy", derived)
+            .await
+            .expect("the derived branch's mapping is released");
+
+        let live = archives_locally(repository.clone(), branch_id(2)).await;
+        let unmapped_derived = archives_locally(repository.clone(), derived).await;
+        let absent = archives_locally(repository.clone(), branch_id(3)).await;
+        archive_local(repository.clone(), branch_id(2))
+            .await
+            .expect("the branch is archived");
+        let archived = archives_locally(repository.clone(), branch_id(2)).await;
+
+        assert_eq!(
+            [live, unmapped_derived, absent, archived].map(Result::ok),
+            [Some(true), Some(true), Some(false), Some(false)]
+        );
+        assert_eq!(
+            mapped(&repository, "legacy").await,
+            None,
+            "no mapping is written"
+        );
+    }))
+    .await;
+}
+
+/// `archives_locally` answers false for a branch whose id derives from its name once it is
+/// archived: the derived id no longer names the branch, whose metadata says it left the name.
+#[tokio::test]
+async fn archives_locally_answers_false_for_an_archived_derived_branch() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let derived = fallback_id("legacy");
+        create_on(&repository, derived, "legacy", vec![branch_point(9, 9)])
+            .await
+            .expect("the derived branch is created");
+        archive_local(repository.clone(), derived)
+            .await
+            .expect("the derived branch is archived");
+
+        let gated = archives_locally(repository.clone(), derived).await;
+
+        assert_eq!(gated.ok(), Some(false));
+    }))
+    .await;
+}
+
+/// A latest stored convergent clears the latest status with a compare-and-swap from the latest it
+/// replaces, so a status another writer stores between the latest's swap and that clear, as a
+/// commit landing right after the swap stores it for its own revision, stays.
+#[tokio::test]
+async fn store_latest_keeps_a_status_stored_after_its_swap() {
+    with_execution(async {
+        let branch = branch_id(3);
+        let (previous, latest, committed) = (revision(4), revision(5), revision(6));
+        let armed = Arc::new(Mutex::new(None::<(Hash, Hash, KeyType)>));
+        let stores = crate::paged_remote::answering_client_stores(
+            |_call, _key, _key_type| Ok(()),
+            answered({
+                let armed = armed.clone();
+                move |inner, partition, call, key, _key_type| {
+                    let write = match (call, *armed.lock().expect("the arming lock")) {
+                        (
+                            StoreCall::CompareAndSwap,
+                            Some((latest_key, status_key, status_type)),
+                        ) if latest_key == key => Some((status_key, status_type)),
+                        _ => None,
+                    };
+                    if write.is_some() {
+                        *armed.lock().expect("the arming lock") = None;
+                    }
+                    async move {
+                        if let Some((status_key, status_type)) = write {
+                            inner
+                                .store(partition, status_key, committed, status_type)
+                                .await?;
+                        }
+                        Ok(())
+                    }
+                }
+            }),
+        )
+        .await;
+        let writer = stores.writer.clone();
+        store_latest(
+            writer.clone(),
+            branch,
+            Hash::default(),
+            previous,
+            BranchLatestStatus::Divergent,
+        )
+        .await
+        .expect("stores the previous latest");
+        let (latest_key, _) = mutable_key(writer.salt(), LATEST, writer.id, branch);
+        let (status_key, status_type) =
+            mutable_key(writer.salt(), LATEST_STATUS, writer.id, branch);
+        *armed.lock().expect("the arming lock") = Some((latest_key, status_key, status_type));
+
+        store_latest(
+            writer.clone(),
+            branch,
+            previous,
+            latest,
+            BranchLatestStatus::Convergent,
+        )
+        .await
+        .expect("stores the latest");
+
+        assert_eq!(
+            mutable_value(writer, LATEST_STATUS, branch)
+                .await
+                .expect("loads the status"),
+            Some(committed)
+        );
+    })
+    .await;
+}
+
+/// A latest whose swap succeeds is stored when the write of the latest history after it fails.
+#[tokio::test]
+async fn store_latest_succeeds_when_the_latest_history_write_fails() {
+    with_execution(async {
+        let branch = branch_id(3);
+        let refused = Arc::new(Mutex::new(None::<Hash>));
+        let stores = crate::paged_remote::hooked_client_stores({
+            let refused = refused.clone();
+            move |call, key, _key_type| {
+                if call == StoreCall::Store
+                    && *refused.lock().expect("the refused key") == Some(key)
+                {
+                    return Err(StoreError::from(Disconnected));
+                }
+                Ok(())
+            }
+        })
+        .await;
+        let writer = stores.writer.clone();
+        *refused.lock().expect("the refused key") =
+            Some(mutable_key(writer.salt(), LATEST_HISTORY, writer.id, branch).0);
+
+        let stored = store_latest(
+            writer.clone(),
+            branch,
+            Hash::default(),
+            revision(4),
+            BranchLatestStatus::Divergent,
+        )
+        .await;
+
+        assert!(stored.is_ok(), "got {stored:?}");
+        assert_eq!(
+            mutable_value(writer.clone(), LATEST_HISTORY, branch)
+                .await
+                .expect("loads the history"),
+            None
+        );
+        assert_eq!(load_latest(writer, branch).await.ok(), Some(revision(4)));
+    })
+    .await;
+}
+
+/// Writes, through `writer`, branch metadata of `id` named `name` that `entries` extends, each a
+/// key and its String value, and returns its hash.
+async fn write_branch_metadata(
+    writer: &Arc<RepositoryContext>,
+    id: BranchId,
+    name: &str,
+    entries: &[(&str, &str)],
+) -> Hash {
+    let mut metadata = lore_revision::metadata::Metadata::new();
+    metadata_populate(
+        &mut metadata,
+        id,
+        name,
+        default_category(),
+        "creator",
+        1,
+        vec![branch_point(1, 1)],
+    )
+    .expect("populating the branch's metadata");
+    for (key, value) in entries {
+        metadata.set_string(key, value).expect("setting an entry");
+    }
+    metadata
+        .serialize(writer.clone())
+        .await
+        .expect("storing the branch's metadata")
+}
+
+/// Bringing in a branch whose local metadata records a stopped restore settles it: the name the
+/// restore claimed maps to nothing, the metadata key holds the remote's hash, and the branch's own
+/// name maps to it.
+#[tokio::test]
+async fn bring_in_record_settles_a_stopped_local_restore() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let id = branch_id(7);
+        let stopped =
+            write_branch_metadata(&stores.writer, id, CLAIMED_NAME, &[(RESTORING, "bee")]).await;
+        mutable_store_metadata(stores.writer.clone(), id, stopped)
+            .await
+            .expect("storing the branch's local metadata hash");
+        claim_name(stores.writer.clone(), "bee", BranchId::default(), id)
+            .await
+            .expect("the stopped restore claimed its name");
+        let remote = write_branch_metadata(&stores.writer, id, CLAIMED_NAME, &[]).await;
+
+        bring_in_record(stores.writer.clone(), id, CLAIMED_NAME, remote, true)
+            .await
+            .expect("brings the branch in");
+
+        assert_eq!(mapped(&stores.writer, "bee").await, None);
+        assert_eq!(mapped(&stores.writer, CLAIMED_NAME).await, Some(id));
+        assert_eq!(
+            mutable_value(stores.writer.clone(), METADATA, id)
+                .await
+                .expect("loads the metadata key"),
+            Some(remote)
+        );
+    })
+    .await;
+}
+
+/// Bringing in a branch whose name another branch with metadata holds fails with
+/// `BranchAlreadyExists`, and sets the metadata key back to the value it held.
+#[tokio::test]
+async fn bring_in_record_sets_its_metadata_back_after_a_lost_claim() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let (id, holder) = (branch_id(7), branch_id(8));
+        create_record(
+            stores.writer.clone(),
+            holder,
+            CLAIMED_NAME,
+            default_category(),
+            "creator",
+            1,
+            Vec::new(),
+            None,
+            revision(1),
+            BranchLatestStatus::Divergent,
+            BranchId::default(),
+        )
+        .await
+        .expect("another branch holds the name");
+        let before = write_branch_metadata(&stores.writer, id, "elsewhere", &[]).await;
+        mutable_store_metadata(stores.writer.clone(), id, before)
+            .await
+            .expect("storing the branch's local metadata hash");
+        let remote = write_branch_metadata(&stores.writer, id, CLAIMED_NAME, &[]).await;
+
+        let brought = bring_in_record(stores.writer.clone(), id, CLAIMED_NAME, remote, true).await;
+
+        assert!(brought.is_err_and(|err| err.is_branch_already_exists()));
+        assert_eq!(mapped(&stores.writer, CLAIMED_NAME).await, Some(holder));
+        assert_eq!(
+            mutable_value(stores.writer.clone(), METADATA, id)
+                .await
+                .expect("loads the metadata key"),
+            Some(before)
+        );
+    })
+    .await;
+}
+
+/// Bringing in a branch without a claim, as of a branch the remote has archived, caches its
+/// metadata and maps no name to it.
+#[tokio::test]
+async fn bring_in_record_without_a_claim_writes_no_name() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let id = branch_id(7);
+        let remote = write_branch_metadata(&stores.writer, id, CLAIMED_NAME, &[]).await;
+
+        bring_in_record(stores.writer.clone(), id, CLAIMED_NAME, remote, false)
+            .await
+            .expect("brings the branch in");
+
+        assert_eq!(mapped(&stores.writer, CLAIMED_NAME).await, None);
+        assert_eq!(
+            mutable_value(stores.writer.clone(), METADATA, id)
+                .await
+                .expect("loads the metadata key"),
+            Some(remote)
+        );
+    })
+    .await;
+}
+
+/// Bringing in a branch whose local metadata key another writer changes after the cache read it
+/// fails with `BranchAlreadyExists`, leaves that writer's value, and claims no name.
+#[tokio::test]
+async fn bring_in_record_keeps_metadata_another_writer_stored_after_its_read() {
+    Box::pin(with_execution(async {
+        let armed = ArmedWrite::default();
+        let stores = crate::paged_remote::answering_client_stores(
+            |_call, _key, _key_type| Ok(()),
+            writing_after_its_load(armed.clone()),
+        )
+        .await;
+        let id = branch_id(7);
+        let before = write_branch_metadata(&stores.writer, id, "elsewhere", &[]).await;
+        mutable_store_metadata(stores.writer.clone(), id, before)
+            .await
+            .expect("storing the branch's local metadata hash");
+        let other = write_branch_metadata(&stores.writer, id, "other", &[]).await;
+        let remote = write_branch_metadata(&stores.writer, id, CLAIMED_NAME, &[]).await;
+        let (key, _key_type) = mutable_key(stores.writer.salt(), METADATA, stores.writer.id, id);
+        *armed.lock().expect("the arming lock") = Some((key, other));
+
+        let brought = bring_in_record(stores.writer.clone(), id, CLAIMED_NAME, remote, true).await;
+
+        assert!(brought.is_err_and(|err| err.is_branch_already_exists()));
+        assert_eq!(
+            mutable_value(stores.writer.clone(), METADATA, id)
+                .await
+                .expect("loads the metadata key"),
+            Some(other)
+        );
+        assert_eq!(mapped(&stores.writer, CLAIMED_NAME).await, None);
+    }))
+    .await;
+}
+
+/// A branch's metadata names its scope by an id under `scope`, and the default scope of its
+/// repository by holding none. `recorded_scope`, `scope` and the branch's descriptive fields read
+/// the value as a branch name mapping's value is read: its first 16 bytes, whatever its type, are
+/// the id, and a shorter value, or 16 zero bytes, records none.
+#[tokio::test]
+async fn the_scope_reads_from_the_metadata_or_is_the_default() {
+    use lore_revision::branch::recorded_scope;
+    use lore_revision::metadata::Metadata;
+    use lore_revision::metadata::MetadataType;
+    use lore_revision::scope::ScopeId;
+
+    with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let id = branch_id(1);
+        store_scoped_metadata(writer, id, None).await;
+        let default = lore_revision::scope::default_scope_id(writer.id);
+        let binary = MetadataType::Binary;
+        let cases = [
+            ("no value", None, None),
+            (
+                "an id",
+                Some((&[5u8; 16][..], binary)),
+                Some(ScopeId::from([5u8; 16])),
+            ),
+            (
+                "a longer value",
+                Some((&[6u8; 20][..], binary)),
+                Some(ScopeId::from([6u8; 16])),
+            ),
+            ("a shorter value", Some((&[5u8; 15][..], binary)), None),
+            ("zero", Some((&[0u8; 16][..], binary)), None),
+            (
+                "a string",
+                Some((&b"sixteen-byte-str"[..], MetadataType::String)),
+                Some(ScopeId::from(*b"sixteen-byte-str")),
+            ),
+        ];
+        for (name, value, expected) in cases {
+            let mut metadata = Metadata::new();
+            if let Some((value, value_type)) = value {
+                metadata
+                    .set_typed(SCOPE, value, value_type)
+                    .expect("set scope");
+            }
+            let fields = lore_revision::branch::branch_metadata(writer.clone(), id, &metadata)
+                .await
+                .expect("reading the descriptive fields");
+
+            assert_eq!(
+                (
+                    recorded_scope(&metadata).ok(),
+                    scope(&metadata, writer.id).ok(),
+                    fields.scope
+                ),
+                (Some(expected), Some(expected.unwrap_or(default)), expected),
+                "{name}"
+            );
+        }
+    })
+    .await;
+}
+
+/// Stores local metadata of branch `id` of `writer`, recording `scope` where it is set.
+async fn store_scoped_metadata(
+    writer: &Arc<RepositoryContext>,
+    id: BranchId,
+    scope: Option<lore_revision::scope::ScopeId>,
+) {
+    store_local_metadata(writer, id, Vec::new(), scope).await;
+}
+
+/// Stores local metadata of branch `id` of `writer` with `stack` as its stack, recording `scope`
+/// where it is set.
+pub(crate) async fn store_local_metadata(
+    writer: &Arc<RepositoryContext>,
+    id: BranchId,
+    stack: Vec<BranchPoint>,
+    scope: Option<lore_revision::scope::ScopeId>,
+) {
+    let mut metadata = lore_revision::metadata::Metadata::new();
+    metadata_populate(
+        &mut metadata,
+        id,
+        &id.to_string(),
+        default_category(),
+        "creator",
+        1,
+        stack,
+    )
+    .expect("populating the branch's metadata");
+    if let Some(scope) = scope {
+        metadata
+            .set_binary(SCOPE, scope.data())
+            .expect("recording the scope");
+    }
+    let hash = metadata
+        .serialize(writer.clone())
+        .await
+        .expect("storing the branch's metadata");
+    mutable_store_metadata(writer.clone(), id, hash)
+        .await
+        .expect("storing the branch's local metadata hash");
+}
+
+/// The stack of `branches`, parent first.
+fn stack_of(branches: &[BranchId]) -> Vec<BranchPoint> {
+    branches
+        .iter()
+        .map(|&branch| BranchPoint {
+            branch,
+            revision: revision(1),
+        })
+        .collect()
+}
+
+/// The scope a branch inherits as the local store knows it is that of the nearest branch of its
+/// stack whose local metadata records one, a branch the instance has synchronized with the remote
+/// included. A synchronized branch whose metadata records none answers the default scope and ends
+/// the walk, and a branch the remote doesn't hold yet is passed over. Where no branch answers, the
+/// scope is the default.
+#[tokio::test]
+async fn the_local_inherited_scope_is_the_nearest_the_local_store_knows() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let scoped = lore_revision::scope::ScopeId::from([9u8; 16]);
+        let default = lore_revision::scope::default_scope_id(writer.id);
+        let (recorded, synced, unpushed, grandparent, recorded_synced) = (
+            branch_id(1),
+            branch_id(2),
+            branch_id(3),
+            branch_id(4),
+            branch_id(6),
+        );
+        store_scoped_metadata(writer, recorded, Some(scoped)).await;
+        store_scoped_metadata(writer, synced, None).await;
+        store_last_sync(writer.clone(), synced, revision(1)).await;
+        store_scoped_metadata(writer, unpushed, None).await;
+        store_scoped_metadata(writer, grandparent, Some(scoped)).await;
+        store_scoped_metadata(writer, recorded_synced, Some(scoped)).await;
+        store_last_sync(writer.clone(), recorded_synced, revision(1)).await;
+
+        let cases = [
+            (
+                "a parent that records a scope",
+                vec![recorded, synced],
+                scoped,
+            ),
+            (
+                "a parent on the remote that records a scope",
+                vec![recorded_synced, synced],
+                scoped,
+            ),
+            ("a parent on the remote", vec![synced, grandparent], default),
+            (
+                "a parent not on the remote",
+                vec![unpushed, grandparent],
+                scoped,
+            ),
+            (
+                "a parent without metadata",
+                vec![branch_id(5), grandparent],
+                scoped,
+            ),
+            ("no branch that answers", vec![unpushed], default),
+            ("an empty stack", vec![], default),
+        ];
+        for (name, stack, expected) in cases {
+            let inherited = local_inherited_scope(writer.clone(), &stack_of(&stack)).await;
+            assert_eq!(inherited.ok(), Some(expected), "{name}");
+        }
+    })
+    .await;
+}
+
+/// The walk reads no further than [`INHERITED_SCOPE_PROBES`] branches: a scope recorded past them
+/// leaves the default scope, and one recorded at the last of them answers.
+#[tokio::test]
+async fn the_local_inherited_scope_reads_no_more_than_the_probe_bound() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let scoped = lore_revision::scope::ScopeId::from([9u8; 16]);
+        let last = branch_id(200);
+        store_scoped_metadata(writer, last, Some(scoped)).await;
+        let unknown: Vec<BranchId> = (0..INHERITED_SCOPE_PROBES)
+            .map(|index| BranchId::from([index as u8 + 1; 16]))
+            .collect();
+
+        let past = [unknown.as_slice(), &[last]].concat();
+        let within = [&unknown[1..], &[last]].concat();
+
+        assert_eq!(
+            local_inherited_scope(writer.clone(), &stack_of(&past))
+                .await
+                .ok(),
+            Some(lore_revision::scope::default_scope_id(writer.id))
+        );
+        assert_eq!(
+            local_inherited_scope(writer.clone(), &stack_of(&within))
+                .await
+                .ok(),
+            Some(scoped)
+        );
+    })
+    .await;
+}
+
+/// A branch's own scope, as the local store knows it, comes before the one it inherits: its
+/// recorded scope, whether or not the remote holds it, or the default scope once the remote holds
+/// it, and otherwise the scope of its stack, marked inherited.
+#[tokio::test]
+async fn the_local_scope_of_a_branch_is_its_own_before_the_inherited_one() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let scoped = lore_revision::scope::ScopeId::from([9u8; 16]);
+        let default = lore_revision::scope::default_scope_id(writer.id);
+        let (named, pushed, unpushed, parent, named_pushed) = (
+            branch_id(1),
+            branch_id(2),
+            branch_id(3),
+            branch_id(4),
+            branch_id(5),
+        );
+        store_scoped_metadata(writer, named, Some(default)).await;
+        store_scoped_metadata(writer, pushed, None).await;
+        store_last_sync(writer.clone(), pushed, revision(1)).await;
+        store_scoped_metadata(writer, unpushed, None).await;
+        store_scoped_metadata(writer, parent, Some(scoped)).await;
+        store_scoped_metadata(writer, named_pushed, Some(scoped)).await;
+        store_last_sync(writer.clone(), named_pushed, revision(1)).await;
+        let stack = stack_of(&[parent]);
+
+        for (branch, expected) in [
+            (named, (default, false)),
+            (pushed, (default, false)),
+            (unpushed, (scoped, true)),
+            (named_pushed, (scoped, false)),
+        ] {
+            assert_eq!(
+                scope_report::local_scope(writer.clone(), branch, &stack)
+                    .await
+                    .ok(),
+                Some(expected),
+                "{branch}"
+            );
+        }
+    })
+    .await;
+}
+
+/// A create off a branch whose stack holds a branch with metadata the local store fails to read
+/// creates the branch, and a branch info answers it, and neither sends `BranchScope`: the scope the
+/// branch inherits is unknown.
+#[tokio::test]
+async fn a_scope_the_local_store_fails_to_read_fails_neither_create_nor_info() {
+    let ((created, info, child), events) = recorded(
+        LoreGlobalArgs::default(),
+        Box::pin(async {
+            let (repository, _tempdir) = committed_repository("", &[]).await;
+            let main = load_name_to_id(repository.clone(), "main")
+                .await
+                .expect("the default branch's name maps to it");
+            create_branch_on_instance(&repository, "parent", None, "", false)
+                .await
+                .expect("the parent is created");
+            store_unreadable_metadata(&repository, main).await;
+
+            let created = create_branch_on_instance(&repository, "child", None, "", false).await;
+            let info =
+                lore_revision::branch::info::info_boxed(repository.clone(), "child".to_string())
+                    .await;
+            let child = load_name_to_id(repository.clone(), "child").await.ok();
+            (created.is_ok(), info.is_ok(), child)
+        }),
+    )
+    .await;
+
+    let child = child.expect("the child's name maps to it");
+    let sent =
+        |of_child: &dyn Fn(&LoreEvent) -> bool| events.iter().filter(|e| of_child(e)).count();
+    assert_eq!(
+        (
+            created,
+            info,
+            sent(
+                &|event| matches!(event, LoreEvent::BranchCreate(data) if data.name.as_str() == "child")
+            ),
+            sent(&|event| matches!(event, LoreEvent::BranchInfo(data) if data.id == child)),
+            sent(&|event| matches!(event, LoreEvent::BranchScope(data) if data.branch == child)),
+        ),
+        (true, true, 1, 1, 0)
+    );
+}
+
+/// A new branch's record holds the scope it is created in, the default scope included, and no
+/// scope where the create names none.
+#[tokio::test]
+async fn a_created_record_holds_the_scope_it_names_the_default_included() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let default = lore_revision::scope::default_scope_id(stores.writer.id);
+        for (byte, scope) in [(1u8, Some(default)), (2, None)] {
+            let id = branch_id(byte);
+            create_record(
+                stores.writer.clone(),
+                id,
+                &format!("scoped-{byte}"),
+                default_category(),
+                "creator",
+                1,
+                Vec::new(),
+                scope,
+                revision(1),
+                BranchLatestStatus::Divergent,
+                BranchId::default(),
+            )
+            .await
+            .expect("creating the branch");
+            let (_, metadata) = local_metadata(stores.writer.clone(), id)
+                .await
+                .expect("reading the branch's metadata")
+                .expect("the branch has metadata");
+            assert_eq!(recorded_scope(&metadata).ok(), Some(scope), "{scope:?}");
+        }
+    })
+    .await;
+}
+
+/// With `--offline`, `protect` and `unprotect` fail with `NoRemote` and leave the branch metadata
+/// unchanged.
+#[tokio::test]
+async fn offline_protect_and_unprotect_fail_with_no_remote() {
+    let repository = Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let branch = branch_id(1);
+        create_root(&repository, branch, CLAIMED_NAME)
+            .await
+            .expect("creating the branch");
+        repository
+    }))
+    .await;
+    let branch = branch_id(1);
+
+    let globals = LoreGlobalArgs::default().set_offline();
+    Box::pin(LORE_CONTEXT.scope(test_execution_with(globals), async {
+        let protect_err = protect(repository.clone(), branch)
+            .await
+            .expect_err("offline protect must fail");
+        assert!(
+            protect_err.is_no_remote(),
+            "offline protect must fail with NoRemote, got {protect_err:?}"
+        );
+        let metadata = lore_revision::branch::metadata(repository.clone(), branch)
+            .await
+            .expect("reading branch metadata");
+        assert!(
+            !protected(&metadata),
+            "offline protect must not mark the branch protected"
+        );
+    }))
+    .await;
+
+    Box::pin(with_execution(async {
+        protect(repository.clone(), branch)
+            .await
+            .expect("protecting the branch");
+    }))
+    .await;
+
+    Box::pin(LORE_CONTEXT.scope(
+        test_execution_with(LoreGlobalArgs::default().set_offline()),
+        async {
+            let unprotect_err = unprotect(repository.clone(), branch)
+                .await
+                .expect_err("offline unprotect must fail");
+            assert!(
+                unprotect_err.is_no_remote(),
+                "offline unprotect must fail with NoRemote, got {unprotect_err:?}"
+            );
+            let metadata = lore_revision::branch::metadata(repository.clone(), branch)
+                .await
+                .expect("reading branch metadata");
+            assert!(
+                protected(&metadata),
+                "offline unprotect must leave the branch protected"
+            );
+        },
+    ))
+    .await;
+}
+
+/// A remote connect failure fails `protect` and `unprotect` with that error instead of falling
+/// back to a local-only metadata write.
+#[tokio::test]
+async fn protect_and_unprotect_propagate_remote_connect_failure() {
+    Box::pin(with_execution(async {
+        let stores = client_stores().await;
+        let branch = branch_id(1);
+        create_root(&stores.writer, branch, CLAIMED_NAME)
+            .await
+            .expect("creating the branch");
+        let repository = Arc::new(
+            RepositoryContext::new(
+                crate::helper::RepositoryContextCreationArgsExt::with_remote(
+                    crate::helper::RepositoryContextCreationArgsExt::with_id(
+                        crate::helper::default_repository_creation_args(
+                            stores.immutable.clone(),
+                            stores.mutable.clone(),
+                        ),
+                        stores.writer.id,
+                    ),
+                    Err(ProtocolError::from(Disconnected)),
+                ),
+            )
+            .with_write_token(in_memory::token()),
+        );
+
+        let protect_err = protect(repository.clone(), branch)
+            .await
+            .expect_err("failed remote connect must fail protect");
+        assert!(
+            protect_err.is_disconnected(),
+            "expected Disconnected, got {protect_err:?}"
+        );
+        let metadata = lore_revision::branch::metadata(stores.writer.clone(), branch)
+            .await
+            .expect("reading branch metadata");
+        assert!(
+            !protected(&metadata),
+            "failed remote protect must not mark the branch protected"
+        );
+
+        protect(stores.writer.clone(), branch)
+            .await
+            .expect("protecting the branch directly in local store");
+
+        let unprotect_err = unprotect(repository, branch)
+            .await
+            .expect_err("failed remote connect must fail unprotect");
+        assert!(
+            unprotect_err.is_disconnected(),
+            "expected Disconnected, got {unprotect_err:?}"
+        );
+        let metadata = lore_revision::branch::metadata(stores.writer.clone(), branch)
+            .await
+            .expect("reading branch metadata");
+        assert!(
+            protected(&metadata),
+            "failed remote unprotect must leave the branch protected"
+        );
+    }))
+    .await;
 }

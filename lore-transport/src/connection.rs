@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Once;
 use std::sync::Weak;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use lore_base::cancellation::unless_cancelled;
 use lore_base::env::AUTH_PATH_VAR;
 use lore_base::error::is_refusal;
 use lore_base::lore_debug;
@@ -19,6 +21,8 @@ use lore_base::runtime::shutdown_block_on;
 use lore_base::types::*;
 use lore_error_set::prelude::*;
 use parking_lot::Mutex;
+use serde::Deserialize;
+use serde::de::value::StrDeserializer;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
@@ -32,6 +36,7 @@ use crate::auth::user_directory::UserDirectory;
 use crate::error::ProtocolError;
 use crate::grpc;
 use crate::quic;
+use crate::quic::client::CongestionAlgorithm;
 use crate::session::PartitionSessions;
 use crate::session::SessionPool;
 use crate::session::StorageConnector;
@@ -117,6 +122,34 @@ type FromSuppliedCredentials = bool;
 /// per-user default. A process carrying out calls for other processes reads the store each caller
 /// names, so what is cached from a store is keyed by it.
 pub(crate) type CredentialStore = String;
+
+/// Environment variable naming the congestion controller a connection's storage connections run
+/// when a process with no settings to name one, such as the CLI, establishes the connection:
+/// `bbr` or `cubic`.
+pub const CONGESTION_ALGORITHM_ENV: &str = "LORE_QUIC_CONGESTION_ALGORITHM";
+
+static CONGESTION_ALGORITHM: LazyLock<Option<String>> = LazyLock::new(|| {
+    std::env::var_os(CONGESTION_ALGORITHM_ENV).map(|value| value.to_string_lossy().into_owned())
+});
+
+/// The congestion controller `LORE_QUIC_CONGESTION_ALGORITHM` names, as the process first read it.
+fn process_congestion_algorithm() -> Result<CongestionAlgorithm, ProtocolError> {
+    congestion_algorithm_named(CONGESTION_ALGORITHM.as_deref())
+}
+
+/// The congestion controller a value of `LORE_QUIC_CONGESTION_ALGORITHM` names, by the names the
+/// server's `congestion_algorithm` keys take: BBR when the variable is unset or blank, and refused
+/// when it names neither algorithm.
+#[lore_macro::test_pub]
+fn congestion_algorithm_named(value: Option<&str>) -> Result<CongestionAlgorithm, ProtocolError> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(CongestionAlgorithm::Bbr);
+    };
+    CongestionAlgorithm::deserialize(StrDeserializer::<serde::de::value::Error>::new(value))
+        .map_err(|error| {
+            ProtocolError::internal(format!("{CONGESTION_ALGORITHM_ENV} is `{value}`: {error}"))
+        })
+}
 
 /// What a connection is cached under: the remote URL, the identity, whether the caller supplied
 /// its own credentials, the token store the connection authenticated from, and the auth mode it
@@ -400,6 +433,15 @@ async fn close_idle(connection: Arc<Connection>, idle: Duration) {
     }
 }
 
+/// Parses a remote URL, taking [`DEFAULT_PROTOCOL`] as its scheme when it names none.
+pub fn parse_remote_url(remote_url: &str) -> Result<Url, url::ParseError> {
+    if remote_url.contains("://") {
+        Url::parse(remote_url)
+    } else {
+        Url::parse(&format!("{DEFAULT_PROTOCOL}://{remote_url}"))
+    }
+}
+
 pub fn parse(remote_url: &str) -> Result<(Url, Arc<dyn Protocol>), ProtocolError> {
     // A repository created without a remote URL has nothing to reach, which is a
     // configuration state rather than a fault: report it as `NoRemote` so callers can
@@ -408,16 +450,8 @@ pub fn parse(remote_url: &str) -> Result<(Url, Arc<dyn Protocol>), ProtocolError
         return Err(ProtocolError::from(lore_base::error::NoRemote));
     }
 
-    let mut remote_url = remote_url.to_string();
-    if !remote_url.contains("://") {
-        let mut full_url = DEFAULT_PROTOCOL.to_string();
-        full_url.push_str("://");
-        full_url.push_str(remote_url.as_str());
-        remote_url = full_url;
-    }
-
-    let parsed_url = url::Url::parse(remote_url.as_str())
-        .internal_with(|| format!("remote {remote_url} is invalid"))?;
+    let parsed_url =
+        parse_remote_url(remote_url).internal_with(|| format!("remote {remote_url} is invalid"))?;
 
     let protocol = parsed_url.scheme();
     let protocol = find(protocol)
@@ -486,6 +520,13 @@ fn refusal_is_final(err: &ProtocolError) -> bool {
 /// [`auth::authentication::select`]. Connections are cached per mode, so a
 /// call in another mode opens its own rather than reusing one that may be on
 /// the other path.
+///
+/// `congestion_algorithm` is the congestion controller a connection's storage connections run when
+/// this call establishes the connection. A call served a cached connection reuses it as it is,
+/// with the controller it was established with. A caller with no settings to name a controller,
+/// such as the CLI or a program using the storage API, passes `None`, and a connection it
+/// establishes runs the one `LORE_QUIC_CONGESTION_ALGORITHM` names.
+#[allow(clippy::too_many_arguments)]
 pub async fn connect(
     remote_url: &str,
     identity: &str,
@@ -494,26 +535,20 @@ pub async fn connect(
     identity_token: &str,
     access_token: &str,
     auth_mode: AuthMode,
+    congestion_algorithm: Option<CongestionAlgorithm>,
 ) -> Result<Arc<Connection>, ProtocolError> {
     let (remote_url, protocol) = parse(remote_url)?;
-
-    // Try early out by reusing a known existing connection
-    let identity = identity.to_string();
-    let from_supplied_credentials = !identity_token.is_empty() || !access_token.is_empty();
-    if let Some(connection) = find_connection(
-        remote_url.as_str(),
-        identity.as_str(),
-        from_supplied_credentials,
+    if let Some(connection) = cached_at(
+        &remote_url,
+        identity,
+        identity_token,
+        access_token,
         auth_mode,
     ) {
-        return Ok(shared_with_call(
-            connection,
-            &identity,
-            identity_token,
-            access_token,
-        ));
+        return Ok(connection);
     }
 
+    let identity = identity.to_string();
     let identity_token = identity_token.to_string();
     let access_token = access_token.to_string();
     Box::pin(async move {
@@ -526,10 +561,50 @@ pub async fn connect(
             identity_token,
             access_token,
             auth_mode,
+            congestion_algorithm,
         )
         .await
     })
     .await
+}
+
+/// The live connection the cache holds for a [`connect`] to `remote_url` as `identity` with these
+/// credentials and `auth_mode`, adopting the credentials as [`connect`] does, without connecting.
+/// `None` where the cache holds none, or where `remote_url` does not parse to a protocol [`connect`]
+/// can use.
+pub fn cached_connection(
+    remote_url: &str,
+    identity: &str,
+    identity_token: &str,
+    access_token: &str,
+    auth_mode: AuthMode,
+) -> Option<Arc<Connection>> {
+    let (remote_url, _protocol) = parse(remote_url).ok()?;
+    cached_at(
+        &remote_url,
+        identity,
+        identity_token,
+        access_token,
+        auth_mode,
+    )
+}
+
+/// [`cached_connection`] for a URL already parsed.
+fn cached_at(
+    remote_url: &Url,
+    identity: &str,
+    identity_token: &str,
+    access_token: &str,
+    auth_mode: AuthMode,
+) -> Option<Arc<Connection>> {
+    let from_supplied_credentials = !identity_token.is_empty() || !access_token.is_empty();
+    find_connection(
+        remote_url.as_str(),
+        identity,
+        from_supplied_credentials,
+        auth_mode,
+    )
+    .map(|connection| shared_with_call(connection, identity, identity_token, access_token))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -542,7 +617,12 @@ async fn connect_impl(
     identity_token: String,
     access_token: String,
     auth_mode: AuthMode,
+    congestion_algorithm: Option<CongestionAlgorithm>,
 ) -> Result<Arc<Connection>, ProtocolError> {
+    let congestion_algorithm = match congestion_algorithm {
+        Some(congestion_algorithm) => congestion_algorithm,
+        None => process_congestion_algorithm()?,
+    };
     let remote_domain = lore_credential::domain_from_url_or_url(&remote_url);
 
     // Forward rather than `internal`-wrap so a classified failure (such as
@@ -592,20 +672,16 @@ async fn connect_impl(
         }
     }
 
-    let from_supplied_credentials = !identity_token.is_empty() || !access_token.is_empty();
-    if let Some(connection) = find_connection(
-        remote_url.as_str(),
-        identity.as_str(),
-        from_supplied_credentials,
+    if let Some(connection) = cached_at(
+        &remote_url,
+        &identity,
+        &identity_token,
+        &access_token,
         auth_mode,
     ) {
-        return Ok(shared_with_call(
-            connection,
-            &identity,
-            &identity_token,
-            &access_token,
-        ));
+        return Ok(connection);
     }
+    let from_supplied_credentials = !identity_token.is_empty() || !access_token.is_empty();
 
     let credentials = Arc::new(SuppliedCredentials::new(&identity_token, &access_token));
 
@@ -615,143 +691,212 @@ async fn connect_impl(
         identity.clone(),
         credentials.clone(),
         auth_mode,
+        congestion_algorithm,
         environment,
         protocol.clone(),
     ));
 
     let subtask_aborts: SubtaskAborts = Arc::new(parking_lot::Mutex::new(Some(Vec::new())));
 
-    let connect_task = lore_spawn_net!({
-        let environment_client = environment_client.clone();
-        let connection = connection.clone();
-        let remote_url = remote_url.clone();
-        let identity = identity.clone();
-        let subtask_aborts = subtask_aborts.clone();
-        async move {
-            let endpoint_description = if repository.is_zero() {
-                format!("{remote_url} repository service")
-            } else {
-                format!("{remote_url} for repository {repository}")
-            };
-            lore_trace!("Connecting to {endpoint_description}");
+    let connect_task = lore_base::runtime::outside_call(|| {
+        lore_spawn_net!({
+            let environment_client = environment_client.clone();
+            let connection = connection.clone();
+            let remote_url = remote_url.clone();
+            let identity = identity.clone();
+            let subtask_aborts = subtask_aborts.clone();
+            async move {
+                let endpoint_description = if repository.is_zero() {
+                    format!("{remote_url} repository service")
+                } else {
+                    format!("{remote_url} for repository {repository}")
+                };
+                lore_trace!("Connecting to {endpoint_description}");
 
-            if !repository.is_zero() {
-                if !auth_endpoint.is_none() {
-                    lore_trace!("Token exchange for identity {identity} for {auth_endpoint}");
-                    let (identity_token, access_token) = connection.credentials().tokens();
-                    if let Err(err) = auth::exchange::exchange(
-                        &auth_endpoint,
-                        &identity,
-                        repository,
-                        remote_domain,
-                        &identity_token,
-                        &access_token,
-                    )
-                    .await
-                    .inspect_err(|err| lore_debug!("Auth exchange failed: {err}"))
-                    .forward::<ProtocolError>("authorization failure")
+                if !repository.is_zero() {
+                    if !auth_endpoint.is_none() {
+                        lore_trace!("Token exchange for identity {identity} for {auth_endpoint}");
+                        let (identity_token, access_token) = connection.credentials().tokens();
+                        if let Err(err) = auth::exchange::exchange(
+                            &auth_endpoint,
+                            &identity,
+                            repository,
+                            remote_domain,
+                            &identity_token,
+                            &access_token,
+                        )
+                        .await
+                        .inspect_err(|err| lore_debug!("Auth exchange failed: {err}"))
+                        .forward::<ProtocolError>("authorization failure")
+                        {
+                            connection.storage_ready.complete(Err(err.clone()));
+                            connection.revision_ready.complete(Err(err.clone()));
+                            connection.lock_ready.complete(Err(err.clone()));
+                            connection.repository_ready.complete(Err(err));
+                            return;
+                        }
+                    } else {
+                        lore_debug!("Unauthenticated server, no token exchange");
+                    }
+                }
+
+                let remote_url_str = remote_url.as_str();
+                let storage_url: String = connection
+                    .environment
+                    .storage_url(remote_url_str)
+                    .to_string();
+                let revision_url: String = connection
+                    .environment
+                    .revision_url(remote_url_str)
+                    .to_string();
+                let lock_url: String = connection.environment.lock_url(remote_url_str).to_string();
+                let repository_service_url: String = connection
+                    .environment
+                    .repository_url(remote_url_str)
+                    .to_string();
+
+                // Storage connections are always created -- they're repository-agnostic.
+                // Per-repository auth is handled by session_start().
+                let max_connections = storage_connection_count(max_connections);
+                lore_trace!(
+                    "Connecting storage service to {storage_url} using {max_connections} connections"
+                );
+                let storage_remaining =
+                    Arc::new(std::sync::atomic::AtomicUsize::new(max_connections));
+                let storage_error: Arc<parking_lot::Mutex<Option<ProtocolError>>> =
+                    Arc::new(parking_lot::Mutex::new(None));
+                for index in 0..max_connections {
+                    let storage_url = storage_url.clone();
+                    let auth_endpoint = auth_endpoint.clone();
+                    let connection = connection.clone();
+                    let identity = identity.clone();
+                    let environment_client = environment_client.clone();
+                    let storage_remaining = storage_remaining.clone();
+                    let storage_error = storage_error.clone();
+                    let handle = lore_spawn_net!(async move {
+                        let _environment_client = environment_client;
+                        let result = connection
+                            .protocol
+                            .storage(
+                                Arc::downgrade(&connection),
+                                storage_url.as_str(),
+                                &auth_endpoint,
+                                identity.as_str(),
+                                repository,
+                                index,
+                                connection.credentials(),
+                                connection.congestion_algorithm,
+                            )
+                            .await;
+                        match result {
+                            Ok(storage) => {
+                                let mut building = connection.storage_building.lock().await;
+                                if let Some(vec) = building.as_mut() {
+                                    vec.push(storage);
+                                } else {
+                                    *building = Some(vec![storage]);
+                                }
+                            }
+                            Err(err) => {
+                                let mut slot = storage_error.lock();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                            }
+                        }
+                        if storage_remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            let err = storage_error.lock().take();
+                            if let Some(err) = err {
+                                connection.storage_ready.complete(Err(err));
+                            } else {
+                                let connections = connection
+                                    .storage_building
+                                    .lock()
+                                    .await
+                                    .take()
+                                    .unwrap_or_default();
+                                if !connections.is_empty() {
+                                    *connection.storage.write() =
+                                        Some(Arc::new(StorageConnector::new(connections)));
+                                }
+                                connection.storage_ready.complete(Ok(()));
+                            }
+                        }
+                    });
+                    hold_subtask(&subtask_aborts, handle.abort_handle());
+                }
+
+                // Admin services are created lazily per-repository via Connection::admin().
+
+                if !repository.is_zero() {
                     {
-                        connection.storage_ready.complete(Err(err.clone()));
-                        connection.revision_ready.complete(Err(err.clone()));
-                        connection.lock_ready.complete(Err(err.clone()));
-                        connection.repository_ready.complete(Err(err));
-                        return;
+                        lore_trace!("Connecting revision service to {revision_url}");
+                        let revision_url = revision_url.clone();
+                        let auth_endpoint = auth_endpoint.clone();
+                        let connection = connection.clone();
+                        let identity = identity.clone();
+                        let environment_client = environment_client.clone();
+                        let handle = lore_spawn_net!(async move {
+                            let _environment_client = environment_client;
+                            let result = connection
+                                .protocol
+                                .revision(
+                                    Arc::downgrade(&connection),
+                                    revision_url.as_str(),
+                                    &auth_endpoint,
+                                    identity.as_str(),
+                                    repository,
+                                    connection.credentials(),
+                                )
+                                .await;
+                            match result {
+                                Ok(revision) => {
+                                    connection.revision.insert(repository, revision);
+                                    connection.revision_ready.complete(Ok(()));
+                                }
+                                Err(err) => connection.revision_ready.complete(Err(err)),
+                            }
+                        });
+                        hold_subtask(&subtask_aborts, handle.abort_handle());
+                    }
+
+                    {
+                        lore_trace!("Connecting lock service to {lock_url}");
+                        let lock_url = lock_url.clone();
+                        let auth_endpoint = auth_endpoint.clone();
+                        let connection = connection.clone();
+                        let identity = identity.clone();
+                        let environment_client = environment_client.clone();
+                        let handle = lore_spawn_net!(async move {
+                            let _environment_client = environment_client;
+                            let result = connection
+                                .protocol
+                                .lock(
+                                    Arc::downgrade(&connection),
+                                    lock_url.as_str(),
+                                    &auth_endpoint,
+                                    identity.as_str(),
+                                    repository,
+                                    connection.credentials(),
+                                )
+                                .await;
+                            match result {
+                                Ok(lock) => {
+                                    connection.lock.insert(repository, lock);
+                                    connection.lock_ready.complete(Ok(()));
+                                }
+                                Err(err) => connection.lock_ready.complete(Err(err)),
+                            }
+                        });
+                        hold_subtask(&subtask_aborts, handle.abort_handle());
                     }
                 } else {
-                    lore_debug!("Unauthenticated server, no token exchange");
+                    connection.revision_ready.complete(Ok(()));
+                    connection.lock_ready.complete(Ok(()));
                 }
-            }
 
-            let remote_url_str = remote_url.as_str();
-            let storage_url: String = connection
-                .environment
-                .storage_url(remote_url_str)
-                .to_string();
-            let revision_url: String = connection
-                .environment
-                .revision_url(remote_url_str)
-                .to_string();
-            let lock_url: String = connection.environment.lock_url(remote_url_str).to_string();
-            let repository_service_url: String = connection
-                .environment
-                .repository_url(remote_url_str)
-                .to_string();
-
-            // Storage connections are always created -- they're repository-agnostic.
-            // Per-repository auth is handled by session_start().
-            let max_connections = storage_connection_count(max_connections);
-            lore_trace!(
-                "Connecting storage service to {storage_url} using {max_connections} connections"
-            );
-            let storage_remaining = Arc::new(std::sync::atomic::AtomicUsize::new(max_connections));
-            let storage_error: Arc<parking_lot::Mutex<Option<ProtocolError>>> =
-                Arc::new(parking_lot::Mutex::new(None));
-            for index in 0..max_connections {
-                let storage_url = storage_url.clone();
-                let auth_endpoint = auth_endpoint.clone();
-                let connection = connection.clone();
-                let identity = identity.clone();
-                let environment_client = environment_client.clone();
-                let storage_remaining = storage_remaining.clone();
-                let storage_error = storage_error.clone();
-                let handle = lore_spawn_net!(async move {
-                    let _environment_client = environment_client;
-                    let result = connection
-                        .protocol
-                        .storage(
-                            Arc::downgrade(&connection),
-                            storage_url.as_str(),
-                            &auth_endpoint,
-                            identity.as_str(),
-                            repository,
-                            index,
-                            connection.credentials(),
-                        )
-                        .await;
-                    match result {
-                        Ok(storage) => {
-                            let mut building = connection.storage_building.lock().await;
-                            if let Some(vec) = building.as_mut() {
-                                vec.push(storage);
-                            } else {
-                                *building = Some(vec![storage]);
-                            }
-                        }
-                        Err(err) => {
-                            let mut slot = storage_error.lock();
-                            if slot.is_none() {
-                                *slot = Some(err);
-                            }
-                        }
-                    }
-                    if storage_remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        let err = storage_error.lock().take();
-                        if let Some(err) = err {
-                            connection.storage_ready.complete(Err(err));
-                        } else {
-                            let connections = connection
-                                .storage_building
-                                .lock()
-                                .await
-                                .take()
-                                .unwrap_or_default();
-                            if !connections.is_empty() {
-                                *connection.storage.write() =
-                                    Some(Arc::new(StorageConnector::new(connections)));
-                            }
-                            connection.storage_ready.complete(Ok(()));
-                        }
-                    }
-                });
-                hold_subtask(&subtask_aborts, handle.abort_handle());
-            }
-
-            // Admin services are created lazily per-repository via Connection::admin().
-
-            if !repository.is_zero() {
                 {
-                    lore_trace!("Connecting revision service to {revision_url}");
-                    let revision_url = revision_url.clone();
+                    let repository_service_url = repository_service_url.clone();
                     let auth_endpoint = auth_endpoint.clone();
                     let connection = connection.clone();
                     let identity = identity.clone();
@@ -760,93 +905,29 @@ async fn connect_impl(
                         let _environment_client = environment_client;
                         let result = connection
                             .protocol
-                            .revision(
+                            .repository(
                                 Arc::downgrade(&connection),
-                                revision_url.as_str(),
+                                // see URC_GREP_TOKEN_AUTH_NOTE regarding token warming and security
+                                repository_service_url.as_str(),
                                 &auth_endpoint,
                                 identity.as_str(),
-                                repository,
                                 connection.credentials(),
                             )
                             .await;
                         match result {
-                            Ok(revision) => {
-                                connection.revision.insert(repository, revision);
-                                connection.revision_ready.complete(Ok(()));
+                            Ok(repository) => {
+                                let mut conn_lock = connection.repository.lock().await;
+                                *conn_lock = Some(repository);
+                                drop(conn_lock);
+                                connection.repository_ready.complete(Ok(()));
                             }
-                            Err(err) => connection.revision_ready.complete(Err(err)),
+                            Err(err) => connection.repository_ready.complete(Err(err)),
                         }
                     });
                     hold_subtask(&subtask_aborts, handle.abort_handle());
                 }
-
-                {
-                    lore_trace!("Connecting lock service to {lock_url}");
-                    let lock_url = lock_url.clone();
-                    let auth_endpoint = auth_endpoint.clone();
-                    let connection = connection.clone();
-                    let identity = identity.clone();
-                    let environment_client = environment_client.clone();
-                    let handle = lore_spawn_net!(async move {
-                        let _environment_client = environment_client;
-                        let result = connection
-                            .protocol
-                            .lock(
-                                Arc::downgrade(&connection),
-                                lock_url.as_str(),
-                                &auth_endpoint,
-                                identity.as_str(),
-                                repository,
-                                connection.credentials(),
-                            )
-                            .await;
-                        match result {
-                            Ok(lock) => {
-                                connection.lock.insert(repository, lock);
-                                connection.lock_ready.complete(Ok(()));
-                            }
-                            Err(err) => connection.lock_ready.complete(Err(err)),
-                        }
-                    });
-                    hold_subtask(&subtask_aborts, handle.abort_handle());
-                }
-            } else {
-                connection.revision_ready.complete(Ok(()));
-                connection.lock_ready.complete(Ok(()));
             }
-
-            {
-                let repository_service_url = repository_service_url.clone();
-                let auth_endpoint = auth_endpoint.clone();
-                let connection = connection.clone();
-                let identity = identity.clone();
-                let environment_client = environment_client.clone();
-                let handle = lore_spawn_net!(async move {
-                    let _environment_client = environment_client;
-                    let result = connection
-                        .protocol
-                        .repository(
-                            Arc::downgrade(&connection),
-                            // see URC_GREP_TOKEN_AUTH_NOTE regarding token warming and security
-                            repository_service_url.as_str(),
-                            &auth_endpoint,
-                            identity.as_str(),
-                            connection.credentials(),
-                        )
-                        .await;
-                    match result {
-                        Ok(repository) => {
-                            let mut conn_lock = connection.repository.lock().await;
-                            *conn_lock = Some(repository);
-                            drop(conn_lock);
-                            connection.repository_ready.complete(Ok(()));
-                        }
-                        Err(err) => connection.repository_ready.complete(Err(err)),
-                    }
-                });
-                hold_subtask(&subtask_aborts, handle.abort_handle());
-            }
-        }
+        })
     });
 
     {
@@ -1089,6 +1170,9 @@ pub struct Connection {
     /// The mode `auth_endpoint` was selected with, so a module connected through
     /// this connection takes the same path to the same server.
     auth_mode: AuthMode,
+    /// The congestion controller the storage connections run, as the connection was established
+    /// with it, which a module connected through this connection runs too.
+    congestion_algorithm: CongestionAlgorithm,
     pub environment: EnvironmentConfig,
     protocol: Arc<dyn Protocol>,
     /// Per-service readiness. Signalled by each subtask on completion (or
@@ -1134,7 +1218,7 @@ impl Drop for Connection {
             return;
         };
         let setup_handle = self.abort_connector(connector);
-        lore_spawn_net!(async move {
+        lore_spawn_net_nocontext!(async move {
             let _ = setup_handle.await;
         });
     }
@@ -1143,12 +1227,14 @@ impl Drop for Connection {
 impl Connection {
     /// A connection to `remote_url` that has connected to nothing yet: every service pending and
     /// every cache empty.
+    #[allow(clippy::too_many_arguments)]
     fn unconnected(
         remote_url: Url,
         auth_endpoint: AuthEndpoint,
         identity: String,
         credentials: Arc<SuppliedCredentials>,
         auth_mode: AuthMode,
+        congestion_algorithm: CongestionAlgorithm,
         environment: EnvironmentConfig,
         protocol: Arc<dyn Protocol>,
     ) -> Self {
@@ -1158,6 +1244,7 @@ impl Connection {
             identity,
             credentials,
             auth_mode,
+            congestion_algorithm,
             protocol,
             environment,
             storage_ready: ServiceReady::new(),
@@ -1196,7 +1283,17 @@ impl Connection {
         storage: Vec<Arc<dyn Storage>>,
         ready: Result<(), ProtocolError>,
     ) -> Arc<Self> {
-        let connection = Self::detached_over(Arc::new(LoreProtocol::default()));
+        Self::detached_ready_as(String::new(), storage, ready)
+    }
+
+    /// A [`detached_ready`](Self::detached_ready) connection authenticated as `identity`.
+    #[cfg(feature = "test-util")]
+    fn detached_ready_as(
+        identity: String,
+        storage: Vec<Arc<dyn Storage>>,
+        ready: Result<(), ProtocolError>,
+    ) -> Arc<Self> {
+        let connection = Self::detached_over(Arc::new(LoreProtocol::default()), identity);
         if !storage.is_empty() {
             *connection.storage.write() = Some(Arc::new(StorageConnector::new(storage)));
         }
@@ -1208,22 +1305,24 @@ impl Connection {
     /// admin and lock services through `protocol`.
     #[cfg(feature = "test-util")]
     pub fn detached_protocol(protocol: Arc<dyn Protocol>) -> Arc<Self> {
-        let connection = Self::detached_over(protocol);
+        let connection = Self::detached_over(protocol, String::new());
         connection.storage_ready.complete(Ok(()));
         connection.revision_ready.complete(Ok(()));
         connection.lock_ready.complete(Ok(()));
         connection
     }
 
-    /// A connection to no remote over `protocol`, with every service pending.
+    /// A connection to no remote over `protocol`, authenticated as `identity`, with every service
+    /// pending.
     #[cfg(feature = "test-util")]
-    fn detached_over(protocol: Arc<dyn Protocol>) -> Arc<Self> {
+    fn detached_over(protocol: Arc<dyn Protocol>, identity: String) -> Arc<Self> {
         Arc::new(Connection::unconnected(
             Url::parse("lore://detached.invalid").expect("valid URL"),
             AuthEndpoint::none(),
-            String::new(),
+            identity,
             Arc::default(),
             AuthMode::Auto,
+            CongestionAlgorithm::default(),
             EnvironmentConfig::default(),
             protocol,
         ))
@@ -1238,10 +1337,34 @@ impl Connection {
         repository: RepositoryId,
         revision: Arc<dyn Revision>,
     ) -> Arc<Self> {
-        let connection = Self::detached_ready(storage, ready);
+        Self::detached_revision_as(String::new(), storage, ready, repository, revision)
+    }
+
+    /// A [`detached_revision`](Self::detached_revision) connection authenticated as `identity`.
+    #[cfg(feature = "test-util")]
+    pub fn detached_revision_as(
+        identity: String,
+        storage: Vec<Arc<dyn Storage>>,
+        ready: Result<(), ProtocolError>,
+        repository: RepositoryId,
+        revision: Arc<dyn Revision>,
+    ) -> Arc<Self> {
+        let connection = Self::detached_ready_as(identity, storage, ready);
         connection.revision.insert(repository, revision);
         connection.revision_ready.complete(Ok(()));
         connection
+    }
+
+    /// The connection, whose repository service is `repository`. For a detached connection whose
+    /// repository service is still pending.
+    #[cfg(feature = "test-util")]
+    pub fn with_repository(self: Arc<Self>, repository: Arc<dyn Repository>) -> Arc<Self> {
+        *self
+            .repository
+            .try_lock()
+            .expect("a new connection holds no lock on its repository service") = Some(repository);
+        self.repository_ready.complete(Ok(()));
+        self
     }
 
     pub fn remote_url(&self) -> &str {
@@ -1280,6 +1403,12 @@ impl Connection {
 
     pub fn identity(&self) -> &str {
         self.identity.as_str()
+    }
+
+    /// The congestion controller the storage connections run, as the connection was established
+    /// with it.
+    pub fn congestion_algorithm(&self) -> CongestionAlgorithm {
+        self.congestion_algorithm
     }
 
     /// The credentials supplied for the call in progress. Hand this to anything
@@ -1558,6 +1687,26 @@ impl Connection {
         repository: RepositoryId,
     ) -> Result<Arc<dyn Revision>, ProtocolError> {
         self.ensure_revision_connected().await?;
+        self.connected_revision(repository).await
+    }
+
+    /// [`Self::revision`], giving up the wait for the revision service to connect at a cancel of
+    /// the current call, with `Cancelled`. The service's connect runs on as the connection's work,
+    /// and the next caller takes its outcome.
+    pub async fn revision_unless_cancelled(
+        self: &Arc<Self>,
+        repository: RepositoryId,
+    ) -> Result<Arc<dyn Revision>, ProtocolError> {
+        unless_cancelled(self.ensure_revision_connected()).await??;
+        self.connected_revision(repository).await
+    }
+
+    /// The revision service for `repository` on this connection, whose revision service has
+    /// connected: the one held for it, or one connected for it now and held.
+    async fn connected_revision(
+        self: &Arc<Self>,
+        repository: RepositoryId,
+    ) -> Result<Arc<dyn Revision>, ProtocolError> {
         if let Some(entry) = self.revision.get(&repository) {
             return Ok(entry.value().clone());
         }
@@ -1643,6 +1792,7 @@ impl Connection {
             &identity_token,
             &access_token,
             self.auth_mode,
+            Some(self.congestion_algorithm),
         )
         .await
     }
@@ -1667,6 +1817,7 @@ impl Protocol for LoreProtocol {
         partition: Partition,
         _index: usize,
         credentials: &Arc<SuppliedCredentials>,
+        congestion_algorithm: CongestionAlgorithm,
     ) -> Result<Arc<dyn Storage>, ProtocolError> {
         quic::storage(
             connection,
@@ -1675,6 +1826,7 @@ impl Protocol for LoreProtocol {
             identity,
             partition,
             credentials,
+            congestion_algorithm,
         )
         .await
     }
@@ -1695,6 +1847,7 @@ impl Protocol for GRPCProtocol {
         partition: Partition,
         index: usize,
         credentials: &Arc<SuppliedCredentials>,
+        _congestion_algorithm: CongestionAlgorithm,
     ) -> Result<Arc<dyn Storage>, ProtocolError> {
         grpc::storage(
             connection,
@@ -1725,6 +1878,7 @@ impl Protocol for UdsProtocol {
         _partition: Partition,
         _index: usize,
         credentials: &Arc<SuppliedCredentials>,
+        _congestion_algorithm: CongestionAlgorithm,
     ) -> Result<Arc<dyn Storage>, ProtocolError> {
         crate::uds::storage(remote_url, auth_endpoint, identity, credentials).await
     }

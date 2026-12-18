@@ -373,33 +373,25 @@ impl From<&str> for LoreString {
 
 impl From<Option<String>> for LoreString {
     fn from(value: Option<String>) -> Self {
-        value
-            .as_deref()
-            .map(LoreString::from_str)
-            .unwrap_or_default()
+        value.as_deref().map_or_default(LoreString::from_str)
     }
 }
 
 impl From<Option<&String>> for LoreString {
     fn from(value: Option<&String>) -> Self {
-        value
-            .map(|value| LoreString::from_str(value.as_str()))
-            .unwrap_or_default()
+        value.map_or_default(|value| LoreString::from_str(value.as_str()))
     }
 }
 
 impl From<&Option<String>> for LoreString {
     fn from(value: &Option<String>) -> Self {
-        value
-            .as_deref()
-            .map(LoreString::from_str)
-            .unwrap_or_default()
+        value.as_deref().map_or_default(LoreString::from_str)
     }
 }
 
 impl From<Option<&str>> for LoreString {
     fn from(value: Option<&str>) -> Self {
-        value.map(LoreString::from_str).unwrap_or_default()
+        value.map_or_default(LoreString::from_str)
     }
 }
 
@@ -657,7 +649,9 @@ pub const DEFAULT_EVENT_INTERVAL_MS: u64 = 100;
 /// its default, and a field a release adds in its padding is left unset by
 /// code built against an earlier header.
 #[repr(C)]
-#[derive(Default, Debug, Clone, PartialEq, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Default, Debug, Clone, PartialEq, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 pub struct LoreGlobalArgs {
     /// Repository path
     pub repository_path: LoreString,
@@ -679,7 +673,7 @@ pub struct LoreGlobalArgs {
     pub local: u8,
     /// Use only remote data
     pub remote: u8,
-    /// Dry run mode, only report what would have been changed and perform no changes to local file system
+    /// Dry run mode, only report what would have been changed and perform no changes, locally or on the remote
     pub dry_run: u8,
     /// Number of parallel storage connections for bulk data transfer, 0 for the default of 1.
     /// At most 10 are opened
@@ -693,6 +687,17 @@ pub struct LoreGlobalArgs {
     /// Use in-memory stores instead of file-backed stores. No store data is
     /// read from or written to the .urc/immutable/ and .urc/mutable/ directories.
     pub in_memory: u8,
+    /// Leave the local stores' background index writes until the call ends: the delayed flushes
+    /// of their changes, and the writes of eviction passes, which still run and evict in memory.
+    /// The call's own flushes write as they do without it. The call writes what it held back
+    /// before it completes, whether or not it fails, and a call that otherwise succeeds fails if
+    /// that write fails. A storage handle opened with this holds the writes back until its close,
+    /// whose flush writes them. In a process that serves several calls, such as the Lore service,
+    /// a store holds back the background writes of every call on it while a call or handle that
+    /// set this is active. If the process stops meanwhile, the index loses the changes held back:
+    /// content fetched from the remote is fetched again, and content written locally stays in the
+    /// packfiles unindexed until compaction reclaims it.
+    pub no_background_flush: u8,
     /// Maximum number of files being processed in parallel
     pub file_count_limit: u64,
     /// Maximum total size of all files being processed in parallel
@@ -730,14 +735,21 @@ pub struct LoreGlobalArgs {
     /// How much an operation reports about what it cost.
     ///
     /// - `0` — no statistics event, and no per-fragment counters kept for one.
-    /// - `1` — one statistics event when the operation finishes: per-action file
-    ///   counts, and the fragment, local-store and remote-store totals.
+    /// - `1` — one statistics event when the operation finishes: a commit reports
+    ///   per-action file counts and the fragment, local-store and remote-store
+    ///   totals, a storage put or upload call its item counts and the same totals,
+    ///   and a push the fragments it deduplicated, copied and put.
     /// - `2` — also a `FragmentWrite` event per stored fragment, which describes
     ///   the shape of what was written rather than its sums. One event per
-    ///   fragment is the cost of this level.
+    ///   fragment is the cost of this level. A storage put or upload call sends
+    ///   none, so this level reports for it what level `1` does.
     ///
     /// A level above the highest known behaves as the highest known.
     pub stats: u32,
+    /// The token that cancels this call, from `lore_cancel_token_create`. With zero, or a value
+    /// that names no token, only `lore_shutdown` cancels the call.
+    #[bitcode(skip)]
+    pub cancel_token: LoreCancelToken,
     /// How often an operation emits progress events, in milliseconds. Applies
     /// whatever `stats` is set to, statistics being reported once at the end
     /// rather than on an interval. Zero takes [`DEFAULT_EVENT_INTERVAL_MS`].
@@ -759,10 +771,54 @@ pub struct LoreGlobalArgs {
     /// compaction replace the files they write whatever it says, and it is independent of
     /// `sync_data`, which syncs what is written either way. Any non-zero value writes in place
     pub fast_flush: u8,
+    /// Fail at once with `LORE_ERROR_CODE_WOULD_BLOCK` where opening the instance would wait for
+    /// another command or process using it; retry later. Once the instance is open, the call runs
+    /// as without it. A write call also fails while an earlier write call of its process on the
+    /// instance still flushes after completing, where that call changed the modified times the
+    /// instance records. Any non-zero value fails rather than waits.
+    pub no_block: u8,
 }
 
-// Lock the C ABI size of `LoreGlobalArgs` (`lore_global_args_t`), which callers zero-initialize.
-const _: () = assert!(std::mem::size_of::<LoreGlobalArgs>() == 192);
+/// A handle to a cancel token. Zero is never a token.
+pub type LoreCancelToken = u32;
+
+/// Locks the C ABI of `LoreGlobalArgs` (`lore_global_args_t`), which callers zero-initialize: its
+/// size, and the offset of every field. `cancel_token` takes padding the structure already had.
+const _: () = {
+    use std::mem::offset_of;
+    assert!(size_of::<LoreGlobalArgs>() == 192);
+    assert!(offset_of!(LoreGlobalArgs, repository_path) == 0);
+    assert!(offset_of!(LoreGlobalArgs, working_directory) == 16);
+    assert!(offset_of!(LoreGlobalArgs, correlation_id) == 32);
+    assert!(offset_of!(LoreGlobalArgs, identity) == 48);
+    assert!(offset_of!(LoreGlobalArgs, force) == 64);
+    assert!(offset_of!(LoreGlobalArgs, offline) == 65);
+    assert!(offset_of!(LoreGlobalArgs, local) == 66);
+    assert!(offset_of!(LoreGlobalArgs, remote) == 67);
+    assert!(offset_of!(LoreGlobalArgs, dry_run) == 68);
+    assert!(offset_of!(LoreGlobalArgs, max_connections) == 72);
+    assert!(offset_of!(LoreGlobalArgs, search_limit) == 76);
+    assert!(offset_of!(LoreGlobalArgs, search_nearest) == 80);
+    assert!(offset_of!(LoreGlobalArgs, no_gc) == 81);
+    assert!(offset_of!(LoreGlobalArgs, in_memory) == 82);
+    assert!(offset_of!(LoreGlobalArgs, no_background_flush) == 83);
+    assert!(offset_of!(LoreGlobalArgs, file_count_limit) == 88);
+    assert!(offset_of!(LoreGlobalArgs, file_size_limit) == 96);
+    assert!(offset_of!(LoreGlobalArgs, compress_task_limit) == 104);
+    assert!(offset_of!(LoreGlobalArgs, store_keep_alive) == 112);
+    assert!(offset_of!(LoreGlobalArgs, store_keep_alive_seconds) == 120);
+    assert!(offset_of!(LoreGlobalArgs, sync_data) == 128);
+    assert!(offset_of!(LoreGlobalArgs, cache) == 129);
+    assert!(offset_of!(LoreGlobalArgs, identity_token) == 136);
+    assert!(offset_of!(LoreGlobalArgs, access_token) == 152);
+    assert!(offset_of!(LoreGlobalArgs, stats) == 168);
+    assert!(offset_of!(LoreGlobalArgs, event_interval_ms) == 176);
+    assert!(offset_of!(LoreGlobalArgs, auth_mode) == 184);
+    assert!(offset_of!(LoreGlobalArgs, trust_remote) == 188);
+    assert!(offset_of!(LoreGlobalArgs, fast_flush) == 189);
+    assert!(offset_of!(LoreGlobalArgs, no_block) == 190);
+    assert!(offset_of!(LoreGlobalArgs, cancel_token) == 172);
+};
 
 impl LoreGlobalArgs {
     pub fn repository_path(&self) -> &str {
@@ -854,6 +910,11 @@ impl LoreGlobalArgs {
         self.dry_run != 0
     }
 
+    /// Whether the call fails rather than waits where opening the instance would wait.
+    pub fn no_block(&self) -> bool {
+        self.no_block != 0
+    }
+
     pub fn search_limit(&self) -> Option<usize> {
         if self.search_limit > 0 {
             Some(self.search_limit as usize)
@@ -882,6 +943,11 @@ impl LoreGlobalArgs {
 
     pub fn in_memory(&self) -> bool {
         self.in_memory != 0
+    }
+
+    /// Whether the call leaves its stores' background index writes until it ends.
+    pub fn no_background_flush(&self) -> bool {
+        self.no_background_flush != 0
     }
 
     pub fn sync_data(&self) -> bool {
@@ -1020,6 +1086,20 @@ fn execution_initialize() {
                 .environment
                 .as_ref()
         });
+        lore_base::cancellation::find_context_cancellation_with(|context| {
+            context.downcast_ref::<ExecutionContext>()?.cancellation()
+        });
+        lore_base::runtime::find_context_call_tasks_with(|context| {
+            context
+                .downcast_ref::<ExecutionContext>()?
+                .dispatcher
+                .tasks()
+        });
+        lore_base::runtime::detach_context_with(|context| {
+            let execution = context.downcast_ref::<ExecutionContext>()?;
+            execution.dispatcher.tasks()?;
+            Some(execution.detached())
+        });
     });
 }
 
@@ -1057,6 +1137,18 @@ pub struct ExecutionContext {
     /// The environment of the process that relayed this call, read in place of this process's
     /// through [`lore_base::env::var`]. `None` for a call made in this process.
     environment: Option<CallEnvironment>,
+    /// Cancelled once nobody is waiting for this call's result, or once the caller's cancel token
+    /// or shutdown cancels it. `None` for a call nothing can cancel, such as a client command that
+    /// is not armed.
+    cancellation: Option<crate::runtime::Cancellation>,
+    /// The remote's answers to the branch queries of this call, while a [`KeptRemoteBranches`] lives.
+    remote_branches: arc_swap::ArcSwapOption<crate::branch::RemoteBranches>,
+    /// Whether each linked repository this call read granted the caller access, so the rest of the
+    /// call neither skips a readable one nor asks a refusing one again.
+    repository_access:
+        parking_lot::Mutex<std::collections::HashMap<crate::lore::RepositoryId, bool>>,
+    /// The context of the work this call starts that may outlive it. See [`Self::detached`].
+    detached: OnceLock<Arc<Self>>,
 }
 
 impl ExecutionContext {
@@ -1119,36 +1211,97 @@ impl ExecutionContext {
         }
     }
 
+    /// This context, for a call that stops at its next cancellation check once `cancellation` is
+    /// cancelled.
+    pub fn with_cancellation(self, cancellation: crate::runtime::Cancellation) -> Self {
+        Self {
+            cancellation: Some(cancellation),
+            ..self
+        }
+    }
+
+    pub fn cancellation(&self) -> Option<&crate::runtime::Cancellation> {
+        self.cancellation.as_ref()
+    }
+
     /// This context for a holder that serves past the call that made it, a mounted filesystem,
-    /// for a caller with `environment`: these globals and this mode, and a dispatcher that sends
+    /// for a caller with `environment` under `globals`: this mode, and a dispatcher that sends
     /// nowhere, as no call awaits what the holder logs.
-    #[cfg(target_os = "linux")]
     #[lore_macro::test_pub]
-    pub(crate) fn serving(&self, environment: CallEnvironment) -> Self {
-        let mut dispatcher = EventDispatcher::new(None);
+    pub(crate) fn serving(
+        &self,
+        globals: LoreGlobalArgs,
+        environment: Option<CallEnvironment>,
+    ) -> Self {
+        let user_id = self.user_id.try_lock().map_or_default(|id| id.clone());
+        self.derived(globals, EventDispatcher::uncounted(), user_id, environment)
+    }
+
+    /// A context for work of this call under `globals` and `environment`: the same call, as
+    /// `user_id`, in the same mode and for the same caller, with `dispatcher` carrying this call's
+    /// correlation id, and nothing to cancel it.
+    fn derived(
+        &self,
+        globals: LoreGlobalArgs,
+        mut dispatcher: EventDispatcher,
+        user_id: String,
+        environment: Option<CallEnvironment>,
+    ) -> Self {
         dispatcher
             .correlation_id
             .clone_from(&self.dispatcher.correlation_id);
-        let user_id = self
-            .user_id
-            .try_lock()
-            .map(|id| id.clone())
-            .unwrap_or_default();
         Self {
-            globals: self.globals.clone(),
+            globals,
             dispatcher,
             log_level: self.log_level,
             user_id: Mutex::new(user_id),
             mode: self.mode,
             caller_state: self.caller_state.clone(),
-            environment: Some(environment),
+            environment,
             ..Default::default()
         }
     }
 
+    /// This context for work a server call starts that runs to its end even once nobody waits for
+    /// the call, such as what follows a write: the same call and user, adding to the same write
+    /// accounting, with nothing to cancel it. Its dispatcher sends nowhere, as a server call's
+    /// does, and it has its own push statistics and slots.
+    pub async fn outliving(&self) -> Self {
+        let user_id = self.user_id().await;
+        Self {
+            fragment_stats: OnceLock::from(self.fragment_stats().clone()),
+            ..self.derived(
+                self.globals.clone(),
+                EventDispatcher::uncounted(),
+                user_id,
+                self.environment.clone(),
+            )
+        }
+    }
+
+    /// The context for work this call starts that may outlive it, made at the first use: the same
+    /// call, globals and environment, the user as the call had it then, adding to the same write
+    /// accounting, with nothing to cancel it, a dispatcher that sends nowhere, and no count of
+    /// tasks for a completion to wait on.
+    fn detached(&self) -> Arc<dyn Any + Send + Sync> {
+        self.detached
+            .get_or_init(|| {
+                let user_id = self.user_id.try_lock().map_or_default(|id| id.clone());
+                Arc::new(Self {
+                    fragment_stats: OnceLock::from(self.fragment_stats().clone()),
+                    ..self.derived(
+                        self.globals.clone(),
+                        EventDispatcher::no_dispatch(),
+                        user_id,
+                        self.environment.clone(),
+                    )
+                })
+            })
+            .clone()
+    }
+
     /// The environment of the process that relayed this call, `None` for a call made in this
     /// process.
-    #[cfg(target_os = "linux")]
     pub(crate) fn environment(&self) -> Option<&CallEnvironment> {
         self.environment.as_ref()
     }
@@ -1190,6 +1343,34 @@ impl ExecutionContext {
         self.push_budget
             .get_or_init(crate::branch::push::PushBudget::default)
     }
+
+    /// Keeps the remote's answers to this call's branch queries until the returned guard drops.
+    pub(crate) fn keep_remote_branches(self: &Arc<Self>) -> KeptRemoteBranches {
+        self.remote_branches.store(Some(Arc::default()));
+        KeptRemoteBranches(self.clone())
+    }
+
+    /// The remote's answers to this call's branch queries, where the call keeps them.
+    pub(crate) fn remote_branches(&self) -> Option<Arc<crate::branch::RemoteBranches>> {
+        self.remote_branches.load_full()
+    }
+
+    pub(crate) fn record_repository_access(&self, id: crate::lore::RepositoryId, granted: bool) {
+        self.repository_access.lock().insert(id, granted);
+    }
+
+    pub(crate) fn repository_access(&self, id: crate::lore::RepositoryId) -> Option<bool> {
+        self.repository_access.lock().get(&id).copied()
+    }
+}
+
+/// Drops the remote's answers [`ExecutionContext::keep_remote_branches`] kept.
+pub(crate) struct KeptRemoteBranches(Arc<ExecutionContext>);
+
+impl Drop for KeptRemoteBranches {
+    fn drop(&mut self) {
+        self.0.remote_branches.store(None);
+    }
 }
 
 impl Default for ExecutionContext {
@@ -1206,7 +1387,11 @@ impl Default for ExecutionContext {
             fragment_stats: OnceLock::new(),
             push_stats: OnceLock::new(),
             push_budget: OnceLock::new(),
+            remote_branches: Default::default(),
+            repository_access: Default::default(),
             environment: None,
+            cancellation: None,
+            detached: OnceLock::new(),
         }
     }
 }
@@ -1228,54 +1413,11 @@ fn install_crypto_provider() -> Result<(), String> {
         })
 }
 
-/// Error codes returned across the FFI boundary.
-///
-/// Every discriminant except the legacy categories and `Internal` matches the
-/// `#[ffi_code(..)]` of the same-named struct in [`lore_base::error`], so a
-/// caller comparing a `status` against one of these names gets the same answer
-/// as a caller comparing it against the discrete type's code. The grouped
-/// allocation those codes come from is documented on that module.
-///
-/// cbindgen:prefix-with-name
-/// cbindgen:rename-all=ScreamingSnakeCase
-#[repr(i32)]
-#[derive(Eq, PartialEq)]
-pub enum LoreError {
-    /// The arguments supplied to the operation were invalid.
-    InvalidArguments = 3,
-    /// The backing store is overloaded; the caller should retry later.
-    SlowDown = 31,
-    /// No Lore service could be reached, and none could be started, so the
-    /// operation did not run.
-    ServiceUnavailable = 32,
-    /// A content-addressable object could not be found in any store.
-    AddressNotFound = 80,
-    /// A payload blob could not be found with the associated hash.
-    PayloadNotFound = 81,
-    /// A file path could not be resolved to a tracked node or found in the file system.
-    FileNotFound = 82,
-    /// A blob exceeded a size limit enforced by the caller or the protocol.
-    Oversized = 118,
-
-    // Legacy error categories (transitional, will be removed). They sit in the
-    // 100–109 range that `lore_base::error` reserves for them, so no discrete
-    // error type is ever allocated a code that collides with one of these.
-    /// A requested item was not found.
-    NotFound = 101,
-    /// An item that was being created already exists.
-    AlreadyExists = 102,
-    /// A connection could not be established or was lost.
-    Connection = 103,
-
-    /// An internal error occurred.
-    Internal = -1,
-}
-
 /// A metadata value, tagged by the kind of value it holds.
 /// cbindgen:prefix-with-name
 /// cbindgen:rename-all=ScreamingSnakeCase
 #[repr(C, u32)]
-#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 pub enum LoreMetadata {
     /// An address value.
     Address(Address) = LoreMetadataType::Address as u32,
@@ -1303,7 +1445,16 @@ pub enum LoreMetadata {
 ///
 /// There is deliberately no zero value: a zero-initialized field has not chosen
 /// a type and must not be passed as one.
-#[derive(Debug, Copy, Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Copy,
+    Clone,
+    PartialEq,
+    Serialize,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum LoreMetadataType {
     /// A content address: 48 bytes, the 32-byte hash followed by the 16-byte
@@ -1319,7 +1470,7 @@ pub enum LoreMetadataType {
     Numeric = 5,
     /// Text: UTF-8 bytes, not terminated.
     String = 6,
-    /// Raw bytes, stored exactly as supplied and of any length.
+    /// Raw bytes of any length.
     Binary = 255,
 }
 
@@ -1423,7 +1574,16 @@ impl ValidateText for LoreMetadata {
 /// cbindgen:rename-all=ScreamingSnakeCase
 #[repr(C)]
 /// The kind of a tracked node.
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Debug,
+    Serialize,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum LoreNodeType {
     /// A directory.
@@ -1462,7 +1622,16 @@ pub enum LoreNodeStagedAction {
 /// cbindgen:rename-all=ScreamingSnakeCase
 #[repr(C)]
 /// The change applied to a file.
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Debug,
+    Serialize,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum LoreFileAction {
     /// The file is unchanged.
@@ -1481,7 +1650,16 @@ pub enum LoreFileAction {
 /// cbindgen:rename-all=ScreamingSnakeCase
 #[repr(C)]
 /// Where a branch is located.
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Debug,
+    Serialize,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum LoreBranchLocation {
     /// A branch held locally.
@@ -1501,7 +1679,16 @@ impl Display for LoreBranchLocation {
 
 /// A branch paired with a revision on that branch.
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Debug,
+    Serialize,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 pub struct LoreBranchPoint {
     /// The branch.
     pub branch: BranchId,

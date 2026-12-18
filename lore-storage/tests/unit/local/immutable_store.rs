@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use bytes::Bytes;
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait;
 use lore_storage::Address;
 use lore_storage::Context;
 use lore_storage::Fragment;
@@ -30,6 +31,7 @@ use zerocopy::FromBytes;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
+mod cancelled_collection;
 mod info;
 #[cfg(feature = "oodle")]
 mod oodle_migration;
@@ -62,6 +64,131 @@ fn write_bucket_file(path: &Path, version: u32) {
     bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(entry.as_bytes());
     std::fs::write(path, bytes).unwrap();
+}
+
+/// A store reopened from disk under `dir`, holding one payload written before it was flushed and
+/// closed, with that payload's address.
+async fn a_reopened_store_holding(
+    dir: &Path,
+    partition: Partition,
+    payload: &[u8],
+) -> (Arc<LocalImmutableStore>, Address) {
+    let settings = || ImmutableStoreSettings {
+        flush_delay_seconds: 3600,
+        ..client_settings()
+    };
+    let address = {
+        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), settings())
+            .await
+            .expect("store opens");
+        let address = put_payload(&store, partition, Context::default(), payload, false).await;
+        let dyn_store: Arc<dyn lore_storage::immutable_store::ImmutableStore> = store.clone();
+        dyn_store
+            .flush(FlushOptions::default())
+            .await
+            .expect("the flush");
+        address
+    };
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), settings())
+        .await
+        .expect("store reopens");
+    (store, address)
+}
+
+/// A read from a store reopened from disk loads the payload's bucket, an index load, at top
+/// priority on the syscall pool, both under no scope and inside a high-priority one, as a large
+/// file's write is. The payload's own read takes a read's high priority.
+#[tokio::test]
+async fn a_bucket_load_queues_at_top_priority_under_any_scope() {
+    use lore_io::pool::scope::Priority;
+    use lore_storage::immutable_store::ImmutableStore;
+
+    for scoped in [false, true] {
+        let dir = lore_base::test_util::TempDir::new("is_index_priority_");
+        let partition = Partition::from([9u8; 16]);
+        let payload = b"a payload read back through its bucket".to_vec();
+        let (store, address) = a_reopened_store_holding(dir.path(), partition, &payload).await;
+        let before = lore_io::pool::queued_on_this_thread();
+
+        let read = store.clone().get(partition, address);
+        let read = if scoped {
+            lore_io::high_priority(read).await
+        } else {
+            read.await
+        };
+
+        let (_fragment, read) = read
+            .and_then(lore_storage::store_types::StoreGetData::into_payload)
+            .expect("the payload reads back");
+        assert_eq!(read.as_ref(), payload.as_slice());
+        let reads = lore_io::pool::queued_on_this_thread().since(before).reads;
+        assert!(
+            reads[Priority::Top.index()] >= 1,
+            "scoped {scoped}: the bucket load queued no read at top"
+        );
+        assert!(
+            reads[Priority::High.index()] >= 1,
+            "scoped {scoped}: the payload read queued no read at high"
+        );
+        assert_eq!(
+            reads[Priority::Normal.index()],
+            0,
+            "scoped {scoped}: a read at normal"
+        );
+    }
+}
+
+/// A payload fetched from the remote and stored locally inside a top-priority scope, as a block
+/// load stores the block it fetched, is written at top priority.
+#[tokio::test]
+async fn a_fetch_stored_inside_a_top_priority_scope_writes_at_top() {
+    use lore_io::pool::scope::Priority;
+
+    let dir = lore_base::test_util::TempDir::new("is_fetch_store_priority_");
+    let store: Arc<dyn lore_storage::immutable_store::ImmutableStore> =
+        LocalImmutableStore::new(Some(dir.path().to_path_buf()), client_settings())
+            .await
+            .expect("store opens");
+    let partition = Partition::from([7u8; 16]);
+    let content = Bytes::from_static(b"a revision state block the remote serves");
+    let fragment = Fragment {
+        flags: FragmentFlags::PayloadRevisionState.bits(),
+        size_payload: content.len() as u32,
+        size_content: content.len() as u64,
+    };
+    let address = Address {
+        hash: hash::hash_slice(&content),
+        context: Context::default(),
+    };
+    lore_storage::test_util::serve_remote(address, fragment, content.clone());
+    let session = crate::store_fixture::stand_in_session();
+    let before = lore_io::pool::queued_on_this_thread();
+
+    let (_fragment, read) = lore_io::top_priority(lore_storage::read::load_fragment(
+        store.clone(),
+        partition,
+        address,
+        lore_storage::options::ReadOptions::default(),
+        session,
+    ))
+    .await
+    .expect("the fetch");
+
+    assert_eq!(read, content);
+    assert!(
+        store
+            .clone()
+            .get(partition, address)
+            .await
+            .is_ok_and(|found| found.into_payload().is_ok()),
+        "the fetch was stored"
+    );
+    let writes = lore_io::pool::queued_on_this_thread().since(before).writes;
+    assert!(
+        writes[Priority::Top.index()] >= 1,
+        "the store's write queued no write at top"
+    );
+    assert_eq!(writes[Priority::Normal.index()], 0, "a write at normal");
 }
 
 /// A bucket larger than [`BUCKET_HEAD_READ`] does not fit the head the composite open
@@ -294,7 +421,7 @@ async fn a_durable_mark_on_a_local_entry_reaches_the_index_only_with_background_
         }
         let found = open_flushing(dir.path(), flush_background)
             .await
-            .find(partition, address, Lookup::Read)
+            .find(partition, address)
             .await
             .expect("the local entry was flushed");
         assert_eq!(
@@ -347,7 +474,7 @@ async fn a_durable_copy_reaches_the_index_only_with_background_flush() {
         }
         let found = open_flushing(dir.path(), flush_background)
             .await
-            .find(destination, address, Lookup::Read)
+            .find(destination, address)
             .await
             .expect("the source entry was flushed");
         assert_eq!(
@@ -1259,6 +1386,11 @@ async fn a_group_the_delayed_flush_persisted_reopens_at_its_written_level() {
 /// asked for it through a renamed temporary file, with and without `sync_data`. Either way it leaves
 /// no temporary file, and the store reopens with every entry. The second flush is the one observed:
 /// the first commits the groups' level, which renames `.new` files whatever the options.
+///
+/// The fragments are durable and the store does not flush in the background, so it schedules no
+/// delayed flush and the test's flushes are the only writes. A delayed flush writes through a
+/// renamed temporary file, and one that wakes before the second flush would replace the files that
+/// flush is to write.
 #[tokio::test]
 async fn a_flush_writes_bucket_files_in_place_only_with_fast_flush() {
     use lore_storage::immutable_store::ImmutableStore;
@@ -1269,10 +1401,15 @@ async fn a_flush_writes_bucket_files_in_place_only_with_fast_flush() {
             let root = dir.path().join("immutable").join("index");
             let mut addresses = Vec::new();
             {
-                let store =
-                    LocalImmutableStore::new(Some(dir.path().to_path_buf()), client_settings())
-                        .await
-                        .expect("store opens");
+                let store = LocalImmutableStore::new(
+                    Some(dir.path().to_path_buf()),
+                    ImmutableStoreSettings {
+                        flush_background: false,
+                        ..client_settings()
+                    },
+                )
+                .await
+                .expect("store opens");
                 let dyn_store: Arc<dyn ImmutableStore> = store.clone();
                 let mut before = None;
                 // Enough fragments per batch that the second lands in groups the first wrote.
@@ -1280,7 +1417,7 @@ async fn a_flush_writes_bucket_files_in_place_only_with_fast_flush() {
                     for seed in seeds {
                         let (address, payload) = payload_off_bucket_zero(seed);
                         let fragment = Fragment {
-                            flags: 0,
+                            flags: FragmentFlags::PayloadStoredDurable.bits(),
                             size_payload: payload.len() as u32,
                             size_content: payload.len() as u64,
                         };
@@ -3248,13 +3385,12 @@ async fn backdated_fragment(
     ((group_index, bucket_index), partition, address)
 }
 
-/// Resolves one backdated fragment and reports its stamp and its bucket's dirty
-/// flag.
-///
-/// `lookup` decides which half of the stamping rule is under test: a read updates
-/// the stamp and marks the bucket for flush without marking it changed, and a write
-/// marks it changed.
-async fn resolve_one_fragment(atime: bool, stamp: u64, lookup: Lookup) -> (u64, bool) {
+/// An in-memory store recording access where `atime`, holding the fragment [`backdated_fragment`]
+/// stores with `stamp`, with that fragment's bucket, partition and address.
+async fn store_with_backdated_fragment(
+    atime: bool,
+    stamp: u64,
+) -> (Arc<LocalImmutableStore>, (usize, usize), Partition, Address) {
     let store = LocalImmutableStore::new(
         None,
         ImmutableStoreSettings {
@@ -3264,10 +3400,17 @@ async fn resolve_one_fragment(atime: bool, stamp: u64, lookup: Lookup) -> (u64, 
     )
     .await
     .unwrap();
+    let (bucket, partition, address) = backdated_fragment(&store, stamp).await;
+    (store, bucket, partition, address)
+}
 
-    let ((group_index, bucket_index), partition, address) = backdated_fragment(&store, stamp).await;
+/// Resolves one backdated fragment and reports its stamp and its bucket's `dirty` and
+/// `soft_dirty` flags.
+async fn resolve_one_fragment(atime: bool, stamp: u64) -> (u64, bool, bool) {
+    let (store, (group_index, bucket_index), partition, address) =
+        store_with_backdated_fragment(atime, stamp).await;
 
-    store.find(partition, address, lookup).await.unwrap();
+    store.find(partition, address).await.unwrap();
 
     let group = store.group[group_index].clone();
     (
@@ -3275,6 +3418,7 @@ async fn resolve_one_fragment(atime: bool, stamp: u64, lookup: Lookup) -> (u64, 
             .data
             .last_access,
         group.dirty[bucket_index].load(atomic::Ordering::Relaxed),
+        group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed),
     )
 }
 
@@ -3283,31 +3427,189 @@ async fn resolve_one_fragment(atime: bool, stamp: u64, lookup: Lookup) -> (u64, 
 /// one nothing has touched since it landed. A move this small rides along with whatever
 /// writes the bucket next rather than rewriting it on its own.
 #[tokio::test]
-async fn a_small_move_advances_the_stamp_without_dirtying_the_bucket() {
+async fn a_small_move_advances_the_stamp_without_flagging_the_bucket() {
     let recent = LocalImmutableStore::last_access().saturating_sub(10);
 
-    // On a write, so that the granularity threshold is the only thing keeping the
-    // bucket clean — on a read it would stay clean whatever the move.
-    let (last_access, dirty) = resolve_one_fragment(true, recent, Lookup::Write).await;
+    let (last_access, dirty, soft_dirty) = resolve_one_fragment(true, recent).await;
 
     assert!(last_access > recent, "a resolve always advances the stamp");
-    assert!(!dirty, "a small move must not schedule a rewrite");
+    assert!(!dirty);
+    assert!(!soft_dirty);
 }
 
-/// A stamp that moved past the window is worth a bucket rewrite of its own.
+/// A stamp that moved past the window sets only `soft_dirty` on its bucket.
 #[tokio::test]
-async fn a_stale_stamp_dirties_the_bucket_holding_it() {
-    let (_last_access, dirty) = resolve_one_fragment(true, STALE_ACCESS, Lookup::Write).await;
-    assert!(
-        dirty,
-        "a stamp this far behind, on a write, has to reach disk"
-    );
+async fn a_stale_stamp_sets_only_soft_dirty() {
+    let (_last_access, dirty, soft_dirty) = resolve_one_fragment(true, STALE_ACCESS).await;
+    assert!(!dirty);
+    assert!(soft_dirty);
+}
 
-    let (_last_access, dirty) = resolve_one_fragment(true, STALE_ACCESS, Lookup::Read).await;
+/// Puts the payload of [`backdated_fragment`] at `address` with `flags`, writing it again where
+/// `force`, and answers the `dirty` and `soft_dirty` flags of `bucket` after.
+async fn put_stale_payload(
+    store: &Arc<LocalImmutableStore>,
+    (group_index, bucket_index): (usize, usize),
+    partition: Partition,
+    address: Address,
+    flags: FragmentFlags,
+    force: bool,
+) -> (bool, bool) {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let payload = vec![0x22u8; 128];
+    let fragment = Fragment {
+        flags: flags.bits(),
+        size_payload: payload.len() as u32,
+        size_content: payload.len() as u64,
+    };
+    store
+        .clone()
+        .put(
+            partition,
+            address,
+            fragment,
+            Some(Bytes::from(payload)),
+            force,
+        )
+        .await
+        .unwrap();
+    let group = &store.group[group_index];
+    (
+        group.dirty[bucket_index].load(atomic::Ordering::Relaxed),
+        group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed),
+    )
+}
+
+/// A put of a row no other row shares a hash with sets only `dirty`.
+#[tokio::test]
+async fn a_put_of_a_new_row_sets_only_dirty() {
+    let store = LocalImmutableStore::new(
+        None,
+        ImmutableStoreSettings {
+            atime: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    put_payload(
+        &store,
+        Partition::from([0x11u8; 16]),
+        Context::default(),
+        &[0x55u8; 128],
+        false,
+    )
+    .await;
+
+    let (group_index, bucket_index) = populated_bucket(&store).await;
+    let group = &store.group[group_index];
+    assert!(group.dirty[bucket_index].load(atomic::Ordering::Relaxed));
+    assert!(!group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed));
+}
+
+/// A put of a new row whose lookup stamped a stale row of the same hash sets both flags.
+#[tokio::test]
+async fn a_put_of_a_new_row_beside_a_stale_row_of_its_hash_sets_both_flags() {
+    let (store, bucket, partition, address) =
+        store_with_backdated_fragment(true, STALE_ACCESS).await;
+    let other = Address {
+        context: Context::from([0x44u8; 16]),
+        ..address
+    };
+
+    let (dirty, soft_dirty) = put_stale_payload(
+        &store,
+        bucket,
+        partition,
+        other,
+        FragmentFlags::empty(),
+        false,
+    )
+    .await;
+
+    assert!(dirty);
+    assert!(soft_dirty);
+}
+
+/// A put that modifies the row it matches in full sets `dirty`, and `soft_dirty` from the stamp of
+/// its lookup.
+#[tokio::test]
+async fn a_put_that_modifies_a_stale_row_sets_both_flags() {
+    let (store, bucket, partition, address) =
+        store_with_backdated_fragment(true, STALE_ACCESS).await;
+
+    let (dirty, soft_dirty) = put_stale_payload(
+        &store,
+        bucket,
+        partition,
+        address,
+        FragmentFlags::PayloadStoredLocal | FragmentFlags::PayloadStoredDurable,
+        false,
+    )
+    .await;
+
+    assert!(dirty);
+    assert!(soft_dirty);
+}
+
+/// A put that matches a stale row in full and has nothing to change sets only `soft_dirty`.
+#[tokio::test]
+async fn a_put_with_nothing_to_change_sets_only_soft_dirty() {
+    let (store, bucket, partition, address) =
+        store_with_backdated_fragment(true, STALE_ACCESS).await;
+
+    let (dirty, soft_dirty) = put_stale_payload(
+        &store,
+        bucket,
+        partition,
+        address,
+        FragmentFlags::empty(),
+        false,
+    )
+    .await;
+
+    assert!(!dirty);
+    assert!(soft_dirty);
+}
+
+/// A forced put on a full match rewrites the row without a lookup, and sets only `dirty`.
+#[tokio::test]
+async fn a_forced_put_on_a_full_match_sets_only_dirty() {
+    let (store, bucket, partition, address) =
+        store_with_backdated_fragment(true, STALE_ACCESS).await;
+
+    let (dirty, soft_dirty) = put_stale_payload(
+        &store,
+        bucket,
+        partition,
+        address,
+        FragmentFlags::empty(),
+        true,
+    )
+    .await;
+
+    assert!(dirty);
+    assert!(!soft_dirty);
+}
+
+/// The future of `LocalImmutableStore::new_claimed`, which runs the upgrade of a store an earlier
+/// release created in a box of its own, is smaller than that upgrade's.
+#[tokio::test]
+async fn the_open_of_a_store_does_not_hold_the_upgrade_of_an_earlier_release_inline() {
+    let store = LocalImmutableStore::new(None, ImmutableStoreSettings::default())
+        .await
+        .unwrap();
+    let path = std::path::Path::new("immutable");
+    let old_packpath = path.join("pack");
+    let upgrade = store.clone().upgrade_global_packfiles(path, &old_packpath);
+    let open = LocalImmutableStore::new_claimed(None, ImmutableStoreSettings::default());
     assert!(
-        !dirty,
-        "but a read does not mark it changed: a read holds no write claim, so a \
-         change it recorded would be unaccounted for"
+        size_of_val(&open) < size_of_val(&upgrade),
+        "the open holds {} bytes for an upgrade of {}",
+        size_of_val(&open),
+        size_of_val(&upgrade)
     );
 }
 
@@ -3368,62 +3670,6 @@ async fn a_legacy_packfile_upgrade_runs_under_a_claim() {
     assert!(
         !store.lock.as_ref().unwrap().is_held(),
         "and the claim must not outlive the open that took it"
-    );
-}
-
-/// **A read's access stamp marks the bucket for flush but not as changed.**
-///
-/// The stamp ranks fragments for eviction. Recorded on a read it has no claim
-/// behind it — a read hold never marks the store dirty — so a dirtied bucket would
-/// be unflushed state nothing accounts for: released over, then dropped by the next
-/// reload, or worse, enough to make `note_flushed` refuse to clear so that a
-/// read-heavy process holds the store against every other one for as long as it
-/// runs.
-///
-/// On a write there is already a write claim and the epoch has already moved, so
-/// keeping it costs nothing — and a `put` of content the store already has is still
-/// a touch of that content, which is what the ranking is for.
-#[tokio::test]
-async fn a_read_stamp_leaves_the_bucket_clean_and_a_write_stamp_does_not() {
-    let dir = lore_base::test_util::TempDir::new("is_atime_dirty_");
-    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), quiet_settings())
-        .await
-        .unwrap();
-
-    let ((group_index, bucket_index), partition, address) =
-        backdated_fragment(&store, STALE_ACCESS).await;
-    let group = store.group[group_index].clone();
-    let dirty = || group.dirty[bucket_index].load(atomic::Ordering::Relaxed);
-    assert!(!dirty(), "the helper leaves the bucket clean");
-
-    store
-        .find(partition, address, Lookup::Read)
-        .await
-        .expect("finds");
-    assert!(
-        !dirty(),
-        "a read's stamp is not a change: it holds no write claim, so it must not \
-         mark the store as having unflushed modifications"
-    );
-    assert!(
-        group.needs_flush(bucket_index),
-        "but it is worth writing — a client reads far more than it writes, so \
-         ranking that ignored reads would rank on almost nothing"
-    );
-
-    // Backdate again: the first lookup moved the stamp to now, so a second would
-    // not cross the granularity threshold.
-    group.bucket(bucket_index).write().await.entry[0]
-        .data
-        .last_access = STALE_ACCESS;
-
-    store
-        .find(partition, address, Lookup::Write)
-        .await
-        .expect("finds");
-    assert!(
-        dirty(),
-        "a write's stamp is worth keeping: the claim and the epoch are already paid"
     );
 }
 
@@ -4003,13 +4249,14 @@ async fn a_store_reloads_the_info_another_one_wrote() {
 }
 
 /// A store that never reclaims records no access, so a resolve neither moves the stamp nor
-/// dirties the bucket holding it.
+/// flags the bucket holding it.
 #[tokio::test]
 async fn a_resolve_records_nothing_without_atime() {
-    let (last_access, dirty) = resolve_one_fragment(false, STALE_ACCESS, Lookup::Write).await;
+    let (last_access, dirty, soft_dirty) = resolve_one_fragment(false, STALE_ACCESS).await;
 
     assert_eq!(last_access, STALE_ACCESS);
     assert!(!dirty);
+    assert!(!soft_dirty);
 }
 
 /// Ranking by access is only worth anything if a stamp outlives the process that made it, so
@@ -4026,11 +4273,7 @@ async fn a_stamp_reaches_the_bucket_file() {
     let ((group_index, bucket_index), partition, address) =
         backdated_fragment(&store, STALE_ACCESS).await;
 
-    // Driven as a read, which is the case that matters: a client reads far more
-    // than it writes, so a stamp that only outlived writes would rank on almost
-    // nothing. A read marks the bucket for the next flush without marking the store
-    // as changed, so the flush writes it under a read claim.
-    store.find(partition, address, Lookup::Read).await.unwrap();
+    store.find(partition, address).await.unwrap();
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     let root = store.path.clone().expect("a disk-backed store has a path");
@@ -4043,7 +4286,7 @@ async fn a_stamp_reaches_the_bucket_file() {
     .unwrap()
     .entry;
 
-    assert_eq!(entry.len(), 1, "the stamp must have dirtied the bucket");
+    assert_eq!(entry.len(), 1, "the flush wrote the bucket");
     assert!(
         entry[0].data.last_access > STALE_ACCESS,
         "the stamp a resolve made must survive the flush"
@@ -4099,7 +4342,7 @@ async fn a_read_stamp_reaches_disk_without_announcing_a_change() {
 
     let epoch = dir.to_path_buf().join("immutable").join("epoch");
     let before = std::fs::read(&epoch).ok();
-    store.find(partition, address, Lookup::Read).await.unwrap();
+    store.find(partition, address).await.unwrap();
     lore_storage::immutable_store::ImmutableStore::flush(store.clone(), FlushOptions::SYNC_DATA)
         .await
         .unwrap();
@@ -4416,7 +4659,7 @@ async fn a_verify_heals_a_corrupt_payload_a_fan_out_would_move_out_of_its_walk()
         .expect("a payload a fan-out to 32 buckets moves out of bucket 0");
     let found = store
         .clone()
-        .find(partition, corrupt, Lookup::Read)
+        .find(partition, corrupt)
         .await
         .expect("the entry is there to corrupt");
     store.group[group_index]
@@ -4619,6 +4862,542 @@ async fn a_background_pass_leaves_a_store_in_use_for_later() {
         evicted > 0,
         "and a later pass evicts once the store is free"
     );
+}
+
+/// Counts the eviction and compaction passes that report their start.
+#[derive(Default)]
+struct PassesBegun {
+    evictions: AtomicUsize,
+    compactions: AtomicUsize,
+}
+
+impl lore_storage::gc_event::GcEventSink for PassesBegun {
+    fn eviction_begin(&self, _target_fragments: u64) {
+        self.evictions.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+
+    fn eviction_progress(&self, _evicted: u64) {}
+
+    fn eviction_end(&self, _total_evicted: u64) {}
+
+    fn compaction_begin(&self, _target_bytes: u64) {
+        self.compactions.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+
+    fn compaction_progress(&self, _compacted_bytes: u64) {}
+
+    fn compaction_end(&self, _total_compacted_bytes: u64) {}
+}
+
+/// Starts a write claim in another task of this process and holds it in its epoch advance,
+/// where it holds the lock's gate. Returns the pause to resume it at, and the task.
+async fn hold_an_advance(
+    store: &LocalImmutableStore,
+) -> (
+    Arc<lore_storage::test_util::Pause>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let lock = store.lock.clone().expect("a disk-backed store has a lock");
+    let landed = pause_at(PausePoint::Advanced);
+    let advancing =
+        lore_base::lore_spawn!(async move { lock.acquire(Intent::Write).await.map(drop) });
+    tokio::time::timeout(Duration::from_secs(5), landed.reached.notified())
+        .await
+        .expect("the advance lands");
+    (landed, advancing)
+}
+
+/// Holds the store's flock as another process does: a second description of the lock file
+/// excludes this process's own.
+async fn hold_the_flock_elsewhere(dir: &Path) -> lore_base::fs::lock::FSLock {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        lore_base::fs::lock::FSLock::acquire_exact_path(&dir.join("immutable").join("lock")),
+    )
+    .await
+    .expect("the store's lock is free")
+    .expect("another process takes the store's lock")
+}
+
+/// What `task` returned, failing unless it ends within a minute.
+async fn joined_within_a_minute<T>(task: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), task)
+        .await
+        .expect("the task ends within a minute")
+        .expect("the task completes")
+}
+
+/// Runs `pass` for a call `cancellation` cancels, and returns its task once the pass waits for
+/// the store's lock.
+async fn spawn_waiting_for_the_lock<T: Send + 'static>(
+    cancellation: &lore_base::cancellation::Cancellation,
+    pass: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    use lore_base::cancellation::test_util::end_sweep;
+    use lore_base::cancellation::test_util::on_call;
+    use lore_base::cancellation::test_util::start_sweep;
+
+    let waits = start_sweep(cancellation, 0);
+    let pass = lore_base::lore_spawn!({
+        let cancellation = cancellation.clone();
+        async move { on_call(&cancellation, pass).await }
+    });
+    wait_until(
+        || {
+            waits
+                .sites()
+                .iter()
+                .any(|site| site.file().ends_with("store_lock.rs"))
+        },
+        &pass,
+    )
+    .await;
+    end_sweep(&waits);
+    assert!(!pass.is_finished(), "the pass waits for the lock");
+    pass
+}
+
+/// A store whose one fragment eviction may take and compaction may rewrite.
+async fn store_to_collect(dir: &Path) -> Arc<LocalImmutableStore> {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let store = LocalImmutableStore::new(
+        Some(dir.to_path_buf()),
+        ImmutableStoreSettings {
+            protect_local_fragment: false,
+            ..quiet_settings()
+        },
+    )
+    .await
+    .unwrap();
+    let ((group_index, bucket_index), _, _) = backdated_fragment(&store, STALE_ACCESS).await;
+    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
+    store
+}
+
+/// **A pass that waits for the store waits for a store this process has mid-transition**, rather
+/// than ending with nothing collected as a background pass does, and collects once the
+/// transition ends.
+#[tokio::test]
+async fn a_waiting_pass_collects_a_store_this_process_has_mid_transition() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_waiting_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let (landed, advancing) = hold_an_advance(&store).await;
+    let compacting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move {
+            store
+                .compact_waiting_for_store(1, None, false, Some(sink))
+                .await
+        }
+    })
+    .await;
+    landed.resume.notify_one();
+    let compacted = joined_within_a_minute(compacting).await;
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+    assert!(compacted.is_ok(), "{compacted:?}");
+    assert_eq!(
+        sink.compactions.load(atomic::Ordering::Relaxed),
+        1,
+        "the compaction pass claims the store and compacts"
+    );
+
+    let (landed, advancing) = hold_an_advance(&store).await;
+    let evicting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move { store.evict_waiting_for_store(1, false, Some(sink)).await }
+    })
+    .await;
+    landed.resume.notify_one();
+    let evicted = joined_within_a_minute(evicting).await;
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+    assert_eq!(
+        sink.evictions.load(atomic::Ordering::Relaxed),
+        1,
+        "the eviction pass claims the store"
+    );
+    assert!(evicted.unwrap() > 0, "and evicts from it");
+}
+
+/// **A cancel ends a pass that waits for its claim**, before it compacts or evicts anything, and a
+/// later pass collects the store.
+#[tokio::test]
+async fn a_cancel_ends_a_pass_waiting_for_its_claim() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_cancelled_claim_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+
+    let (landed, advancing) = hold_an_advance(&store).await;
+    let cancellation = lore_base::cancellation::Cancellation::new();
+    let compacting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move {
+            store
+                .compact_waiting_for_store(1, None, false, Some(sink))
+                .await
+        }
+    })
+    .await;
+    cancellation.cancel();
+    let compacted = joined_within_a_minute(compacting).await;
+    assert!(
+        compacted.as_ref().is_err_and(StoreError::is_cancelled),
+        "{compacted:?}"
+    );
+    landed.resume.notify_one();
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+
+    let (landed, advancing) = hold_an_advance(&store).await;
+    let cancellation = lore_base::cancellation::Cancellation::new();
+    let evicting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move { store.evict_waiting_for_store(1, false, Some(sink)).await }
+    })
+    .await;
+    cancellation.cancel();
+    let evicted = joined_within_a_minute(evicting).await;
+    assert!(
+        evicted.as_ref().is_err_and(StoreError::is_cancelled),
+        "{evicted:?}"
+    );
+    landed.resume.notify_one();
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+
+    assert_eq!(sink.compactions.load(atomic::Ordering::Relaxed), 0);
+    assert_eq!(sink.evictions.load(atomic::Ordering::Relaxed), 0);
+    let evicted = store.clone().evict(1, false, None).await.unwrap();
+    assert!(evicted > 0, "a later pass evicts");
+}
+
+/// **A stop request ends a pass that waits for a claim this process has mid-transition**, before
+/// it compacts or evicts anything, and the stop returns once it has.
+#[tokio::test]
+async fn a_stop_ends_a_pass_waiting_for_a_store_this_process_has_mid_transition() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_stopped_claim_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let (landed, advancing) = hold_an_advance(&store).await;
+    let compacting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move {
+            store
+                .compact_waiting_for_store(1, None, false, Some(sink))
+                .await
+        }
+    })
+    .await;
+    let evicting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move { store.evict_waiting_for_store(1, false, Some(sink)).await }
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), store.clone().stop_gc(false))
+        .await
+        .expect("the stop returns while the advance holds the lock");
+    let compacted = joined_within_a_minute(compacting).await;
+    let evicted = joined_within_a_minute(evicting).await;
+    landed.resume.notify_one();
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+    assert_eq!(compacted.unwrap(), None, "the stopped compaction ends");
+    assert_eq!(evicted.unwrap(), 0, "the stopped eviction evicts nothing");
+    assert_eq!(sink.compactions.load(atomic::Ordering::Relaxed), 0);
+    assert_eq!(sink.evictions.load(atomic::Ordering::Relaxed), 0);
+
+    let evicted = store.clone().evict(1, false, None).await.unwrap();
+    assert!(evicted > 0, "a later pass evicts");
+}
+
+/// **A stop request ends a pass that waits for the flock another process holds**, and the stop
+/// returns while the other process still holds it.
+#[tokio::test]
+async fn a_stop_ends_a_pass_waiting_for_a_store_another_process_holds() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_stopped_elsewhere_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let elsewhere = hold_the_flock_elsewhere(dir.as_ref()).await;
+    let evicting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move { store.evict_waiting_for_store(1, false, Some(sink)).await }
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), store.clone().stop_gc(false))
+        .await
+        .expect("the stop returns while another process holds the store");
+    let evicted = joined_within_a_minute(evicting).await;
+    assert_eq!(evicted.unwrap(), 0, "the stopped eviction evicts nothing");
+
+    let compacting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move {
+            store
+                .compact_waiting_for_store(1, None, false, Some(sink))
+                .await
+        }
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), store.clone().stop_gc(false))
+        .await
+        .expect("the stop returns while another process holds the store");
+    let compacted = tokio::time::timeout(Duration::from_secs(5), compacting)
+        .await
+        .expect("the stopped compaction ends while another process holds the store")
+        .unwrap();
+    assert_eq!(compacted.unwrap(), None);
+    assert_eq!(sink.compactions.load(atomic::Ordering::Relaxed), 0);
+    assert_eq!(sink.evictions.load(atomic::Ordering::Relaxed), 0);
+
+    drop(elsewhere);
+    let evicted = store.clone().evict(1, false, None).await.unwrap();
+    assert!(evicted > 0, "a later pass evicts once the store is free");
+}
+
+/// **The garbage collection a command asks for waits for a store this process has
+/// mid-transition**, and evicts and compacts once the transition ends.
+#[tokio::test]
+async fn a_requested_collection_waits_for_a_store_this_process_has_mid_transition() {
+    let dir = lore_base::test_util::TempDir::new("is_gc_requested_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let (landed, advancing) = hold_an_advance(&store).await;
+    let collecting = spawn_waiting_for_the_lock(
+        &cancellation,
+        lore_storage::maintenance::gc_waiting_for_store(
+            store.clone(),
+            1,
+            1,
+            false,
+            Some(sink.clone()),
+        ),
+    )
+    .await;
+    landed.resume.notify_one();
+    let collected = joined_within_a_minute(collecting).await;
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+    assert!(collected.is_ok(), "{collected:?}");
+    assert_eq!(sink.evictions.load(atomic::Ordering::Relaxed), 1);
+    assert!(
+        sink.compactions.load(atomic::Ordering::Relaxed) > 0,
+        "and compacts"
+    );
+}
+
+/// **A pass the store's loads fire leaves a store another process holds for later**, as the
+/// periodic passes do, rather than waiting for it.
+#[tokio::test]
+async fn a_load_triggered_pass_leaves_a_store_in_use_for_later() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_fired_busy_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let counters = store.gc_counters().expect("the store collects");
+    counters.set_caps(0, 1, false);
+    let elsewhere = hold_the_flock_elsewhere(dir.as_ref()).await;
+
+    let unclaimed = Arc::strong_count(&store);
+    counters.add_loaded_fragments(2);
+    assert_eq!(
+        Arc::strong_count(&store),
+        unclaimed + 1,
+        "the load fires a pass"
+    );
+    wait_for(
+        async || Arc::strong_count(&store) == unclaimed,
+        "the fired pass ends while another process holds the store",
+    )
+    .await;
+    drop(elsewhere);
+    let evicted = store.clone().evict(1, false, None).await.unwrap();
+    assert!(evicted > 0, "a later pass evicts once the store is free");
+}
+
+/// **A stop request ends a compaction step that waits for its claim to write**, which the step
+/// takes once it holds its permit, and the stop returns while the lock is still in transition.
+#[tokio::test]
+async fn a_stop_ends_a_compaction_waiting_for_its_claim_to_write() {
+    use lore_base::cancellation::test_util::end_sweep;
+    use lore_base::cancellation::test_util::on_call;
+    use lore_base::cancellation::test_util::start_sweep;
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_stopped_write_claim_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let measuring = pause_at(PausePoint::Measuring);
+    let waits = start_sweep(&cancellation, 0);
+    let compacting = lore_base::lore_spawn!({
+        let (store, sink, cancellation) = (store.clone(), sink.clone(), cancellation.clone());
+        async move {
+            on_call(
+                &cancellation,
+                store.compact_waiting_for_store(1, None, false, Some(sink)),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), measuring.reached.notified())
+        .await
+        .expect("the step measures the store under its claim to read");
+    let (landed, advancing) = hold_an_advance(&store).await;
+    measuring.resume.notify_one();
+    wait_until(
+        || {
+            waits
+                .sites()
+                .iter()
+                .any(|site| site.file().ends_with("store_lock.rs"))
+        },
+        &compacting,
+    )
+    .await;
+    end_sweep(&waits);
+    assert!(
+        !compacting.is_finished(),
+        "the step waits for its claim to write"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), store.clone().stop_gc(false))
+        .await
+        .expect("the stop returns while the advance holds the lock");
+    let compacted = joined_within_a_minute(compacting).await;
+    landed.resume.notify_one();
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+    assert_eq!(compacted.unwrap(), None, "the stopped step ends");
+    assert_eq!(sink.compactions.load(atomic::Ordering::Relaxed), 0);
+}
+
+/// **A cancel ends a compaction step that waits for its claim to write**, which the step takes
+/// once it holds its permit, and a later step compacts.
+#[tokio::test]
+async fn a_cancel_ends_a_compaction_waiting_for_its_claim_to_write() {
+    use lore_base::cancellation::test_util::end_sweep;
+    use lore_base::cancellation::test_util::on_call;
+    use lore_base::cancellation::test_util::start_sweep;
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_cancelled_write_claim_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let measuring = pause_at(PausePoint::Measuring);
+    let waits = start_sweep(&cancellation, 0);
+    let compacting = lore_base::lore_spawn!({
+        let (store, sink, cancellation) = (store.clone(), sink.clone(), cancellation.clone());
+        async move {
+            on_call(
+                &cancellation,
+                store.compact_waiting_for_store(1, None, false, Some(sink)),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), measuring.reached.notified())
+        .await
+        .expect("the step measures the store under its claim to read");
+    let (landed, advancing) = hold_an_advance(&store).await;
+    measuring.resume.notify_one();
+    wait_until(
+        || {
+            waits
+                .sites()
+                .iter()
+                .any(|site| site.file().ends_with("store_lock.rs"))
+        },
+        &compacting,
+    )
+    .await;
+    end_sweep(&waits);
+    assert!(
+        !compacting.is_finished(),
+        "the step waits for its claim to write"
+    );
+
+    cancellation.cancel();
+    let compacted = joined_within_a_minute(compacting).await;
+    landed.resume.notify_one();
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+    assert!(
+        compacted.as_ref().is_err_and(StoreError::is_cancelled),
+        "{compacted:?}"
+    );
+    assert_eq!(sink.compactions.load(atomic::Ordering::Relaxed), 0);
+
+    store
+        .clone()
+        .compact_waiting_for_store(1, None, false, Some(sink.clone()))
+        .await
+        .expect("a later step");
+    assert_eq!(
+        sink.compactions.load(atomic::Ordering::Relaxed),
+        1,
+        "a later step compacts"
+    );
+}
+
+/// **A pass that waits for the store ends at once on a store whose collection was stopped
+/// before it started**, also while another process holds the store.
+#[tokio::test]
+async fn a_waiting_pass_on_a_stopped_store_ends_without_waiting() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_stopped_first_");
+    let store = store_to_collect(dir.as_ref()).await;
+    store.clone().stop_gc(true).await;
+    let elsewhere = hold_the_flock_elsewhere(dir.as_ref()).await;
+
+    let compacted = tokio::time::timeout(
+        Duration::from_secs(5),
+        store
+            .clone()
+            .compact_waiting_for_store(1, None, false, None),
+    )
+    .await
+    .expect("the compaction does not wait for the store");
+    assert_eq!(compacted.unwrap(), None);
+    let evicted = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.clone().evict_waiting_for_store(1, false, None),
+    )
+    .await
+    .expect("nor does the eviction");
+    assert_eq!(evicted.unwrap(), 0);
+    drop(elsewhere);
 }
 
 /// **A compaction pass measures the store under its claim.** The claim reloads a store
@@ -4847,7 +5626,7 @@ async fn a_stamp_that_fails_to_reach_disk_stays_a_stamp() {
         store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
         block_bucket_file(&store, group_index, bucket_index);
-        store.find(partition, address, Lookup::Read).await.unwrap();
+        store.find(partition, address).await.unwrap();
         assert!(
             group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed),
             "the read stamped the bucket"
@@ -5025,10 +5804,10 @@ async fn a_flush_of_a_change_announces_it_without_a_write_claim_behind_it() {
     );
 }
 
-/// **A delayed flush writes access stamps without announcing a change.** It claims only
-/// as far as its work needs, as an explicit flush does: stamps under a read claim.
+/// **A delayed flush of a group holding only access stamps writes nothing and claims nothing.**
+/// The stamps are left to an immediate flush.
 #[tokio::test]
-async fn a_delayed_flush_writes_stamps_without_announcing_them() {
+async fn a_delayed_flush_leaves_a_group_holding_only_stamps() {
     use lore_storage::immutable_store::ImmutableStore;
 
     let dir = lore_base::test_util::TempDir::new("is_delayed_stamps_");
@@ -5043,7 +5822,7 @@ async fn a_delayed_flush_writes_stamps_without_announcing_them() {
 
     let epoch = dir.to_path_buf().join("immutable").join("epoch");
     let before = std::fs::read(&epoch).ok();
-    store.find(partition, address, Lookup::Read).await.unwrap();
+    store.find(partition, address).await.unwrap();
     ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), group_index, Duration::ZERO).await;
 
     let root = store.path.clone().expect("a disk-backed store has a path");
@@ -5055,16 +5834,10 @@ async fn a_delayed_flush_writes_stamps_without_announcing_them() {
     .await
     .unwrap()
     .entry;
-    assert!(
-        entry[0].data.last_access > STALE_ACCESS,
-        "the stamp reached disk"
-    );
-    assert_eq!(
-        std::fs::read(&epoch).ok(),
-        before,
-        "without announcing a change"
-    );
-    assert!(!lock.is_held(), "and without keeping the store claimed");
+    assert_eq!(entry[0].data.last_access, STALE_ACCESS);
+    assert!(store.group[group_index].soft_dirty[bucket_index].load(atomic::Ordering::Relaxed));
+    assert_eq!(std::fs::read(&epoch).ok(), before);
+    assert!(!lock.is_held());
 }
 
 /// **A bucket flagged while a sweep runs schedules the next sweep.** The running sweep
@@ -5140,6 +5913,67 @@ async fn invalidating_a_group_takes_the_surveyed_levels_and_clears_its_flags() {
     assert_eq!(group.bucket_count.load(atomic::Ordering::Relaxed), 64);
     assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
     assert_eq!(group.serialize_version.load(atomic::Ordering::Relaxed), 7);
+}
+
+/// **A cancel stops a store opening while it waits for the flock another process holds**, and the
+/// store then opens as before.
+#[tokio::test]
+async fn a_cancel_stops_an_opening_claim_waiting_for_the_flock() {
+    use lore_base::fs::lock::FSLock;
+
+    let dir = lore_base::test_util::TempDir::new("is_cancel_open_");
+    let directory = dir.to_path_buf().join("immutable");
+    std::fs::create_dir_all(&directory).unwrap();
+    let elsewhere = FSLock::acquire_exact_path(&directory.join("lock"))
+        .await
+        .expect("another process takes the flock");
+
+    let (opened, sites) = cancelled_at_its_first_wait(LocalImmutableStore::new(
+        Some(dir.to_path_buf()),
+        quiet_settings(),
+    ))
+    .await;
+    assert!(matches!(
+        opened,
+        Err(LocalImmutableStoreError::Cancelled(_))
+    ));
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),
+        "{sites:?}"
+    );
+
+    drop(elsewhere);
+    assert!(
+        LocalImmutableStore::new(Some(dir.to_path_buf()), quiet_settings())
+            .await
+            .is_ok()
+    );
+}
+
+/// **A cancel stops a span claim waiting for the flock another process holds**, and the span is
+/// then claimed as before.
+#[tokio::test]
+async fn a_cancel_stops_a_span_claim_waiting_for_the_flock() {
+    use lore_base::fs::lock::FSLock;
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_cancel_span_");
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), quiet_settings())
+        .await
+        .unwrap();
+    let elsewhere = FSLock::acquire_exact_path(&dir.to_path_buf().join("immutable").join("lock"))
+        .await
+        .expect("another process takes the flock");
+
+    let (claimed, sites) = cancelled_at_its_first_wait(store.clone().hold_for_command()).await;
+    assert!(matches!(claimed, Err(StoreError::Cancelled(_))));
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),
+        "{sites:?}"
+    );
+
+    drop(elsewhere);
+    assert!(store.clone().hold_for_command().await.unwrap().is_some());
 }
 
 /// **A write inside a span keeps the flock past the span until it is flushed.** The
@@ -5231,7 +6065,7 @@ async fn a_store_kept_over_its_deleted_directory_reloads_it_recreated_and_empty(
         .await
         .expect("claims the store over its recreated directory");
 
-    let found = store.find(partition, address, Lookup::Read).await.unwrap();
+    let found = store.find(partition, address).await.unwrap();
     assert_ne!(
         found.matching,
         StoreMatch::MatchFull,
@@ -5949,7 +6783,7 @@ async fn healing_a_corrupt_payload_drops_the_associations_that_named_it() {
     let group_index = hash.data()[0] as usize;
     let found = store
         .clone()
-        .find(partition, address, Lookup::Read)
+        .find(partition, address)
         .await
         .expect("the entry is there to corrupt");
     store.group[group_index]
@@ -6185,7 +7019,7 @@ async fn healing_the_last_entry_in_a_bucket_survives_reopening_the_store() {
         let group_index = hash.data()[0] as usize;
         let found = store
             .clone()
-            .find(partition, address, Lookup::Read)
+            .find(partition, address)
             .await
             .expect("the entry is there to corrupt");
         store.group[group_index]
@@ -6293,7 +7127,7 @@ async fn verifying_an_obliterated_fragment_reports_nothing_and_heals_nothing() {
 
     let tombstone = store
         .clone()
-        .find(partition, address, Lookup::Read)
+        .find(partition, address)
         .await
         .expect("the tombstone is in the index");
     assert_eq!(tombstone.matching, StoreMatch::MatchFull);
@@ -6325,7 +7159,7 @@ async fn verifying_an_obliterated_fragment_reports_nothing_and_heals_nothing() {
 
     let after = store
         .clone()
-        .find(partition, address, Lookup::Read)
+        .find(partition, address)
         .await
         .expect("the tombstone is still in the index");
     assert_eq!(
@@ -6465,6 +7299,208 @@ async fn an_entry_stored_without_its_payload_is_not_reported_local() {
     .await
     .expect("query the entry");
     assert!(!resolved.stored_local);
+}
+
+/// A put without its payload over an entry holding the payload keeps the payload, and a put with
+/// the payload over an entry without one stores it, each keeping the entry durable: a read that
+/// records a fragment it fetched and a write that stores the same content land in either order.
+#[tokio::test]
+async fn a_put_without_its_payload_keeps_a_payload_stored_before_or_after_it() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let partition = Partition::from([0x73u8; 16]);
+    let payload = Bytes::from_static(b"content one read leaves an entry of and one write stores");
+    let address = Address {
+        hash: hash::hash_slice(&payload),
+        context: Context::from([0x73u8; 16]),
+    };
+    for payload_first in [true, false] {
+        let dir = lore_base::test_util::TempDir::new("is_header_only_beside_store_");
+        let store: Arc<dyn ImmutableStore> =
+            LocalImmutableStore::new(Some(dir.to_path_buf()), client_settings())
+                .await
+                .expect("store opens");
+        let stored = store.clone().put(
+            partition,
+            address,
+            stored_fragment(&payload, FragmentFlags::PayloadStoredLocal),
+            Some(payload.clone()),
+            false,
+        );
+        let recorded = store.clone().put(
+            partition,
+            address,
+            stored_fragment(&payload, FragmentFlags::PayloadStoredDurable),
+            None,
+            false,
+        );
+        if payload_first {
+            stored.await.expect("the payload is stored");
+            recorded.await.expect("the fragment is recorded");
+        } else {
+            recorded.await.expect("the fragment is recorded");
+            stored.await.expect("the payload is stored");
+        }
+
+        let held = store
+            .clone()
+            .get(partition, address)
+            .await
+            .unwrap_or_else(|err| panic!("payload first: {payload_first}: {err}"));
+        let resolved = lore_storage::immutable_store::query_one(&store, partition, address)
+            .await
+            .expect("query the entry");
+        assert_eq!(
+            held.payload,
+            Some(payload.clone()),
+            "payload first: {payload_first}"
+        );
+        assert!(
+            resolved.stored_local && resolved.stored_durable,
+            "payload first: {payload_first}: {resolved:?}"
+        );
+    }
+}
+
+/// A header-only entry that lands while a put of the payload, which found no entry, writes the
+/// payload stays durable: the payload fills the entry in and keeps its durable mark.
+#[tokio::test]
+async fn a_header_only_entry_landing_during_a_payload_write_stays_durable() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_header_only_during_write_");
+    let store: Arc<dyn ImmutableStore> =
+        LocalImmutableStore::new(Some(dir.to_path_buf()), client_settings())
+            .await
+            .expect("store opens");
+    let partition = Partition::from([0x74u8; 16]);
+    let payload = Bytes::from_static(b"content one write stores as a read leaves its entry");
+    let address = Address {
+        hash: hash::hash_slice(&payload),
+        context: Context::from([0x74u8; 16]),
+    };
+
+    let written = pause_at(PausePoint::Written);
+    let stored = {
+        let store = store.clone();
+        let payload = payload.clone();
+        lore_base::lore_spawn!(async move {
+            let fragment = stored_fragment(&payload, FragmentFlags::PayloadStoredLocal);
+            store
+                .put(partition, address, fragment, Some(payload), false)
+                .await
+        })
+    };
+    written.reached.notified().await;
+    store
+        .clone()
+        .put(
+            partition,
+            address,
+            stored_fragment(&payload, FragmentFlags::PayloadStoredDurable),
+            None,
+            false,
+        )
+        .await
+        .expect("the header-only entry");
+    written.resume.notify_one();
+    stored
+        .await
+        .expect("store task")
+        .expect("the payload is stored");
+
+    let held = store
+        .clone()
+        .get(partition, address)
+        .await
+        .expect("the payload is held");
+    let resolved = lore_storage::immutable_store::query_one(&store, partition, address)
+        .await
+        .expect("query the entry");
+    assert_eq!(held.payload, Some(payload));
+    assert!(
+        resolved.stored_local && resolved.stored_durable,
+        "{resolved:?}"
+    );
+}
+
+/// A put the store already holds as it would write it, as a read's write of content it holds,
+/// takes no write claim: the epoch stays where it was, inside a span and outside one, while a put
+/// that writes advances it.
+#[tokio::test]
+async fn a_put_that_changes_nothing_leaves_the_epoch_as_it_was() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_put_nothing_epoch_");
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), quiet_settings())
+        .await
+        .unwrap();
+    let partition = Partition::from([0x75u8; 16]);
+    let payload = Bytes::from_static(b"content a read writes again");
+    let address = Address {
+        hash: hash::hash_slice(&payload),
+        context: Context::from([0x75u8; 16]),
+    };
+    let held = stored_fragment(
+        &payload,
+        FragmentFlags::PayloadStoredLocal | FragmentFlags::PayloadStoredDurable,
+    );
+    let header_only = stored_fragment(&payload, FragmentFlags::PayloadStoredDurable);
+    store
+        .clone()
+        .put(partition, address, held, Some(payload.clone()), false)
+        .await
+        .expect("the payload is stored");
+    store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
+
+    let epoch = dir.to_path_buf().join("immutable").join("epoch");
+    let before = std::fs::read(&epoch).ok();
+    {
+        let _span = store.clone().hold_for_command().await.unwrap();
+        store
+            .clone()
+            .put(partition, address, header_only, None, false)
+            .await
+            .expect("a put inside a span");
+    }
+    store
+        .clone()
+        .put(partition, address, header_only, None, false)
+        .await
+        .expect("a put outside a span");
+    store
+        .clone()
+        .put(partition, address, held, Some(payload.clone()), false)
+        .await
+        .expect("a put with the payload");
+    assert!(before.is_some(), "the first put advanced the epoch");
+    assert_eq!(
+        std::fs::read(&epoch).ok(),
+        before,
+        "a put that changes nothing advanced the epoch"
+    );
+
+    let other = Bytes::from_static(b"content a write stores");
+    let other_address = Address {
+        hash: hash::hash_slice(&other),
+        ..address
+    };
+    store
+        .clone()
+        .put(
+            partition,
+            other_address,
+            stored_fragment(&other, FragmentFlags::PayloadStoredLocal),
+            Some(other),
+            false,
+        )
+        .await
+        .expect("a put of new content");
+    assert_ne!(
+        std::fs::read(&epoch).ok(),
+        before,
+        "a put that writes left the epoch"
+    );
 }
 
 /// The source forms `copy` accepts: an exact association, and any association a partition
@@ -8013,10 +9049,7 @@ mod put_validation {
             .await
             .expect("put of the representation alone");
         for partition in [stored, described] {
-            let found = store
-                .find(partition, address, Lookup::Read)
-                .await
-                .expect("find");
+            let found = store.find(partition, address).await.expect("find");
             assert_ne!(found.data.pack_file, 0, "the entry holds the payload");
             assert_ne!(
                 found.data.flags & F::PayloadStoredLocal,
@@ -8035,10 +9068,7 @@ mod put_validation {
             )
             .await
             .expect("put of the representation marked durable");
-        let found = store
-            .find(stored, address, Lookup::Read)
-            .await
-            .expect("find");
+        let found = store.find(stored, address).await.expect("find");
         assert_eq!(
             found.data.flags & F::PayloadStored,
             (F::PayloadStoredLocal | F::PayloadStoredDurable).bits(),
@@ -8060,7 +9090,7 @@ mod put_validation {
             )
             .await
             .expect("put of a representation claimed local");
-        let found = store.find(stored, other, Lookup::Read).await.expect("find");
+        let found = store.find(stored, other).await.expect("find");
         assert_eq!(found.data.pack_file, 0);
         assert_eq!(
             found.data.flags & F::PayloadStored,
@@ -8117,10 +9147,7 @@ mod put_validation {
         let store = LocalImmutableStore::new(Some(dir.path().to_path_buf()), client_settings())
             .await
             .expect("store reopens");
-        let found = store
-            .find(partition, address, Lookup::Read)
-            .await
-            .expect("find");
+        let found = store.find(partition, address).await.expect("find");
         assert_eq!(found.data.flags & F::PayloadStoredLocal, 0);
         let dyn_store: Arc<dyn ImmutableStore> = store.clone();
         let got = dyn_store
@@ -10084,8 +11111,22 @@ mod evict {
         .len()
     }
 
+    /// Waits until the delayed flush `flush` of `group_index` holds its turn under
+    /// [`ImmutableStoreSettings::max_parallel_background_flushes`]. Once admitted, a flush clears
+    /// its group's `scheduled` flag, which must be set when it starts. Fails after 10 s, or if
+    /// the flush ends first.
+    pub(super) async fn wait_until_admitted(
+        store: &LocalImmutableStore,
+        group_index: usize,
+        flush: &tokio::task::JoinHandle<()>,
+    ) {
+        let scheduled = &store.group[group_index].scheduled;
+        wait_until(|| !scheduled.load(atomic::Ordering::Relaxed), flush).await;
+        assert!(!flush.is_finished(), "the flush is admitted and held");
+    }
+
     /// Polls until the bucket's file holds no entry, failing after `within`.
-    async fn wait_until_written(
+    pub(super) async fn wait_until_written(
         store: &LocalImmutableStore,
         (group_index, bucket_index): (usize, usize),
         within: Duration,
@@ -10170,10 +11211,10 @@ mod evict {
         );
     }
 
-    /// **An evicting pass schedules a group holding only access stamps, and a pass that evicts
-    /// nothing leaves it alone**, since stamps never hold the flock.
+    /// **An evicting pass schedules no flush for a group holding only access stamps**, which are
+    /// left to an immediate flush.
     #[tokio::test]
-    async fn a_deferring_store_schedules_a_group_holding_only_stamps_after_an_evicting_pass() {
+    async fn an_evicting_pass_schedules_no_flush_for_a_group_holding_only_stamps() {
         let dir = lore_base::test_util::TempDir::new("is_evict_defer_stamps_");
         let settings = ImmutableStoreSettings {
             protect_local_fragment: true,
@@ -10191,21 +11232,10 @@ mod evict {
             "the pass evicts only the durable fragment"
         );
         assert!(
-            store.group[stamped]
-                .scheduled
-                .load(atomic::Ordering::Relaxed),
-            "the stamped group has a delayed flush due after an evicting pass"
-        );
-
-        store.group[stamped]
-            .scheduled
-            .store(false, atomic::Ordering::Relaxed);
-        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 0);
-        assert!(
             !store.group[stamped]
                 .scheduled
                 .load(atomic::Ordering::Relaxed),
-            "a pass that evicts nothing schedules no flush for stamps alone"
+            "the stamped group has no delayed flush due"
         );
     }
 
@@ -10412,7 +11442,88 @@ mod flush_delayed {
     use super::evict::entries_on_disk;
     use super::evict::store_with_written;
     use super::evict::two_groups;
+    use super::evict::wait_until_admitted;
+    use super::evict::wait_until_written;
     use super::*;
+
+    /// Evicts both groups' fragments from a deferring store with `max_parallel_background_flushes`
+    /// set to `cap`, then runs the first group's delayed flush with that group's flush lock held,
+    /// so that it is admitted and cannot finish, and starts the second group's. Returns the store,
+    /// the second group's bucket, the held lock and the two flushes.
+    async fn second_flush_behind_a_stuck_first(
+        dir: &lore_base::test_util::TempDir,
+        cap: Option<std::num::NonZeroUsize>,
+    ) -> (
+        Arc<LocalImmutableStore>,
+        (usize, usize),
+        tokio::sync::OwnedMutexGuard<()>,
+        [tokio::task::JoinHandle<()>; 2],
+    ) {
+        let settings = ImmutableStoreSettings {
+            max_parallel_background_flushes: cap,
+            ..background_settings(true)
+        };
+        let (store, written) = store_with_written(dir, settings, &two_groups()).await;
+        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 2);
+        let [(first_group, _), second] = written[..] else {
+            panic!("two groups were written");
+        };
+        let stuck = store.group[first_group]
+            .flush_lock
+            .clone()
+            .lock_owned()
+            .await;
+
+        let first = lore_base::lore_spawn!(ImmutableStoreGroup::flush_delayed(
+            Arc::downgrade(&store),
+            first_group,
+            Duration::ZERO
+        ));
+        wait_until_admitted(&store, first_group, &first).await;
+        let second_flush = lore_base::lore_spawn!(ImmutableStoreGroup::flush_delayed(
+            Arc::downgrade(&store),
+            second.0,
+            Duration::ZERO
+        ));
+        (store, second, stuck, [first, second_flush])
+    }
+
+    /// **A store capped at one delayed group flush in flight starts the next group's flush only
+    /// once the running one ends.**
+    #[tokio::test]
+    async fn a_cap_of_one_holds_the_next_group_until_the_running_flush_ends() {
+        let dir = lore_base::test_util::TempDir::new("is_flush_cap_one_");
+        let (store, second, stuck, flushes) =
+            second_flush_behind_a_stuck_first(&dir, std::num::NonZeroUsize::new(1)).await;
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            entries_on_disk(&store, second.0, second.1).await,
+            1,
+            "the second group waits behind the first"
+        );
+
+        drop(stuck);
+        wait_until_written(&store, second, Duration::from_secs(10)).await;
+        for flush in flushes {
+            flush.await.expect("the delayed flush runs to its end");
+        }
+    }
+
+    /// **A store with no cap runs every due group's delayed flush at once**, so one held up does
+    /// not hold up another.
+    #[tokio::test]
+    async fn no_cap_lets_the_next_group_flush_past_a_running_one() {
+        let dir = lore_base::test_util::TempDir::new("is_flush_no_cap_");
+        let (store, second, stuck, flushes) = second_flush_behind_a_stuck_first(&dir, None).await;
+
+        wait_until_written(&store, second, Duration::from_secs(10)).await;
+
+        drop(stuck);
+        for flush in flushes {
+            flush.await.expect("the delayed flush runs to its end");
+        }
+    }
 
     /// **When a store defers eviction writes, the delayed flush completes a fan-out waiting for its
     /// commit** by writing the whole group, then releases the store.
@@ -10536,6 +11647,301 @@ mod flush_delayed {
     }
 }
 
+mod background_stamps {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    use super::evict::background_settings;
+    use super::evict::entries_on_disk;
+    use super::evict::store_with_written;
+    use super::evict::wait_until_admitted;
+    use super::*;
+
+    /// The partition [`store_with_written`] stores in.
+    fn partition() -> Partition {
+        Partition::from([0x44u8; 16])
+    }
+
+    /// Settings for a store whose groups start at 32 buckets, flushing in the background,
+    /// deferring its eviction writes where `defer_eviction_flush`.
+    fn settings(defer_eviction_flush: bool) -> ImmutableStoreSettings {
+        ImmutableStoreSettings {
+            atime: true,
+            initial_fan_out_level: 32,
+            ..background_settings(defer_eviction_flush)
+        }
+    }
+
+    /// Two payloads of one group that land in distinct buckets at 32 buckets, the second in a
+    /// bucket below 16.
+    fn two_buckets_of_one_group() -> [Vec<u8>; 2] {
+        let (_, payloads) = payloads_in_one_group(16);
+        let bucket = |payload: &Vec<u8>| {
+            lore_storage::local::fan_out::bucket_index_for(&hash::hash_slice(payload), 32)
+        };
+        let low = payloads
+            .iter()
+            .find(|payload| bucket(payload) < 16)
+            .expect("a payload below bucket 16");
+        let other = payloads
+            .iter()
+            .find(|payload| bucket(payload) != bucket(low))
+            .expect("a payload in another bucket");
+        [other.clone(), low.clone()]
+    }
+
+    fn address_of(payload: &[u8]) -> Address {
+        Address {
+            hash: hash::hash_slice(payload),
+            context: Context::default(),
+        }
+    }
+
+    /// Sets the stamp of every entry of `payload` in memory to [`STALE_ACCESS`].
+    async fn backdate(
+        store: &LocalImmutableStore,
+        (group_index, bucket_index): (usize, usize),
+        payload: &[u8],
+    ) {
+        let hash = hash::hash_slice(payload);
+        let mut bucket = store.group[group_index].bucket(bucket_index).write().await;
+        for index in 0..bucket.entry.len() {
+            if bucket.entry[index].address.hash == hash {
+                bucket.entry[index].data.last_access = STALE_ACCESS;
+            }
+        }
+    }
+
+    /// Backdates `payload` and looks it up, which sets `soft_dirty` on its bucket.
+    async fn stamp(store: &LocalImmutableStore, bucket: (usize, usize), payload: &[u8]) {
+        backdate(store, bucket, payload).await;
+        store.find(partition(), address_of(payload)).await.unwrap();
+        assert!(store.group[bucket.0].soft_dirty[bucket.1].load(atomic::Ordering::Relaxed));
+    }
+
+    /// Adds a row for `payload` under another context, which sets `dirty` on its bucket and
+    /// schedules the group's sweep.
+    async fn add_row(store: &Arc<LocalImmutableStore>, payload: &[u8]) {
+        put_payload(
+            store,
+            partition(),
+            Context::from([0x55u8; 16]),
+            payload,
+            false,
+        )
+        .await;
+    }
+
+    /// The stamp the bucket file of `bucket` holds for the entry of `payload` under the default
+    /// context.
+    async fn stamp_on_disk(
+        store: &LocalImmutableStore,
+        (group_index, bucket_index): (usize, usize),
+        payload: &[u8],
+    ) -> u64 {
+        let root = store.path.clone().expect("a disk-backed store has a path");
+        let address = address_of(payload);
+        ImmutableStoreBucket::deserialize_files(format_bucket_path(
+            &root,
+            group_index,
+            bucket_index,
+        ))
+        .await
+        .unwrap()
+        .entry
+        .iter()
+        .find(|entry| entry.address == address)
+        .expect("the entry is on disk")
+        .data
+        .last_access
+    }
+
+    fn flags(
+        store: &LocalImmutableStore,
+        (group_index, bucket_index): (usize, usize),
+    ) -> (bool, bool) {
+        let group = &store.group[group_index];
+        (
+            group.dirty[bucket_index].load(atomic::Ordering::Relaxed),
+            group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Writes the two payloads of [`two_buckets_of_one_group`], with their stamps on disk at
+    /// [`STALE_ACCESS`], and returns the store and each payload's bucket.
+    async fn written_with_stale_stamps(
+        dir: &lore_base::test_util::TempDir,
+        defer_eviction_flush: bool,
+        payloads: &[Vec<u8>; 2],
+    ) -> (Arc<LocalImmutableStore>, [(usize, usize); 2]) {
+        let rows = [(payloads[0].clone(), false), (payloads[1].clone(), false)];
+        let (store, written) = store_with_written(dir, settings(defer_eviction_flush), &rows).await;
+        let buckets = [written[0], written[1]];
+        for (bucket, payload) in buckets.iter().zip(payloads) {
+            backdate(&store, *bucket, payload).await;
+            store.group[bucket.0].dirty[bucket.1].store(true, atomic::Ordering::Relaxed);
+        }
+        store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
+        (store, buckets)
+    }
+
+    /// **A sweep scheduled by a write to one bucket leaves a bucket of its group that holds only
+    /// access stamps unwritten and flagged.**
+    #[tokio::test]
+    async fn a_sweep_leaves_a_bucket_holding_only_stamps() {
+        let dir = lore_base::test_util::TempDir::new("is_sweep_stamps_");
+        let payloads = two_buckets_of_one_group();
+        let (store, [changed, stamped]) = written_with_stale_stamps(&dir, false, &payloads).await;
+        stamp(&store, stamped, &payloads[1]).await;
+        add_row(&store, &payloads[0]).await;
+
+        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), changed.0, Duration::ZERO).await;
+
+        assert_eq!(entries_on_disk(&store, changed.0, changed.1).await, 2);
+        assert_eq!(
+            stamp_on_disk(&store, stamped, &payloads[1]).await,
+            STALE_ACCESS
+        );
+        assert_eq!(flags(&store, stamped), (false, true));
+    }
+
+    /// **A sweep of a group holding only access stamps takes no turn under
+    /// [`ImmutableStoreSettings::max_parallel_background_flushes`]**, so it ends while another
+    /// group's sweep holds the only turn.
+    #[tokio::test]
+    async fn a_sweep_of_a_group_holding_only_stamps_takes_no_turn() {
+        let dir = lore_base::test_util::TempDir::new("is_sweep_stamps_turn_");
+        let payloads = super::evict::two_groups();
+        let settings = ImmutableStoreSettings {
+            max_parallel_background_flushes: std::num::NonZeroUsize::new(1),
+            ..settings(false)
+        };
+        let (store, written) = store_with_written(&dir, settings, &payloads).await;
+        let [changed, stamped] = written[..] else {
+            panic!("two groups were written");
+        };
+        stamp(&store, stamped, &payloads[1].0).await;
+        let group = &store.group[changed.0];
+        group.dirty[changed.1].store(true, atomic::Ordering::Relaxed);
+        group.scheduled.store(true, atomic::Ordering::Relaxed);
+        let stuck = group.flush_lock.clone().lock_owned().await;
+        let first = lore_base::lore_spawn!(ImmutableStoreGroup::flush_delayed(
+            Arc::downgrade(&store),
+            changed.0,
+            Duration::ZERO
+        ));
+        wait_until_admitted(&store, changed.0, &first).await;
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), stamped.0, Duration::ZERO),
+        )
+        .await
+        .expect("the sweep of the stamped group ends without a turn");
+        assert_eq!(flags(&store, stamped), (false, true));
+
+        drop(stuck);
+        first.await.expect("the delayed flush runs to its end");
+    }
+
+    /// **A sweep writes a changed bucket with its access stamps, and clears both its flags.**
+    #[tokio::test]
+    async fn a_sweep_writes_the_stamps_of_a_changed_bucket() {
+        let dir = lore_base::test_util::TempDir::new("is_sweep_changed_stamps_");
+        let payloads = two_buckets_of_one_group();
+        let (store, [changed, _]) = written_with_stale_stamps(&dir, false, &payloads).await;
+        stamp(&store, changed, &payloads[0]).await;
+        add_row(&store, &payloads[0]).await;
+
+        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), changed.0, Duration::ZERO).await;
+
+        assert!(stamp_on_disk(&store, changed, &payloads[0]).await > STALE_ACCESS);
+        assert_eq!(flags(&store, changed), (false, false));
+    }
+
+    /// **The whole-group write of a store that defers its eviction writes leaves a bucket that
+    /// holds only access stamps, at an unchanged level.**
+    #[tokio::test]
+    async fn a_whole_group_sweep_at_an_unchanged_level_leaves_a_bucket_holding_only_stamps() {
+        let dir = lore_base::test_util::TempDir::new("is_whole_group_stamps_");
+        let payloads = two_buckets_of_one_group();
+        let (store, [changed, stamped]) = written_with_stale_stamps(&dir, true, &payloads).await;
+        let group = &store.group[changed.0];
+        assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
+        stamp(&store, stamped, &payloads[1]).await;
+        add_row(&store, &payloads[0]).await;
+
+        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), changed.0, Duration::ZERO).await;
+
+        assert_eq!(entries_on_disk(&store, changed.0, changed.1).await, 2);
+        assert_eq!(
+            stamp_on_disk(&store, stamped, &payloads[1]).await,
+            STALE_ACCESS
+        );
+        assert_eq!(flags(&store, stamped), (false, true));
+        assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
+    }
+
+    /// **A fan-out commit of a delayed flush writes every bucket below the committed level**, one
+    /// holding only access stamps included. The committed level is set directly to half the
+    /// group's bucket count.
+    #[tokio::test]
+    async fn a_background_fan_out_commit_writes_a_bucket_holding_only_stamps_below_the_committed_level()
+     {
+        let dir = lore_base::test_util::TempDir::new("is_commit_low_stamps_");
+        let payloads = two_buckets_of_one_group();
+        let (store, [changed, stamped]) = written_with_stale_stamps(&dir, true, &payloads).await;
+        let group = &store.group[changed.0];
+        group.committed_level.store(16, atomic::Ordering::Relaxed);
+        stamp(&store, stamped, &payloads[1]).await;
+        add_row(&store, &payloads[0]).await;
+
+        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), changed.0, Duration::ZERO).await;
+
+        assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
+        assert!(stamp_on_disk(&store, stamped, &payloads[1]).await > STALE_ACCESS);
+        assert_eq!(flags(&store, stamped), (false, false));
+    }
+
+    /// **A fan-out commit of a delayed flush skips a bucket holding only access stamps at or past
+    /// the committed level**, which a group whose level no marker records holds once its buckets
+    /// are loaded from their files. The buckets are loaded from files, and the committed level is
+    /// then set directly to 0.
+    #[tokio::test]
+    async fn a_background_fan_out_commit_skips_a_bucket_holding_only_stamps_of_a_group_with_no_level_marker()
+     {
+        let dir = lore_base::test_util::TempDir::new("is_commit_unmarked_stamps_");
+        let payloads = two_buckets_of_one_group();
+        let [changed, stamped] = {
+            let (store, buckets) = written_with_stale_stamps(&dir, true, &payloads).await;
+            for group in store.group.iter() {
+                group.flush.lock().await.abort_all();
+            }
+            buckets
+        };
+        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), settings(true))
+            .await
+            .unwrap();
+        let group = &store.group[changed.0];
+        group.committed_level.store(0, atomic::Ordering::Relaxed);
+        store
+            .find(partition(), address_of(&payloads[1]))
+            .await
+            .unwrap();
+        assert_eq!(flags(&store, stamped), (false, true));
+        add_row(&store, &payloads[0]).await;
+
+        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), changed.0, Duration::ZERO).await;
+
+        assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
+        assert_eq!(entries_on_disk(&store, changed.0, changed.1).await, 2);
+        assert_eq!(
+            stamp_on_disk(&store, stamped, &payloads[1]).await,
+            STALE_ACCESS
+        );
+        assert_eq!(flags(&store, stamped), (false, true));
+    }
+}
+
 mod eviction_flush_delay {
     use super::*;
 
@@ -10558,5 +11964,280 @@ mod eviction_flush_delay {
             flush_delay,
             "the last group waits the whole delay"
         );
+    }
+}
+
+mod background_flush_hold {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    use super::evict::background_settings;
+    use super::evict::entries_on_disk;
+    use super::evict::store_with_written;
+    use super::evict::two_groups;
+    use super::*;
+
+    /// Settings of a client store: no background flush of durable entries, the full bucket
+    /// layout, and no delay before a delayed flush.
+    fn client_store_settings() -> ImmutableStoreSettings {
+        ImmutableStoreSettings {
+            flush_background: false,
+            flush_delay_seconds: 0,
+            ..background_settings(false)
+        }
+    }
+
+    /// Whether every one of `written` holds `entries` entries on disk.
+    async fn all_on_disk(
+        store: &LocalImmutableStore,
+        written: &[(usize, usize)],
+        entries: usize,
+    ) -> bool {
+        for &(group_index, bucket_index) in written {
+            if entries_on_disk(store, group_index, bucket_index).await != entries {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// **An eviction pass on a held store writes nothing, and the store's explicit flush writes
+    /// what it evicted.** The unwritten buckets keep the flock until then.
+    #[tokio::test]
+    async fn a_held_stores_eviction_waits_for_its_explicit_flush() {
+        let dir = lore_base::test_util::TempDir::new("is_hold_evict_");
+        let (store, written) =
+            store_with_written(&dir, client_store_settings(), &two_groups()).await;
+        let lock = store.lock.clone().expect("a disk-backed store has a lock");
+        let hold = store.clone().hold_background_flush();
+        assert!(hold.is_some(), "a disk-backed store takes a hold");
+
+        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 2);
+
+        assert!(
+            all_on_disk(&store, &written, 1).await,
+            "the pass wrote no bucket"
+        );
+        for &(group_index, _) in &written {
+            assert!(
+                !store.group[group_index]
+                    .scheduled
+                    .load(atomic::Ordering::Relaxed),
+                "group {group_index} has no delayed flush due"
+            );
+        }
+        assert!(lock.is_held(), "the unwritten buckets keep the flock");
+
+        store.clone().flush(FlushOptions::default()).await.unwrap();
+
+        assert!(
+            all_on_disk(&store, &written, 0).await,
+            "the explicit flush wrote the eviction"
+        );
+        assert!(!lock.is_held(), "and let the store go");
+        drop(hold);
+    }
+
+    /// **A held store schedules no delayed flush for a change, and a delayed flush already due
+    /// writes nothing while the hold lasts.**
+    #[tokio::test]
+    async fn a_held_store_schedules_no_delayed_flush_and_one_already_due_writes_nothing() {
+        let dir = lore_base::test_util::TempDir::new("is_hold_delayed_");
+        let settings = ImmutableStoreSettings {
+            flush_delay_seconds: 0,
+            ..background_settings(false)
+        };
+        let (store, written) = store_with_written(&dir, settings, &two_groups()).await;
+        let (group_index, bucket_index) = written[0];
+        let group = &store.group[group_index];
+        let _hold = store.clone().hold_background_flush();
+
+        let changed = put_payload(
+            &store,
+            Partition::from([0x45u8; 16]),
+            Context::default(),
+            b"a change made under a hold",
+            false,
+        )
+        .await;
+        assert!(
+            !store.group[changed.hash.data()[0] as usize]
+                .scheduled
+                .load(atomic::Ordering::Relaxed),
+            "the change scheduled no delayed flush"
+        );
+
+        assert!(store.clone().evict(1, false, None).await.unwrap() > 0);
+        group.scheduled.store(true, atomic::Ordering::Relaxed);
+        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), group_index, Duration::ZERO)
+            .await;
+
+        assert_eq!(
+            entries_on_disk(&store, group_index, bucket_index).await,
+            1,
+            "the delayed flush wrote nothing"
+        );
+        assert!(
+            group.needs_flush(bucket_index),
+            "and left the bucket flagged"
+        );
+        assert!(
+            !group.scheduled.load(atomic::Ordering::Relaxed),
+            "with no delayed flush due"
+        );
+    }
+
+    /// **Holds on one store count: the store's background writes wait for the last to drop, which
+    /// schedules the delayed flush of each group the holds left flagged.**
+    #[tokio::test]
+    async fn the_last_hold_to_drop_schedules_the_writes_the_holds_held_back() {
+        let dir = lore_base::test_util::TempDir::new("is_hold_last_");
+        let (store, written) =
+            store_with_written(&dir, client_store_settings(), &two_groups()).await;
+        let lock = store.lock.clone().expect("a disk-backed store has a lock");
+        let first = store.clone().hold_background_flush();
+        let second = store.clone().hold_background_flush();
+        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 2);
+
+        drop(first);
+        tokio::task::yield_now().await;
+        assert!(
+            all_on_disk(&store, &written, 1).await,
+            "a hold left keeps the writes back"
+        );
+        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 0);
+        assert!(
+            all_on_disk(&store, &written, 1).await,
+            "including those of a later pass"
+        );
+
+        drop(second);
+
+        wait_for(
+            async || all_on_disk(&store, &written, 0).await,
+            "the delayed flushes write the eviction",
+        )
+        .await;
+        wait_for(async || !lock.is_held(), "and let the store go").await;
+    }
+
+    /// **The last hold to drop schedules no delayed flush for a group holding only access
+    /// stamps, and schedules one for a group with a change.** Groups are scheduled in order, so
+    /// the stamped group, the lower of the two, has been passed once the changed one is scheduled.
+    #[tokio::test]
+    async fn the_last_hold_to_drop_leaves_a_group_holding_only_stamps_unscheduled() {
+        let dir = lore_base::test_util::TempDir::new("is_hold_stamps_");
+        let (store, mut written) =
+            store_with_written(&dir, background_settings(false), &two_groups()).await;
+        written.sort_unstable();
+        let [(stamped, stamped_bucket), (changed, changed_bucket)] = written[..] else {
+            panic!("two groups were written");
+        };
+        let hold = store.clone().hold_background_flush();
+        store.group[stamped].soft_dirty[stamped_bucket].store(true, atomic::Ordering::Relaxed);
+        store.group[changed].dirty[changed_bucket].store(true, atomic::Ordering::Relaxed);
+
+        drop(hold);
+
+        let scheduled = |group_index: usize| {
+            store.group[group_index]
+                .scheduled
+                .load(atomic::Ordering::Relaxed)
+        };
+        wait_for(
+            async || scheduled(changed),
+            "the changed group has a delayed flush due",
+        )
+        .await;
+        assert!(!scheduled(stamped), "the stamped group has none");
+    }
+
+    /// **A flush that fails under a hold leaves the evicted buckets flagged, and the hold's drop
+    /// schedules their write again.**
+    #[tokio::test]
+    async fn a_hold_dropped_after_a_failed_flush_schedules_the_writes_again() {
+        let dir = lore_base::test_util::TempDir::new("is_hold_failed_");
+        let (store, written) =
+            store_with_written(&dir, client_store_settings(), &two_groups()).await;
+        let lock = store.lock.clone().expect("a disk-backed store has a lock");
+        let hold = store.clone().hold_background_flush();
+        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 2);
+        let (group_index, bucket_index) = written[0];
+        block_bucket_file(&store, group_index, bucket_index);
+
+        assert!(
+            store.clone().flush(FlushOptions::default()).await.is_err(),
+            "the blocked bucket cannot be written"
+        );
+        assert!(
+            store.group[group_index].needs_flush(bucket_index),
+            "the bucket stays flagged"
+        );
+        assert!(lock.is_held(), "and keeps the store claimed");
+
+        let root = store.path.clone().expect("a disk-backed store has a path");
+        std::fs::remove_dir_all(format_bucket_path(&root, group_index, bucket_index))
+            .expect("the bucket file's place is freed");
+        drop(hold);
+
+        wait_for(
+            async || all_on_disk(&store, &written, 0).await,
+            "the delayed flush writes the bucket the flush failed to",
+        )
+        .await;
+        wait_for(async || !lock.is_held(), "and lets the store go").await;
+    }
+
+    /// **A change made without a hold, while another caller holds the store, waits for that hold,
+    /// and the hold's drop schedules its write.**
+    #[tokio::test]
+    async fn a_change_made_without_a_hold_waits_for_the_hold_on_its_store() {
+        let dir = lore_base::test_util::TempDir::new("is_hold_other_");
+        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), client_store_settings())
+            .await
+            .unwrap();
+        let hold = store.clone().hold_background_flush();
+
+        let address = put_payload(
+            &store,
+            Partition::from([0x46u8; 16]),
+            Context::default(),
+            b"a change another caller makes",
+            false,
+        )
+        .await;
+        let group_index = address.hash.data()[0] as usize;
+        let group = &store.group[group_index];
+        let bucket_index = lore_storage::local::fan_out::bucket_index_for(
+            &address.hash,
+            group.bucket_count.load(atomic::Ordering::Relaxed),
+        );
+        let root = store.path.clone().expect("a disk-backed store has a path");
+        let bucket_file = format_bucket_path(&root, group_index, bucket_index);
+        assert!(
+            !group.scheduled.load(atomic::Ordering::Relaxed),
+            "the change scheduled no delayed flush"
+        );
+        tokio::task::yield_now().await;
+        assert!(!bucket_file.exists(), "nothing wrote the change");
+
+        drop(hold);
+
+        wait_for(
+            async || {
+                bucket_file.exists()
+                    && entries_on_disk(&store, group_index, bucket_index).await == 1
+            },
+            "the delayed flush the hold's drop scheduled writes the change",
+        )
+        .await;
+    }
+
+    /// **A store with nothing on disk takes no hold.**
+    #[tokio::test]
+    async fn an_in_memory_store_takes_no_hold() {
+        let store = LocalImmutableStore::new(None, client_store_settings())
+            .await
+            .unwrap();
+        assert!(store.hold_background_flush().is_none());
     }
 }

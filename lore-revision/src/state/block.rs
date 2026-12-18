@@ -114,9 +114,10 @@ bitflagsops!(NodeBlockFlags, u32);
 /// The state they described belongs to this process, not to the block, so it is
 /// held as plain fields on [`NodeBlockRuntimeData`] instead, or, for a repack a
 /// freed slot deferred, not held at all: a repack keeps every name but a free
-/// slot's (C3). Nothing writes these bits any more; they stay declared so their
-/// values are not given a stored meaning by a later change, and so a block from
-/// a store written before the split can be cleared of them on the way in.
+/// slot's (the contract's Slots). Nothing writes these bits any more; they stay
+/// declared so their values are not given a stored meaning by a later change,
+/// and so a block from a store written before the split can be cleared of them
+/// on the way in.
 ///
 /// Keeping them out of [`NodeBlockData`] is what lets `State::serialize` write a
 /// block straight from its lock: with nothing to clear first, it no longer has
@@ -219,6 +220,12 @@ impl NodeFlags {
         !(self.contains(NodeFlags::File) || self.contains(NodeFlags::Link))
     }
 
+    /// Whether a node of these flags is a directory or a link, as
+    /// [`Node::is_directory_or_link`] says.
+    pub fn is_directory_or_link(&self) -> bool {
+        !self.contains(NodeFlags::File)
+    }
+
     pub fn node_type(&self) -> LoreNodeType {
         if self.contains(NodeFlags::File) {
             LoreNodeType::File
@@ -227,6 +234,13 @@ impl NodeFlags {
         } else {
             LoreNodeType::Directory
         }
+    }
+
+    /// Whether the flags hold a merge conflict not resolved, as [`Node::is_staged_merge_unresolved`]
+    /// reads a node's.
+    pub fn is_staged_merge_unresolved(&self) -> bool {
+        self.contains(NodeFlags::StagedMergeConflict)
+            && !self.contains(NodeFlags::StagedMergeResolved)
     }
 }
 
@@ -305,9 +319,52 @@ bitflags! {
         const None = 0;
         /// Node file is executable
         const Executable = 0b1;
+        /// The file carries an explicit unmergeability decision, which `UnmergeableValue`
+        /// holds. Without it the repository's extension list decides, and `UnmergeableValue`
+        /// has no meaning.
+        const UnmergeableSet = 0x4000;
+        /// With `UnmergeableSet`, the file's decision: unmergeable where set, mergeable where
+        /// clear.
+        const UnmergeableValue = 0x8000;
     }
 }
 bitflagsops!(NodeFileMode, u16);
+
+impl NodeFileMode {
+    /// The flags of a file's unmergeability decision, which a merge takes together from one
+    /// side.
+    pub const UNMERGEABLE: u16 = Self::UnmergeableSet.bits() | Self::UnmergeableValue.bits();
+
+    /// The flags of a node's mode that Lore reads, each a property of the file in a revision. The
+    /// disk holds only `Executable`; rebuilding a mode from the disk keeps the others.
+    pub const SUPPORTED: u16 = Self::Executable.bits() | Self::UNMERGEABLE;
+
+    /// The bit of a node's mode reserved for a symbolic link flag.
+    const SYMBOLIC_LINK_RESERVED: u16 = 0x2000;
+
+    /// The bits of a node's mode that Lore holds for itself, the unmergeability decision and the
+    /// bit reserved for a symbolic link flag. The other bits are a caller's, and Lore reads only
+    /// `Executable` of them. No caller of the revision tree API writes these bits or reads them
+    /// back ([`Self::caller_bits`]), and an edit or a restore of a node through it keeps them.
+    pub const RESERVED: u16 = Self::UNMERGEABLE | Self::SYMBOLIC_LINK_RESERVED;
+
+    /// The bits of `mode` that belong to a caller, as Lore reports a node's mode: all but
+    /// [`Self::RESERVED`].
+    #[inline]
+    pub const fn caller_bits(mode: u16) -> u16 {
+        mode & !Self::RESERVED
+    }
+
+    /// The file's explicit unmergeability decision in `mode`: `Some(true)` for unmergeable,
+    /// `Some(false)` for mergeable, and `None` where the file carries none and the extension
+    /// list decides.
+    #[inline]
+    pub fn unmergeable(mode: u16) -> Option<bool> {
+        let mode = Self::from_bits_retain(mode);
+        mode.contains(Self::UnmergeableSet)
+            .then(|| mode.contains(Self::UnmergeableValue))
+    }
+}
 
 bitflags! {
     /// Flags held in [`Node::ext_flags`]. Every bit of [`NodeFlags`] is taken, while this word
@@ -365,7 +422,8 @@ pub struct NodeV2 {
 pub struct Node {
     /// Flags
     pub flags: u16,
-    /// File - Executable flag in first bit
+    /// File - mode, [`NodeFileMode`]: a caller's bits, of which Lore reads the executable bit, and
+    /// Lore's own flags, the unmergeability decision among them
     pub mode: u16,
     /// Unused
     pub _unused: u32,
@@ -450,6 +508,20 @@ impl Node {
         (self.flags & NodeFlags::StagedCopy) == NodeFlags::StagedCopy.bits()
     }
 
+    /// Whether `self` and `other` hold the same file: the same content, no mode change apart.
+    pub fn same_file(&self, other: &Node) -> bool {
+        self.address.hash == other.address.hash
+            && !crate::util::fs::mode_changed(self.mode, other.mode)
+    }
+
+    /// [`Self::same_file`] of two files either of which may be none, two nones alike.
+    pub fn alike(one: Option<&Node>, other: Option<&Node>) -> bool {
+        match (one, other) {
+            (Some(one), Some(other)) => one.same_file(other),
+            (one, other) => one.is_none() && other.is_none(),
+        }
+    }
+
     /// Check if node is part of a merge
     pub fn is_staged_merge(&self) -> bool {
         (self.flags & NodeFlags::StagedMerge) == NodeFlags::StagedMerge.bits()
@@ -495,11 +567,16 @@ impl Node {
         !self.is_file() && !self.is_link()
     }
 
+    /// Whether this node is a directory or a link, which mounts a directory.
+    pub fn is_directory_or_link(&self) -> bool {
+        !self.is_file()
+    }
+
     /// Whether the filter is asked about a path a command names as a directory, where the tree
-    /// holds `node` there: unless it is a file, a link counting as the directory it mounts, and
+    /// holds `node` there: as [`is_directory_or_link`](Self::is_directory_or_link) says, and
     /// where the tree holds nothing.
     pub fn asked_as_directory(node: Option<&Node>) -> bool {
-        node.is_none_or(|node| !node.is_file())
+        node.is_none_or(Node::is_directory_or_link)
     }
 
     pub fn node_type(&self) -> LoreNodeType {
@@ -541,15 +618,42 @@ impl Node {
         (self.flags & NodeFlags::DirtyCopy) == NodeFlags::DirtyCopy.bits()
     }
 
+    /// Whether the node is marked dirty for a change of its own, an action bit with no staged change
+    /// to claim it, as a directory marked dirty as added or moved is, rather than by the bare `Dirty`
+    /// bit a mark below carries up.
+    pub fn is_dirty_in_own_right(&self) -> bool {
+        self.is_dirty() && !self.is_staged() && self.action_bits() != 0
+    }
+
+    /// Whether a staged move that takes a node out of this directory stages it for the commit's
+    /// rehash: one a commit or a realize gave an address, carrying no dirty change of its own. One
+    /// with no address stays unstaged, for the commit to drop, which a staged bit would make it
+    /// keep. A staged bit beside a change of its own would read the change as staged; the commit
+    /// stages such a directory for its rehash once the change is left out.
+    pub fn stages_when_left(&self) -> bool {
+        !self.address.is_zero() && !self.is_dirty_in_own_right()
+    }
+
     /// Check if node is dirty or staged (has any lifecycle change)
     pub fn is_dirty_or_staged(&self) -> bool {
         self.is_dirty() || self.is_staged()
     }
 
     /// Check if node carries the add action, staged or dirty: the two halves share their action
-    /// bits, which hold one change at a time
+    /// bits, which hold one change at a time, but for an add taken back, which a merge stages at a
+    /// path this branch lacks: it carries the add and the deletion
     pub fn is_added(&self) -> bool {
         self.is_staged_add() || self.is_dirty_add()
+    }
+
+    /// Whether the node, which the working tree no longer holds, leaves the staged tree as a
+    /// reverted add rather than being marked deleted: a node marked dirty as added, a staged add
+    /// marked dirty among them, and a node marked dirty as copied and not staged. No revision
+    /// holds such a node where it stands. A node a merge staged is none of them: a parent of the
+    /// merge holds it.
+    pub fn reverts_as_add(&self) -> bool {
+        !self.is_staged_merge()
+            && (self.is_dirty_add() || (self.is_dirty_copy() && !self.is_staged()))
     }
 
     /// Check if node carries the delete action, staged or dirty
@@ -919,6 +1023,63 @@ pub struct NodeBlockDataV0 {
 impl ReadBoxFromImmutable for NodeBlockDataV0 {}
 block_payload_on_tree_heap!(NodeBlockDataV0, ZeroHeapAlloc, CloneHeapAlloc);
 
+/// A node block as the store holds it, in the format its content's size names
+/// ([`read_stored_node_block`]).
+pub enum StoredNodeBlock {
+    Current(HeapBox<NodeBlockData>),
+    V2(HeapBox<NodeBlockDataV2>),
+    V0(HeapBox<NodeBlockDataV0>),
+}
+
+/// Reads the node block at `address` in the format its size names. A read the storage refuses as
+/// `Oversized`, content larger than the current format, or fails as internal, as it fails content
+/// smaller than it, is read again in the older format of that size ([`read_older_node_block`]).
+/// Any other error is the store's. The fallback is boxed, as only an older repository's blocks and
+/// internal failures take it.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+pub fn read_stored_node_block(
+    repository: Arc<RepositoryContext>,
+    address: Address,
+) -> impl Future<Output = Result<StoredNodeBlock, ImmutableError>> + Send {
+    async move {
+        let failed =
+            match NodeBlockData::read_box_from_immutable(repository.clone(), address, true).await {
+                Ok(block) => return Ok(StoredNodeBlock::Current(block)),
+                Err(failed) => failed,
+            };
+        if failed.is_oversized() || failed.is_internal() {
+            Box::pin(read_older_node_block(repository, address, failed)).await
+        } else {
+            Err(failed)
+        }
+    }
+}
+
+/// Reads the node block at `address` in the older format of its size, the read in the current
+/// format having failed with `failed`: as a [`NodeBlockDataV0`], the one format larger, where
+/// `failed` refused the content as `Oversized`, otherwise as a [`NodeBlockDataV2`], the one
+/// smaller. Content the second read refuses as larger is of neither size, and `failed` stands: a
+/// failure of the first read itself, or content of no block format.
+#[lore_macro::test_pub]
+async fn read_older_node_block(
+    repository: Arc<RepositoryContext>,
+    address: Address,
+    failed: ImmutableError,
+) -> Result<StoredNodeBlock, ImmutableError> {
+    if failed.is_oversized() {
+        return NodeBlockDataV0::read_box_from_immutable(repository, address, true)
+            .await
+            .map(StoredNodeBlock::V0);
+    }
+    match NodeBlockDataV2::read_box_from_immutable(repository, address, true).await {
+        Ok(block) => Ok(StoredNodeBlock::V2(block)),
+        Err(err) if err.is_oversized() => Err(failed),
+        Err(err) => Err(err),
+    }
+}
+
 /// A node in the revision tree, 128 bytes (32 bit index, max 4G nodes)
 #[repr(C)]
 #[derive(Debug, Copy, Clone, IntoBytes, FromBytes, Immutable)]
@@ -1105,9 +1266,11 @@ pub enum PatchKind {
     Detached,
 }
 
-/// One change to a directory's child chain: `node`, under `name_hash`, attached or detached.
-/// `block` is the node's block, weak so a patch pins nothing and forms no cycle: a VFS listing
-/// reads an attached node's record from it with no State lock.
+/// One change to a directory's child chain: `node`, under `name_hash`, attached or detached, or
+/// an attach of a child the chain holds already, logged for a listing that left it out
+/// ([`crate::state::ServedNodes::node_relist`]). `block` is the node's block, weak so a patch
+/// pins nothing and forms no cycle: a VFS listing reads an attached node's record from it with
+/// no State lock.
 #[derive(Clone, Debug)]
 pub struct ChainPatch {
     pub name_hash: u64,
@@ -1227,8 +1390,10 @@ impl ChainLog {
 
     /// Drops every patch the log holds, its slot freed: a reader at an earlier position finds
     /// the log no longer covers it, so no patch of the freed directory speaks for the slot taken
-    /// again.
+    /// again. Advances `seq` so even a reader whose saved position equaled `seq` sees the slot as
+    /// freed and never treats it as unchanged.
     fn forget(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
         self.floor = self.seq;
     }
 
@@ -1304,8 +1469,9 @@ struct NodeBlockRuntimeData {
     /// until a save threads the block onto the chain; or the chain's head, or a block full again,
     /// whose mark the save spends.
     first_unused_node: bool,
-    /// The block's edit sequence, bumped by every [`NodeBlockWriter::mark_dirty`]: a save
-    /// records it with the image it writes, and keeps the block dirty where it moved since (H4).
+    /// The block's edit sequence, bumped by every [`NodeBlockWriter::mark_dirty`]: a save records
+    /// it with the image it writes, and keeps the block dirty where it moved since, so no edit is
+    /// lost to a save.
     edits: u64,
     /// The edit sequence of the image the last save took ([`NodeBlockSaving::image`]),
     /// compared once the save is done; in memory only.
@@ -1314,7 +1480,7 @@ struct NodeBlockRuntimeData {
     /// allocation, until one is listed. Never shrinks, nor does a log's ring (Limitations, Chain
     /// logs, in `state::node`).
     chain_logs: Box<[ChainLogSlot]>,
-    /// The block may hold a detached slot, for the next sweep to scan it (C15): set where a slot
+    /// The block may hold a detached slot, for the next sweep to scan it: set where a slot
     /// in it turns detached or is taken, and on a block loaded from the store, which may hold
     /// slots an earlier session left; in memory only.
     unswept: bool,
@@ -1465,8 +1631,7 @@ mod probe {
     }
 
     /// An owned guard's hold, which may close on another thread. Unless it is a save's, it is
-    /// counted in the open owned holds of the task that took it, which may not park holding one
-    /// (C13).
+    /// counted in the open owned holds of the task that took it, which may not park holding one.
     pub(super) struct OwnedHold {
         slots: Arc<Slots>,
         slot: usize,
@@ -1637,7 +1802,8 @@ pub struct NodeBlock {
     listing_pins: AtomicU64,
     /// Whether the State holds this block registered for its next save
     /// ([`Self::claim_registration`]): set by the registration that pushes it, cleared by the
-    /// save's release under the block's read lock where the block reads clean (C14).
+    /// save's release under the block's read lock where the block reads clean (the contract's
+    /// Persistence).
     registered: AtomicBool,
     /// Under `state-hooks`, what names the block to the scheduler, and who holds its lock.
     #[cfg(feature = "state-hooks")]
@@ -1950,7 +2116,7 @@ mod words {
 
 /// Under `state-hooks`, the node blocks this thread holds a guard of, by install index, so a
 /// guard taken out of order panics before it can deadlock: blocks lock in ascending index, each
-/// once (C13). An owned reader, which may be released on another thread, is not tracked.
+/// once. An owned reader, which may be released on another thread, is not tracked.
 #[cfg(feature = "state-hooks")]
 mod lock_order {
     use std::cell::RefCell;
@@ -2024,7 +2190,7 @@ mod lock_order {
 }
 
 /// Under `state-hooks`, the node block guards this thread holds, which a task may not hold at a
-/// scheduling point (C13). Owned guards are not among them.
+/// scheduling point. Owned guards are not among them.
 #[cfg(feature = "state-hooks")]
 pub(crate) fn block_guards_held() -> usize {
     lock_order::held()
@@ -2077,7 +2243,7 @@ impl NodeBlockOwnedReader {
 
 /// A save's hold on a node block from its name table's write to its image, so the image's
 /// records name only what the table it points at holds: an edit landing between the two would
-/// store a name the table lacks, under an edit sequence the image records (H4). An upgradable
+/// store a name the table lacks, under an edit sequence the image records. An upgradable
 /// read, held across the table's write as an [`NodeBlockOwnedReader`] would be: it shuts out
 /// writers, not readers.
 pub struct NodeBlockSaving {
@@ -2126,42 +2292,102 @@ pub enum NodeNameError {
     Oversized,
 }
 
-/// The content rules a name is held to on both the read and the write path, alike on every
-/// platform: nothing a filesystem resolves elsewhere, no leading NUL, and not the repository's own
-/// directory in any spelling.
-fn validate_node_name(name: &str) -> Result<(), NodeNameError> {
-    if name.starts_with('\0') || resolves_elsewhere(name) {
-        return Err(InvalidArguments {
-            reason: format!("invalid node name: {name}"),
-        }
-        .into());
-    }
-    if is_reserved_node_name(name) {
-        return Err(InvalidArguments {
-            reason: format!("reserved node name: {name}"),
-        }
-        .into());
-    }
-    Ok(())
+/// A rule of the node name rules a name breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameRule {
+    NotUtf8,
+    Empty,
+    ResolvesElsewhere,
+    Reserved,
+    Oversized,
 }
 
-/// Check `name` against every rule [`NodeBlockWriter::node_name_store`] enforces:
-/// the content rules the read path also applies, plus the [`MAX_NODE_NAME_LEN`]
-/// bound that only writers are held to.
+/// The bytes of a refused name an error shows, before it is cut short.
+const SHOWN_NAME_BYTES: usize = 256;
+
+impl NameRule {
+    /// The error for `name` breaking this rule, showing at most [`SHOWN_NAME_BYTES`] of it.
+    fn error(self, name: &[u8]) -> NodeNameError {
+        let shown = String::from_utf8_lossy(&name[..name.len().min(SHOWN_NAME_BYTES)]);
+        let reason = match self {
+            NameRule::NotUtf8 => format!("node name is not UTF-8: {shown}"),
+            NameRule::Empty => "empty node name".to_string(),
+            NameRule::ResolvesElsewhere => format!("invalid node name: {shown}"),
+            NameRule::Reserved => format!("reserved node name: {shown}"),
+            NameRule::Oversized => {
+                return NodeNameError::from(Oversized {
+                    context: format!(
+                        "node name is {} bytes, exceeds MAX_NODE_NAME_LEN {MAX_NODE_NAME_LEN}",
+                        name.len()
+                    ),
+                });
+            }
+        };
+        InvalidArguments { reason }.into()
+    }
+}
+
+/// The content rule `name` breaks, held on both the read and the write path, alike on every
+/// platform: nothing a filesystem resolves elsewhere ([`resolves_elsewhere`]), such as a name
+/// holding a NUL, and not the repository's own directory in any spelling.
+fn content_rule_broken(name: &str) -> Option<NameRule> {
+    if resolves_elsewhere(name) {
+        Some(NameRule::ResolvesElsewhere)
+    } else if is_reserved_node_name(name) {
+        Some(NameRule::Reserved)
+    } else {
+        None
+    }
+}
+
+/// The read rule `name`, stored for `node`, breaks: a name is not empty, which only the root's is,
+/// and holds to the content rules ([`content_rule_broken`]).
+fn read_rule_broken(name: &str, node: NodeID) -> Option<NameRule> {
+    if name.is_empty() {
+        return (node != ROOT_NODE).then_some(NameRule::Empty);
+    }
+    content_rule_broken(name)
+}
+
+/// The store rule `name` breaks: a name is not empty, holds to the content rules
+/// ([`content_rule_broken`]), and is within the [`MAX_NODE_NAME_LEN`] bound, which only writers
+/// are held to.
+fn store_rule_broken(name: &str) -> Option<NameRule> {
+    if name.is_empty() {
+        return Some(NameRule::Empty);
+    }
+    content_rule_broken(name)
+        .or_else(|| (name.len() > MAX_NODE_NAME_LEN).then_some(NameRule::Oversized))
+}
+
+/// Whether the bytes `name` are UTF-8 and pass the store rules ([`store_rule_broken`]), which
+/// allocates nothing.
+fn is_storable_node_name(name: &[u8]) -> bool {
+    std::str::from_utf8(name).is_ok_and(|name| store_rule_broken(name).is_none())
+}
+
+/// Checks `name`, stored for `node`, against the read rules ([`read_rule_broken`]).
+fn validate_read_node_name(name: &str, node: NodeID) -> Result<(), NodeNameError> {
+    read_rule_broken(name, node).map_or(Ok(()), |rule| Err(rule.error(name.as_bytes())))
+}
+
+/// Check `name` against every rule [`NodeBlockWriter::node_name_store`] enforces
+/// ([`store_rule_broken`]): the rules the read path applies to every node but the root, plus the
+/// length bound only writers are held to.
 ///
 /// Exposed so a caller writing several nodes can reject a bad name up front
 /// instead of discovering it part-way through and leaving the rest applied.
 pub fn validate_node_name_for_store(name: &str) -> Result<(), NodeNameError> {
-    validate_node_name(name)?;
-    if name.len() > MAX_NODE_NAME_LEN {
-        return Err(NodeNameError::from(Oversized {
-            context: format!(
-                "node name is {} bytes, exceeds MAX_NODE_NAME_LEN {MAX_NODE_NAME_LEN}",
-                name.len()
-            ),
-        }));
-    }
-    Ok(())
+    store_rule_broken(name).map_or(Ok(()), |rule| Err(rule.error(name.as_bytes())))
+}
+
+/// A slot of a node block whose name the store rules refuse ([`NodeBlock::first_refused_name`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusedSlot {
+    /// The slot's name, whose bytes the name table holds and hash to `name`.
+    Named { slot: usize, name: Hash },
+    /// The slot's name lies outside the name table.
+    Unreadable(usize),
 }
 
 /// Owned node name backed by an arc read lock on the containing node block.
@@ -2430,7 +2656,7 @@ impl NodeBlock {
     }
 
     /// Clears the block's dirty flag once a save wrote the image [`NodeBlockSaving::image`]
-    /// took, unless an edit marked the block since, which keeps it dirty for the next save (H4),
+    /// took, unless an edit marked the block since, which keeps it dirty for the next save,
     /// or it freed a slot while full, which keeps it registered until a save threads it onto
     /// the unused chain: the mark is in memory only, and a clean block may be dropped.
     pub(in crate::state) fn release_saved(&self) {
@@ -2735,6 +2961,12 @@ impl NodeBlock {
         }
     }
 
+    /// Whether the directory at `node_index` currently has an installed chain log.
+    #[inline]
+    pub(in crate::state) fn has_chain_log(&self, node_index: usize) -> bool {
+        self.read().chain_log(node_index).is_some()
+    }
+
     /// [`Self::node_with_chain_changes`], with the position of the directory's chain log where a
     /// listing installed one, read under the same lock: a change since shows as a patch from
     /// that position on.
@@ -2909,6 +3141,39 @@ impl NodeBlock {
         Ok(*node)
     }
 
+    /// The first slot from `start`, below the block's node count and not discarded, as every
+    /// freed slot is, whose name the store rules refuse ([`is_storable_node_name`]), or that names
+    /// bytes outside the name table. Copies no name. Reads the block's name table, which must be
+    /// loaded.
+    pub fn first_refused_name(&self, start: usize) -> Option<RefusedSlot> {
+        #[cfg(feature = "state-hooks")]
+        let _order = self.lock_order();
+        let guard = self.read_data();
+        let count = (guard.data.node_count as usize).min(BLOCK_NODE_COUNT);
+        (start..count).find_map(|index| {
+            let node = &guard.data.node[index];
+            if node.flags & NodeFlags::Discarded.bits() != 0 {
+                return None;
+            }
+            match Self::name_bytes(&guard, node) {
+                Ok(bytes) if is_storable_node_name(bytes) => None,
+                Ok(bytes) => Some(RefusedSlot::Named {
+                    slot: index,
+                    name: hash::hash_slice(bytes),
+                }),
+                Err(_outside) => Some(RefusedSlot::Unreadable(index)),
+            }
+        })
+    }
+
+    /// Whether slot `index` holds a node in use whose name's bytes hash to `name`.
+    pub fn holds_name_hashed(&self, index: usize, name: Hash) -> bool {
+        let reader = self.read();
+        reader.is_node_in_use(index)
+            && Self::name_bytes(&reader.lock, reader.node(index))
+                .is_ok_and(|bytes| hash::hash_slice(bytes) == name)
+    }
+
     /// The bytes of the name `node` stores in the name table of `data`, unchecked against the
     /// name rules.
     #[inline]
@@ -2934,7 +3199,7 @@ impl NodeBlock {
     /// The returned `NodeNameLock` keeps the `RwLock` read guard alive for its lifetime.
     /// Callers must drop the returned value before calling `write()` on the same block,
     /// or the write lock acquisition will deadlock.
-    pub fn node_name_ref(&self, node_index: usize) -> Result<NodeNameLock, NodeNameError> {
+    pub fn node_name_ref(&self, node: NodeID) -> Result<NodeNameLock, NodeNameError> {
         let guard = self.read_arc_guard();
         #[cfg(feature = "state-hooks")]
         let guard = (
@@ -2942,31 +3207,31 @@ impl NodeBlock {
                 .owned_hold(crate::state::node::hooks::Mode::Read, false),
             guard,
         );
-        Self::name_lock(guard, node_index)
+        Self::name_lock(guard, node)
     }
 
     /// A copy of a node and its name, both read under one read lock, which the name keeps
     /// held; see [`Self::node_name_ref`].
     pub fn node_and_name_ref(
         &self,
-        node_index: usize,
+        node_id: NodeID,
     ) -> (Node, Result<NodeNameLock, NodeNameError>) {
         let guard = self.read_arc_guard();
-        let node = guard.data.node[node_index];
+        let node = guard.data.node[Node::index(node_id)];
         #[cfg(feature = "state-hooks")]
         let guard = (
             self.hooks
                 .owned_hold(crate::state::node::hooks::Mode::Read, false),
             guard,
         );
-        (node, Self::name_lock(guard, node_index))
+        (node, Self::name_lock(guard, node_id))
     }
 
     /// Runs `read` on a node and its name under one read lock, a borrowed guard that takes no
     /// reference count and that `read`, being sync, cannot hold across an await.
     pub fn read_node_and_name<R>(
         &self,
-        node_index: usize,
+        node_id: NodeID,
         read: impl FnOnce(&Node, Result<&str, NodeNameError>) -> R,
     ) -> R {
         #[cfg(feature = "state-hooks")]
@@ -2975,16 +3240,16 @@ impl NodeBlock {
         let guard = &reader.lock;
         #[cfg(not(feature = "state-hooks"))]
         let guard = &self.read_guard();
-        let node = &guard.data.node[node_index];
-        read(node, Self::name_in(guard, node))
+        let node = &guard.data.node[Node::index(node_id)];
+        read(node, Self::name_in(guard, node, node_id))
     }
 
-    /// Runs `read` on a node and the block's name table under one read guard, a borrowed guard
-    /// that `read`, being sync, cannot hold across an await; the table answers only what `read`
-    /// asks of it.
+    /// Runs `read` on `node_id`'s node and the block's name table under one read guard, a
+    /// borrowed guard that `read`, being sync, cannot hold across an await; the table answers only
+    /// what `read` asks of it.
     pub fn read_node_names<R>(
         &self,
-        node_index: usize,
+        node_id: NodeID,
         read: impl FnOnce(&Node, NodeNames<'_>) -> R,
     ) -> R {
         #[cfg(feature = "state-hooks")]
@@ -2993,21 +3258,31 @@ impl NodeBlock {
         let guard = &reader.lock;
         #[cfg(not(feature = "state-hooks"))]
         let guard = &self.read_guard();
-        read(&guard.data.node[node_index], NodeNames { runtime: guard })
+        read(
+            &guard.data.node[Node::index(node_id)],
+            NodeNames {
+                runtime: guard,
+                node_id,
+            },
+        )
     }
 
-    /// `node`'s name in `runtime`'s name table, checked as [`Self::name_lock`] checks it.
+    /// The name of `node`, the record of `node_id`, in `runtime`'s name table, refused as an
+    /// invalid argument where it lies outside the name table, is not UTF-8 or breaks the read
+    /// rules ([`validate_read_node_name`]).
     fn name_in<'a>(
         runtime: &'a NodeBlockRuntimeData,
         node: &Node,
+        node_id: NodeID,
     ) -> Result<&'a str, NodeNameError> {
-        let name = std::str::from_utf8(Self::name_bytes(runtime, node)?).internal("Node name")?;
-        validate_node_name(name)?;
+        let bytes = Self::name_bytes(runtime, node)?;
+        let name =
+            std::str::from_utf8(bytes).map_err(|_not_utf8| NameRule::NotUtf8.error(bytes))?;
+        validate_read_node_name(name, node_id)?;
         Ok(name)
     }
 
-    /// The name of the node at `node_index`, read from the name table `guard` holds, which the
-    /// name keeps held.
+    /// The name of `node`, read from the name table `guard` holds, which the name keeps held.
     fn name_lock(
         #[cfg(feature = "state-hooks")] (hold, guard): (
             probe::OwnedHold,
@@ -3017,9 +3292,10 @@ impl NodeBlock {
             parking_lot::RawRwLock,
             NodeBlockRuntimeData,
         >,
-        node_index: usize,
+        node: NodeID,
     ) -> Result<NodeNameLock, NodeNameError> {
-        let name = Self::name_in(&guard, &guard.data.node[node_index]).map(std::ptr::from_ref);
+        let name = Self::name_in(&guard, &guard.data.node[Node::index(node)], node)
+            .map(std::ptr::from_ref);
         match name {
             Ok(name) => Ok(NodeNameLock {
                 name,
@@ -3038,11 +3314,10 @@ impl NodeBlock {
     }
 
     /// [`Self::node_name_ref`], answering `None` for a node whose name the read path refuses,
-    /// logged as the node being skipped under `node_id`.
+    /// logged as the node being skipped.
     ///
     /// A walk that lists or materializes content stands on this, so a name no node may carry
-    /// reaches neither disk nor a listing, and the walk carries on past the node. A name that
-    /// cannot be read at all is still an error.
+    /// reaches neither disk nor a listing, and the walk carries on past the node.
     ///
     /// As with [`Self::node_name_ref`], the returned `NodeNameLock` holds a read lock on the
     /// block data for its lifetime. Callers must drop it before calling `write()` on the same
@@ -3050,17 +3325,9 @@ impl NodeBlock {
     /// `None`.
     pub fn node_name_ref_or_skip(
         &self,
-        node_index: usize,
         node_id: NodeID,
     ) -> Result<Option<NodeNameLock>, NodeNameError> {
-        match self.node_name_ref(node_index) {
-            Ok(name) => Ok(Some(name)),
-            Err(err) if err.is_invalid_arguments() => {
-                lore_warn!("Skipping node {node_id} with invalid name: {err}");
-                Ok(None)
-            }
-            Err(err) => Err(err),
-        }
+        skip_refused_name(self.node_name_ref(node_id), node_id)
     }
 
     /// The address of the block's name table fragment, for prefetching it in bulk.
@@ -3118,57 +3385,43 @@ impl NodeBlock {
         self.name_deserialized.load(Ordering::Relaxed)
     }
 
-    /// Reads the node block at `address`, falling back to the older block formats when it does not
-    /// read as the current one. The fallback is boxed, as only older repositories and failed reads
-    /// take it.
-    pub async fn deserialize(
+    /// Reads the node block at `address` ([`read_stored_node_block`]), converting a block of an
+    /// older format to the current one.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    pub fn deserialize(
         repository: Arc<RepositoryContext>,
         state: &State,
         address: Address,
-    ) -> Result<Arc<NodeBlock>, StateError> {
-        // Normal path, expect latest data format version
-        if let Ok(block_data) =
-            NodeBlockData::read_box_from_immutable(repository.clone(), address, true).await
-        {
-            if block_data.version > NodeBlockFormat::Nametable as u32 {
-                return Err(StateError::internal(format!(
-                    "New revision state node block format encountered, please update your urc client: version {}",
-                    block_data.version
-                )));
+    ) -> impl Future<Output = Result<Arc<NodeBlock>, StateError>> + Send + '_ {
+        async move {
+            let stored = read_stored_node_block(repository.clone(), address)
+                .await
+                .forward::<StateError>("Deserialize node block failed")?;
+            match stored {
+                StoredNodeBlock::Current(block_data) => {
+                    if block_data.version > NodeBlockFormat::Nametable as u32 {
+                        return Err(StateError::internal(format!(
+                            "New revision state node block format encountered, please update your urc client: version {}",
+                            block_data.version
+                        )));
+                    }
+                    Ok(NodeBlock::new(block_data))
+                }
+                StoredNodeBlock::V2(block_data_v2) => {
+                    lore_debug!("Converting v2 block data format when deserializing block");
+                    let block_data = Self::convert_block_v2(repository, block_data_v2)?;
+                    Ok(NodeBlock::new(block_data))
+                }
+                StoredNodeBlock::V0(block_data_v0) => {
+                    lore_trace!("Converting v0 block data format when deserializing block");
+                    let (block_data, name) =
+                        Self::convert_block_v0(repository, state, block_data_v0).await?;
+                    Ok(NodeBlock::new_with_name(block_data, name))
+                }
             }
-            Ok(NodeBlock::new(block_data))
-        } else {
-            Box::pin(Self::deserialize_other_version(repository, state, address)).await
         }
-    }
-
-    pub async fn deserialize_other_version(
-        repository: Arc<RepositoryContext>,
-        state: &State,
-        address: Address,
-    ) -> Result<Arc<NodeBlock>, StateError> {
-        // Try load old data format
-        if let Ok(block_data_v0) =
-            NodeBlockDataV0::read_box_from_immutable(repository.clone(), address, true).await
-        {
-            lore_trace!("Converting v0 block data format when deserializing block");
-            let (block_data, name) =
-                Self::convert_block_v0(repository.clone(), state, block_data_v0).await?;
-
-            return Ok(NodeBlock::new_with_name(block_data, name));
-        };
-
-        let block_data_v2 =
-            match NodeBlockDataV2::read_box_from_immutable(repository.clone(), address, true).await
-            {
-                Ok(data) => Ok(data),
-                Err(err) => Err(err).forward::<StateError>("Deserialize node block failed"),
-            }?;
-
-        lore_debug!("Converting v2 block data format when deserializing block");
-        let block_data = Self::convert_block_v2(repository.clone(), block_data_v2)?;
-
-        Ok(NodeBlock::new(block_data))
     }
 
     pub async fn convert_block_v0(
@@ -3408,7 +3661,7 @@ impl NodeBlockWriter<'_> {
     }
 
     /// The bytes of the name of the node at `node_index`, read through this guard: a holder of
-    /// the block's write lock never takes a [`NodeNameLock`] on it, which would deadlock (C13).
+    /// the block's write lock never takes a [`NodeNameLock`] on it, which would deadlock.
     /// Unvalidated, for a comparison; `None` where the name table does not hold them, as when
     /// it is not loaded.
     pub(crate) fn node_name_bytes(&self, node_index: usize) -> Option<&[u8]> {
@@ -3442,7 +3695,7 @@ impl NodeBlockWriter<'_> {
     }
 
     /// Flags the block for the next sweep: a slot in it turned detached, or was taken and is in
-    /// flight until its publish (C15).
+    /// flight until its publish.
     #[inline]
     pub fn mark_unswept(&mut self) {
         self.lock.unswept = true;
@@ -3595,10 +3848,8 @@ impl NodeBlockWriter<'_> {
     /// `(prev_offset, prev_length)` when the new name fits in it, and return the
     /// slot the name now occupies.
     ///
-    /// The name is validated first, by the same rules
-    /// `validate_node_name` applies when reading one back plus a
-    /// [`MAX_NODE_NAME_LEN`] bound, so no writer can store a name the read path
-    /// will later refuse — such a node is invisible to a listing and errors from
+    /// The name is validated first by [`validate_node_name_for_store`], so no writer can store a
+    /// name the read path will later refuse — such a node is invisible to a listing and errors from
     /// a per-node read.
     ///
     /// The block's name table is loaded, as
@@ -3617,16 +3868,17 @@ impl NodeBlockWriter<'_> {
             "a name stored in a block whose name table is not loaded"
         );
         validate_node_name_for_store(name)?;
-        self.node_name_store_unchecked(name, prev_offset, prev_length)
+        self.node_name_store_unchecked(name.as_bytes(), prev_offset, prev_length)
     }
 
-    /// [`Self::node_name_store`] without the name rules. Only a test has a use for it: a
-    /// name table written before a rule existed can hold a name the rule refuses, and the
-    /// read path has to be shown refusing or skipping such a node.
+    /// [`Self::node_name_store`] without the name rules, of the bytes `name`, UTF-8 or not. Only
+    /// a test has a use for it: a name table written before a rule existed, or by a client that
+    /// skips them, can hold a name the rules refuse, and the read path and a push have to be
+    /// shown refusing or skipping such a node.
     #[lore_macro::test_pub]
     fn node_name_store_unchecked(
         &mut self,
-        name: &str,
+        name: &[u8],
         prev_offset: u32,
         prev_length: u32,
     ) -> Result<(u32, u32), NodeNameError> {
@@ -3649,7 +3901,7 @@ impl NodeBlockWriter<'_> {
             Ok((prev_offset as u32, name.len() as u32))
         } else if self.lock.name_appends(name.len()) {
             let offset = self.lock.name.len() as u32;
-            self.lock.name.extend_from_slice(name.as_bytes());
+            self.lock.name.extend_from_slice(name);
             self.lock.data.flags |= NodeBlockFlags::RepackNametable;
             Ok((offset, name.len() as u32))
         } else {
@@ -3664,15 +3916,24 @@ impl NodeBlockWriter<'_> {
     }
 }
 
-/// A block's name table, read under the guard of [`NodeBlock::read_node_names`].
+/// A block's name table, read under the guard of [`NodeBlock::read_node_names`] for the node
+/// `node_id`.
 pub struct NodeNames<'a> {
     runtime: &'a NodeBlockRuntimeData,
+    node_id: NodeID,
 }
 
 impl NodeNames<'_> {
-    /// `node`'s name, checked as [`NodeBlock::read_node_and_name`] checks it.
-    pub fn name_of(&self, node: &Node) -> Result<&str, NodeNameError> {
-        NodeBlock::name_in(self.runtime, node)
+    /// The name of the node read, checked as [`NodeBlock::read_node_and_name`] checks it.
+    pub fn name_of(&self) -> Result<&str, NodeNameError> {
+        let node = &self.runtime.data.node[Node::index(self.node_id)];
+        NodeBlock::name_in(self.runtime, node, self.node_id)
+    }
+
+    /// The bytes of `node`'s name, unchecked against the name rules; `None` where they lie outside
+    /// the name table.
+    pub fn bytes_of(&self, node: &Node) -> Option<&[u8]> {
+        NodeBlock::name_bytes(self.runtime, node).ok()
     }
 
     /// Whether a name of `length` bytes stores for `node` as
@@ -3682,6 +3943,48 @@ impl NodeNames<'_> {
         self.runtime
             .name_slot_fits(node.name_offset as usize, node.name_length as usize, length)
             || self.runtime.name_appends(length)
+    }
+}
+
+/// The name `read` answered for the node `node_id`, or `None` where the read path refuses the
+/// name, logged as the node being skipped. Called once the block's guard is released, so the
+/// warning is logged without it, as [`NodeBlock::node_name_ref_or_skip`] logs it.
+pub(crate) fn skip_refused_name<T>(
+    read: Result<T, NodeNameError>,
+    node_id: NodeID,
+) -> Result<Option<T>, NodeNameError> {
+    match read {
+        Ok(name) => Ok(Some(name)),
+        Err(err) if err.is_invalid_arguments() => {
+            #[cfg(feature = "test-util")]
+            skipped_names::record(node_id);
+            lore_warn!("Skipping node {node_id} with invalid name: {err}");
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// A test point: passes the node of each name [`skip_refused_name`] skips, as it logs the warning,
+/// to the function a test set. Built only for tests.
+#[cfg(feature = "test-util")]
+pub mod skipped_names {
+    use std::sync::Mutex;
+
+    use super::NodeID;
+
+    static WATCHER: Mutex<Option<fn(NodeID)>> = Mutex::new(None);
+
+    /// Sets the function each skipped name's node is passed to, or none.
+    pub fn watch(watcher: Option<fn(NodeID)>) {
+        *WATCHER.lock().expect("the watcher") = watcher;
+    }
+
+    /// Passes `node_id` to the function set, if any.
+    pub(super) fn record(node_id: NodeID) {
+        if let Some(watcher) = *WATCHER.lock().expect("the watcher") {
+            watcher(node_id);
+        }
     }
 }
 
@@ -4202,6 +4505,11 @@ mod test_util {
             self.registered.load(Ordering::Acquire)
         }
 
+        /// Whether a guard of the block's data is held, to read or to write. For tests.
+        pub fn is_locked_for_tests(&self) -> bool {
+            self.data.is_locked()
+        }
+
         /// A read lock that can be held across an await. See [`NodeBlockOwnedReader`].
         pub fn read_owned(&self) -> NodeBlockOwnedReader {
             let lock = self.read_arc_guard();
@@ -4224,12 +4532,12 @@ mod test_util {
             self.write()
         }
 
-        /// The name of the node at `node_index`, copied out, as the read path checks it.
-        pub fn node_name_clone(&self, node_index: usize) -> Result<String, NodeNameError> {
+        /// The name of `node`, copied out, as the read path checks it.
+        pub fn node_name_clone(&self, node: NodeID) -> Result<String, NodeNameError> {
             #[cfg(feature = "state-hooks")]
             let _order = self.lock_order();
             let guard = self.read_data();
-            Self::name_in(&guard, &guard.data.node[node_index]).map(str::to_string)
+            Self::name_in(&guard, &guard.data.node[Node::index(node)], node).map(str::to_string)
         }
 
         /// The name table's load, for tests that load it directly.
@@ -4262,8 +4570,9 @@ mod test_util {
     impl NodeBlockWriter<'_> {
         /// Rewrites the name table, where a name appended to it flagged a repack, with the names of
         /// every slot but the free ones, those on the block's free list. A Discarded slot off the
-        /// list keeps its name: a detached record keeps it for its life (C3), and a slot an attach
-        /// holds is Discarded from its grab to its publish (H8), its name already stored.
+        /// list keeps its name: a detached record keeps it for its life (the contract's Slots), and
+        /// a slot an attach holds is Discarded from its grab to its publish, its name already
+        /// stored.
         pub fn node_name_repack(&mut self) {
             if self.lock.wants_repack() {
                 self.lock.repack_names();

@@ -18,6 +18,7 @@ use crate::FragmentReference;
 use crate::Partition;
 use crate::TypedBytes;
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::errors::Disconnected;
 use crate::errors::Maintenance;
 use crate::errors::NoRemote;
@@ -28,6 +29,7 @@ use crate::errors::NotSupported;
 use crate::errors::Oversized;
 use crate::errors::PayloadNotFound;
 use crate::errors::SlowDown;
+use crate::local::immutable_store::BackgroundFlushHold;
 use crate::local::store_lock::StoreGuard;
 use crate::store_types::PayloadRead;
 use crate::store_types::StoreGetData;
@@ -38,6 +40,7 @@ use crate::store_types::StoreObliterateStats;
 #[error_set(clone)]
 pub enum StoreError {
     AddressNotFound,
+    Cancelled,
     PayloadNotFound,
     SlowDown,
     Oversized,
@@ -360,11 +363,16 @@ fn refuse_inconsistency(fragment: &Fragment) -> Result<(), StoreError> {
 /// Checks:
 /// - `size_payload` is a non-zero multiple of `size_of::<FragmentReference>()`
 /// - Payload buffer length matches `size_payload`
-/// - At least two references are present
+/// - At least two references are present, or one that is a hole
 /// - `offset_content` is strictly increasing
 /// - `first_offset + size_content` does not overflow u64
 /// - `last_offset` is strictly inside the content window
 ///   `[first_offset, first_offset + size_content)`
+/// - No hole follows a hole, and in a list holding a hole, which is a list of leaves, every other
+///   reference spans at most [`FRAGMENT_SIZE_THRESHOLD`](crate::FRAGMENT_SIZE_THRESHOLD)
+///
+/// A hole is a reference with the zero hash: it names no fragment, and stands for a range holding
+/// no data, from its offset to the next reference's, which reads as zeros.
 pub fn validate_fragment_list(
     fragment: &Fragment,
     payload: &bytes::Bytes,
@@ -391,24 +399,15 @@ pub fn validate_fragment_list(
     let aligned = payload.clone().to_aligned::<FragmentReference>();
     let references = aligned.as_type_slice::<FragmentReference>();
 
-    if references.len() < 2 {
+    let one_hole = references.len() == 1 && references[0].is_hole();
+    if references.len() < 2 && !one_hole {
         return Err(StoreError::internal(format!(
             "fragmented fragment has fewer than 2 references ({})",
             references.len()
         )));
     }
 
-    for i in 1..references.len() {
-        if references[i].offset_content <= references[i - 1].offset_content {
-            return Err(StoreError::internal(format!(
-                "fragmented fragment offsets are not strictly increasing at index {i}"
-            )));
-        }
-    }
-
     let first = references[0].offset_content;
-    let last = references[references.len() - 1].offset_content;
-
     let content_end = first.checked_add(fragment.size_content).ok_or_else(|| {
         StoreError::internal(format!(
             "fragmented fragment first offset {first} + size_content {} overflows u64",
@@ -416,9 +415,50 @@ pub fn validate_fragment_list(
         ))
     })?;
 
-    if last >= content_end {
+    let fragment_size = crate::FRAGMENT_SIZE_THRESHOLD as u64;
+    let mut holes = references[0].is_hole();
+    let mut first_oversized = None;
+    for i in 1..references.len() {
+        let (previous, reference) = (&references[i - 1], &references[i]);
+        if reference.offset_content <= previous.offset_content {
+            return Err(StoreError::internal(format!(
+                "fragmented fragment offsets are not strictly increasing at index {i}"
+            )));
+        }
+        if reference.is_hole() {
+            if previous.is_hole() {
+                return Err(StoreError::internal(format!(
+                    "fragmented fragment holds a hole following a hole at index {i}"
+                )));
+            }
+            holes = true;
+        }
+        if first_oversized.is_none()
+            && !previous.is_hole()
+            && reference.offset_content - previous.offset_content > fragment_size
+        {
+            first_oversized = Some(i - 1);
+        }
+    }
+
+    let last_index = references.len() - 1;
+    let last = references[last_index];
+    if last.offset_content >= content_end {
         return Err(StoreError::internal(format!(
-            "fragmented fragment last offset {last} is outside content window [{first}, {content_end})"
+            "fragmented fragment last offset {} is outside content window [{first}, {content_end})",
+            last.offset_content
+        )));
+    }
+    if first_oversized.is_none()
+        && !last.is_hole()
+        && content_end - last.offset_content > fragment_size
+    {
+        first_oversized = Some(last_index);
+    }
+
+    if holes && let Some(i) = first_oversized {
+        return Err(StoreError::internal(format!(
+            "fragmented fragment with holes has a reference at index {i} larger than a fragment"
         )));
     }
 
@@ -527,6 +567,13 @@ pub trait ImmutableStore: Any + Send + Sync {
     /// Taken by an operation for work it spawns to outlive it: see [`claim_for_task`]. A wrapper
     /// delegates it as it delegates [`Self::hold_for_command`].
     fn try_join_claim(&self) -> Option<StoreGuard> {
+        None
+    }
+
+    /// Holds back this store's background index writes until the hold drops, see
+    /// [`BackgroundFlushHold`]: `None` for a store with nothing on disk to write. A wrapper
+    /// delegates it as it delegates [`Self::try_join_claim`].
+    fn hold_background_flush(self: Arc<Self>) -> Option<BackgroundFlushHold> {
         None
     }
 
@@ -743,6 +790,7 @@ pub trait ImmutableStore: Any + Send + Sync {
     /// Evict fragments from the store until the given max capacity is reached.
     /// When `sync_data` is true, data is synced to the storage media (fsync).
     /// `sink`, when present, receives eviction lifecycle and per-bucket progress.
+    /// Fails with `Cancelled` where the cancel of the call it runs for stopped it before its end.
     async fn evict(
         self: Arc<Self>,
         max_capacity: usize,
@@ -754,6 +802,8 @@ pub trait ImmutableStore: Any + Send + Sync {
     /// resume point to denote it has completed a step.
     /// When `sync_data` is true, data is synced to the storage media (fsync).
     /// `sink`, when present, receives compaction lifecycle and per-group progress.
+    /// Fails with `Cancelled` where the cancel of the call it runs for stopped it before its end,
+    /// and with another failure of the step in its place.
     async fn compact(
         self: Arc<Self>,
         max_size: usize,
@@ -761,6 +811,31 @@ pub trait ImmutableStore: Any + Send + Sync {
         sync_data: bool,
         sink: Option<crate::gc_event::GcEventSinkRef>,
     ) -> Result<Option<usize>, StoreError>;
+
+    /// Evict as [`Self::evict`] does, waiting for a store that other work has in use rather than
+    /// leaving it to a later pass, until the call is cancelled or [`Self::stop_gc`] is called. The
+    /// default evicts as [`Self::evict`] does.
+    async fn evict_waiting_for_store(
+        self: Arc<Self>,
+        max_capacity: usize,
+        sync_data: bool,
+        sink: Option<crate::gc_event::GcEventSinkRef>,
+    ) -> Result<usize, StoreError> {
+        self.evict(max_capacity, sync_data, sink).await
+    }
+
+    /// Compact as [`Self::compact`] does, waiting for a store that other work has in use rather
+    /// than leaving it to a later pass, until the call is cancelled or [`Self::stop_gc`] is
+    /// called. The default compacts as [`Self::compact`] does.
+    async fn compact_waiting_for_store(
+        self: Arc<Self>,
+        max_size: usize,
+        at: Option<usize>,
+        sync_data: bool,
+        sink: Option<crate::gc_event::GcEventSinkRef>,
+    ) -> Result<Option<usize>, StoreError> {
+        self.compact(max_size, at, sync_data, sink).await
+    }
 
     /// Return the current resume point for compaction
     async fn compact_resume_at(self: Arc<Self>) -> Option<usize>;
@@ -778,6 +853,11 @@ pub trait ImmutableStore: Any + Send + Sync {
     /// need no implementation.
     async fn stop_gc(self: Arc<Self>, terminate: bool) {
         let _ = terminate;
+    }
+
+    /// The GC limits and load totals of a store with background GC, `None` for one without.
+    fn gc_counters(&self) -> Option<Arc<crate::maintenance::GcCounters>> {
+        None
     }
 
     /// Get maximum supported query batch size, if any

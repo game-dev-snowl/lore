@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashSet;
+use std::pin::Pin;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
@@ -19,11 +22,12 @@ use super::RepositoryContext;
 use super::RepositoryWriteToken;
 use crate::MAX_CONCURRENT_TREE_TASKS;
 use crate::branch;
+use crate::change;
 use crate::change::FileAction;
 use crate::change::NodeChange;
+use crate::change::NodeChangeState;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
 use crate::file::stage::LayerRoute;
 use crate::file::stage::classify_stage_path;
 use crate::filter::FilterMode;
@@ -32,9 +36,9 @@ use crate::find;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FilesystemDiffTree;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation_if;
-use crate::interface::LoreError;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::with_read_operation;
+use crate::immutable;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreNodeType;
 use crate::interface::LoreString;
@@ -42,6 +46,9 @@ use crate::layer;
 use crate::link::LinkedStagedContent;
 use crate::link::LinkedState;
 use crate::link::settle_linked_staged_state;
+use crate::link::shares_mounted_node;
+use crate::link::sharing_mounts;
+use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
@@ -51,12 +58,17 @@ use crate::lore_drain_tasks;
 use crate::lore_limit_drain_tasks;
 use crate::lore_trace;
 use crate::metadata::Metadata;
+use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
 use crate::node::ROOT_NODE;
 use crate::path::emit_path_ignore;
+use crate::runtime::CancellationCheck;
 use crate::state;
 use crate::state::Clear;
+use crate::state::HeldNode;
+use crate::state::LinkReference;
+use crate::state::NodeMapping;
 use crate::state::State;
 use crate::util::fan_out;
 use crate::util::path::RelativePath;
@@ -65,7 +77,9 @@ use crate::util::serde::u8_as_bool;
 /// Revision status of a repository, describing the current, local, and remote
 /// positions of the active branch.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Debug, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Serialize, Debug, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryStatusRevisionEventData {
     /// Repository identifier
@@ -102,6 +116,10 @@ pub struct LoreRepositoryStatusRevisionEventData {
     pub remote_authorized: u8,
     /// Branch exists on the remote and the query returned a latest revisoin (possibly zero if branch does not exist on remote)
     pub remote_branch_exist: u8,
+    /// No valid login reached the remote: none is stored for its server, it expired and could not
+    /// be refreshed, or the remote rejected the token presented. Set where `remote_available` is
+    /// zero too, since a login refused at the connect leaves the remote unreachable.
+    pub remote_unauthenticated: u8,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -125,6 +143,7 @@ impl LoreRepositoryStatusRevisionEventData {
         remote_available: bool,
         remote_authorized: bool,
         remote_branch_exist: bool,
+        remote_unauthenticated: bool,
     ) -> Self {
         LoreRepositoryStatusRevisionEventData {
             repository,
@@ -144,13 +163,16 @@ impl LoreRepositoryStatusRevisionEventData {
             remote_available: remote_available.into(),
             remote_authorized: remote_authorized.into(),
             remote_branch_exist: remote_branch_exist.into(),
+            remote_unauthenticated: remote_unauthenticated.into(),
         }
     }
 }
 
 /// Status of a single file or node reported by a repository status operation.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Debug, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Serialize, Debug, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryStatusFileEventData {
     /// Path of the file, relative to the root of the working tree.
@@ -201,21 +223,39 @@ impl LoreRepositoryStatusFileEventData {
         } else {
             change.from.flags
         };
-        let node_type = node_type.node_type();
         LoreRepositoryStatusFileEventData {
-            path: LoreString::from(change.path()),
-            size,
-            action: LoreFileAction::from(change.action),
-            r#type: node_type,
-            flag_dirty: change.flags.is_dirty().into(),
-            flag_staged: change.flags.is_stage().into(),
-            flag_merged: change.flags.is_merge().into(),
-            flag_conflict: change.flags.is_conflict().into(),
-            flag_conflict_unresolved: change.flags.is_conflict_unresolved().into(),
-            flag_conflict_automerged: change.flags.is_conflict_automerged().into(),
-            flag_conflict_mine: change.flags.is_conflict_mine().into(),
-            flag_conflict_theirs: change.flags.is_conflict_theirs().into(),
             from_path: change.move_source().map(|path| path.as_str()).into(),
+            ..Self::new(
+                change.path().as_str(),
+                size,
+                change.action,
+                node_type.node_type(),
+                change.flags,
+            )
+        }
+    }
+
+    fn new(
+        path: &str,
+        size: u64,
+        action: FileAction,
+        node_type: LoreNodeType,
+        flags: change::Flags,
+    ) -> Self {
+        LoreRepositoryStatusFileEventData {
+            path: LoreString::from(path),
+            size,
+            action: LoreFileAction::from(action),
+            r#type: node_type,
+            flag_dirty: flags.is_dirty().into(),
+            flag_staged: flags.is_stage().into(),
+            flag_merged: flags.is_merge().into(),
+            flag_conflict: flags.is_conflict().into(),
+            flag_conflict_unresolved: flags.is_conflict_unresolved().into(),
+            flag_conflict_automerged: flags.is_conflict_automerged().into(),
+            flag_conflict_mine: flags.is_conflict_mine().into(),
+            flag_conflict_theirs: flags.is_conflict_theirs().into(),
+            from_path: LoreString::default(),
         }
     }
 
@@ -240,7 +280,9 @@ impl LoreRepositoryStatusFileEventData {
 
 /// Counts of directories and files in the repository tree.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Debug, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Serialize, Debug, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryStatusCountEventData {
     /// Number of directories in the tree, view-filtered (staged state if
@@ -256,7 +298,9 @@ pub struct LoreRepositoryStatusCountEventData {
 /// the changes detected against the filesystem; for `--check-dirty` they are
 /// the nodes that remained dirty after the filesystem verification.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Debug, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Serialize, Debug, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryStatusSummaryEventData {
     /// Number of files added.
@@ -346,6 +390,8 @@ impl StatusSummaryStats {
 
 #[error_set]
 pub enum StatusError {
+    Cancelled,
+    LinkPinsDiverge,
     NodeNotFound,
     LinkNotFound,
     NotFound,
@@ -390,30 +436,6 @@ pub enum StatusError {
     SharedStoreNotFound,
     TokenNotFound,
     MissingIdentity,
-}
-
-impl EventError for StatusError {
-    fn translated(&self) -> LoreError {
-        match self {
-            StatusError::Disconnected(_) => LoreError::Connection,
-            StatusError::SlowDown(_) => LoreError::SlowDown,
-            StatusError::Oversized(_) => LoreError::Oversized,
-            StatusError::FileNotFound(_) => LoreError::FileNotFound,
-            StatusError::NotFound(_)
-            | StatusError::LayerNotFound(_)
-            | StatusError::RevisionNotFound(_) => LoreError::NotFound,
-            StatusError::AddressNotFound(_) => LoreError::AddressNotFound,
-            StatusError::PayloadNotFound(_) => LoreError::PayloadNotFound,
-            StatusError::InvalidArguments(_) | StatusError::InvalidPath(_) => {
-                LoreError::InvalidArguments
-            }
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -464,9 +486,7 @@ async fn file_size_from_node_change_id(change: &NodeChange) -> Result<u64, Statu
     } else {
         let size = change
             .to
-            .mapping
-            .state
-            .node(change.to.mapping.repository.clone(), change.to.mapping.node)
+            .get_node()
             .await
             .forward::<StatusError>("accessing node path")?
             .size;
@@ -482,7 +502,7 @@ async fn file_size_from_node_change_id(change: &NodeChange) -> Result<u64, Statu
 /// as absent — deleted, or vanished under a concurrent `branch switch` between the
 /// walk and here — is size 0, matching a delete.
 async fn file_size_from_node_change_path(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     _repository: &Arc<RepositoryContext>,
     change: &NodeChange,
 ) -> Result<u64, StatusError> {
@@ -510,6 +530,9 @@ pub(crate) struct ScanReport {
     /// Whether a deleted directory is reported as one entry, as a plain status reports the marks
     /// a scan left, rather than with every entry below it, as `--scan` reports them.
     whole_deleted_directories: bool,
+    /// The revision the tree is staged on, where the report covers the whole tree, which a
+    /// directory marked dirty as moved is reported as moved from ([`directory_move`]).
+    moves_from: Option<Arc<State>>,
 }
 
 /// Reports every change a path's scan finds, answering with how many were reported and the first
@@ -526,7 +549,7 @@ pub(crate) struct ScanReport {
 /// reserved beside the change while it is reported.
 #[lore_macro::test_pub]
 async fn report_scan_changes(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: &Arc<RepositoryContext>,
     report: &ScanReport,
     changes: &mut state::ChangeStream<state::FilesystemDiffStats>,
@@ -551,8 +574,20 @@ async fn report_scan_changes(
             }
         }
         reported += 1;
-        if let Err(err) = report_scan_change(operation, repository, &report.summary, &change).await
-        {
+        let result = match report.moves_from.as_ref() {
+            Some(current) if adds_a_dirty_moved_directory(&change) => {
+                Box::pin(report_scan_directory_move(
+                    operation,
+                    repository,
+                    &report.summary,
+                    current,
+                    &change,
+                ))
+                .await
+            }
+            _ => report_scan_change(operation, repository, &report.summary, &change).await,
+        };
+        if let Err(err) = result {
             failure.get_or_insert(err);
         }
     }
@@ -564,7 +599,7 @@ async fn report_scan_changes(
 /// the walk itself.
 #[lore_macro::test_pub]
 async fn report_scan_change(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: &Arc<RepositoryContext>,
     summary: &StatusSummaryStats,
     change: &NodeChange,
@@ -580,6 +615,79 @@ async fn report_scan_change(
     ))
     .send();
     Ok(())
+}
+
+/// [`report_scan_change`] of `change`, an add of a directory marked dirty as moved, as the move
+/// from the path `current` holds it at ([`directory_move`]), or as it is where `current` holds it
+/// nowhere else. Boxed by its caller, which takes it only for such a change.
+async fn report_scan_directory_move(
+    operation: &InstanceReadOperation,
+    repository: &Arc<RepositoryContext>,
+    summary: &StatusSummaryStats,
+    current: &Arc<State>,
+    change: &NodeChange,
+) -> Result<(), StatusError> {
+    let moved = directory_move(repository, current, change).await?;
+    report_scan_change(
+        operation,
+        repository,
+        summary,
+        moved.as_ref().unwrap_or(change),
+    )
+    .await
+}
+
+/// Whether `change` adds a directory that is marked dirty as moved and not staged, which
+/// [`directory_move`] reports as the move it is: the diff pairs a move by its file's identity,
+/// which a directory lacks.
+fn adds_a_dirty_moved_directory(change: &NodeChange) -> bool {
+    let flags = change.to.flags;
+    change.action == FileAction::Add
+        && flags.is_directory()
+        && flags.contains(NodeFlags::DirtyMove)
+        && !flags.contains(NodeFlags::Staged)
+}
+
+/// `change`, which adds a directory marked dirty as moved ([`adds_a_dirty_moved_directory`]), as
+/// the move from the path `current`, the revision the tree is staged on, holds the directory at.
+/// `None` where `current` holds no directory of that node in `repository`, or holds it at the
+/// change's own path.
+async fn directory_move(
+    repository: &Arc<RepositoryContext>,
+    current: &Arc<State>,
+    change: &NodeChange,
+) -> Result<Option<NodeChange>, StatusError> {
+    let to = &change.to.mapping;
+    if to.repository.id != repository.id {
+        return Ok(None);
+    }
+    let committed = match current.node(repository.clone(), to.node).await {
+        Ok(committed) => committed,
+        Err(error) if error.is_node_not_found() => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .forward::<StatusError>("Failed to read the committed node of a moved directory");
+        }
+    };
+    if !committed.is_directory() || committed.is_discarded() {
+        return Ok(None);
+    }
+    let source = current
+        .node_path(repository.clone(), to.node)
+        .await
+        .forward::<StatusError>("Failed to read the committed path of a moved directory")?;
+    if source.is_empty() || source.eq_ignore_ascii_case(to.path.as_str()) {
+        return Ok(None);
+    }
+    let mut moved = change.clone();
+    moved.action = FileAction::Move;
+    moved.from = change
+        .from
+        .invalid(RelativePath::new_from_clean_parts(&source, ""));
+    moved.from.mapping.state = current.clone();
+    moved.from.mapping.node = to.node;
+    moved.from.flags = change.to.flags & !NodeFlags::DirtyBits;
+    Ok(Some(moved))
 }
 
 /// Verify whether a dirty file change reflects a real on-disk modification,
@@ -603,7 +711,7 @@ async fn report_scan_change(
 /// What the check settles is written, not only reported: a flag it finds stale is cleared on the
 /// node.
 async fn dirty_change_is_modified(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: &Arc<RepositoryContext>,
     change: &NodeChange,
     summary: &StatusSummaryStats,
@@ -720,8 +828,24 @@ fn reported_by_state_diff(change: &NodeChange, show_scan: bool) -> bool {
 struct StagedDiff {
     summary: Arc<StatusSummaryStats>,
     show_scan: bool,
-    check_dirty: Option<Arc<InstanceOperationImpl>>,
+    check_dirty: Option<Arc<InstanceReadOperation>>,
     cleared_links: Arc<parking_lot::Mutex<Vec<LinkedState>>>,
+    /// As [`ScanReport::moves_from`].
+    moves_from: Option<Arc<State>>,
+    /// Where the staged state holds a merge's link merge state, what the diff needs of it and
+    /// reports of it.
+    merge: Option<Arc<MergeNotes>>,
+}
+
+/// The link rows a merge left unresolved, which the diff's entry for the link carries, and what the
+/// diff reported of the merge's links, for [`report_merged_link_conflicts`].
+#[derive(Default)]
+struct MergeNotes {
+    /// The mounts of the rows, folded to lowercase as paths compare.
+    rows: HashSet<String>,
+    links: parking_lot::Mutex<branch::merge::ReportedLinks>,
+    /// The mounts of the rows the diff reported, folded to lowercase.
+    rows_reported: parking_lot::Mutex<HashSet<String>>,
 }
 
 /// Report every change the diff against the staged state answers for.
@@ -739,8 +863,20 @@ async fn report_staged_changes(
     diff: &StagedDiff,
 ) -> Result<(), StatusError> {
     let summary = diff.summary.as_ref();
+    if let Some(merge) = &diff.merge {
+        merge.links.lock().note(changes);
+    }
     for change in changes {
         if !reported_by_state_diff(change, diff.show_scan) {
+            continue;
+        }
+        if let Some(current) = diff.moves_from.as_ref()
+            && adds_a_dirty_moved_directory(change)
+            && Box::pin(report_staged_directory_move(
+                repository, current, change, summary,
+            ))
+            .await?
+        {
             continue;
         }
 
@@ -765,18 +901,57 @@ async fn report_staged_changes(
             cleared_dirty = true;
         }
 
-        if change.flags.is_dirty() && !cleared_dirty {
-            summary.classify(change);
-        }
-
-        let size = file_size_from_node_change_id(change).await?;
-        let mut data = LoreRepositoryStatusFileEventData::from_node_change(change, size);
-        if cleared_dirty {
-            data.flag_dirty = 0;
+        let mut data = staged_change_event(change, summary, cleared_dirty).await?;
+        if let Some(merge) = &diff.merge
+            && !merge.rows.is_empty()
+            && merge.rows.contains(change.path().as_lowercase_str())
+        {
+            merge
+                .rows_reported
+                .lock()
+                .insert(change.path().as_lowercase_str().to_owned());
+            data.flag_merged = 1;
+            data.flag_conflict = 1;
+            data.flag_conflict_unresolved = 1;
         }
         event::LoreEvent::RepositoryStatusFile(data).send();
     }
     Ok(())
+}
+
+/// Counts `change` into `summary` where it is dirty, unless `cleared_dirty`, and answers its status
+/// file event, without its dirty flag where `cleared_dirty`.
+async fn staged_change_event(
+    change: &NodeChange,
+    summary: &StatusSummaryStats,
+    cleared_dirty: bool,
+) -> Result<LoreRepositoryStatusFileEventData, StatusError> {
+    if change.flags.is_dirty() && !cleared_dirty {
+        summary.classify(change);
+    }
+    let size = file_size_from_node_change_id(change).await?;
+    let mut data = LoreRepositoryStatusFileEventData::from_node_change(change, size);
+    if cleared_dirty {
+        data.flag_dirty = 0;
+    }
+    Ok(data)
+}
+
+/// Reports `change`, an add of a directory marked dirty as moved, as the move from the path
+/// `current` holds it at ([`directory_move`]), and answers whether it did. Boxed by its caller,
+/// which takes it only for such a change.
+async fn report_staged_directory_move(
+    repository: &Arc<RepositoryContext>,
+    current: &Arc<State>,
+    change: &NodeChange,
+    summary: &StatusSummaryStats,
+) -> Result<bool, StatusError> {
+    let Some(moved) = directory_move(repository, current, change).await? else {
+        return Ok(false);
+    };
+    event::LoreEvent::RepositoryStatusFile(staged_change_event(&moved, summary, false).await?)
+        .send();
+    Ok(true)
 }
 
 /// Whether a layer's staged state still holds anything worth pinning: a dirty marker or a staged
@@ -785,32 +960,37 @@ async fn report_staged_changes(
 /// Asked of the drawn subtree rather than the whole state, the same way `layer::list_staged`
 /// counts, because everything outside it belongs to the drawn-from repository and not the layer.
 /// Dirty flags propagate to a node's parents and clearing one propagates the clear back up, so
-/// the source node's children answer for the whole subtree. On any error the answer is "holds
-/// staging": dropping a pin on a question that could not be answered loses staged work.
+/// the source node's children answer for the whole subtree. They are read in the state holding
+/// the source node, a linked one where the source path crosses a link. On any error the answer is
+/// "holds staging": dropping a pin on a question that could not be answered loses staged work.
+#[lore_macro::test_pub]
 async fn layer_holds_staging(layer: &layer::Layer, layer_state: &layer::LayerState) -> bool {
-    let state = &layer_state.state_staged;
-    let repository = &layer_state.repository;
-
-    let Ok(source_node_link) = state
-        .find_node_link(repository.clone(), &layer.source_path)
+    let Ok((source, (repository, state))) = layer_state
+        .state_staged
+        .locate_held_node_below(
+            layer_state.repository.clone(),
+            ROOT_NODE,
+            &layer.source_path,
+        )
         .await
+        .map(HeldNode::into_parts)
     else {
         return true;
     };
-    let source_node = source_node_link.node;
-    if !source_node.is_valid_or_root_node_id() {
+    if !source.is_valid_or_root_node_id() {
         return true;
     }
 
     if state
-        .node_has_dirty_children(repository.clone(), source_node)
+        .node_has_dirty_children(repository.clone(), source)
         .await
         .unwrap_or(true)
     {
         return true;
     }
 
-    state::count_staged_files(repository.clone(), state.clone(), source_node).await > 0
+    let staged = state::count_staged_files(repository, state, source).await;
+    staged.count > 0 || !staged.complete
 }
 
 /// Persist the markers `--check-dirty` cleared in the linked states `pending` names, for the links
@@ -834,12 +1014,14 @@ async fn settle_cleared_links(
         .link_list(repository.clone())
         .await
         .forward::<StatusError>("listing links to settle")?;
-    for link in links {
+    let mut settled = Vec::new();
+    for &link in &links {
         if pending.is_empty() {
             break;
         }
         let node = link.local_node();
-        if !repository.can_read_link(link.repository)
+        if settled.contains(&node)
+            || !repository.can_read_link(link.repository)
             || !state
                 .node(repository.clone(), node)
                 .await
@@ -849,13 +1031,15 @@ async fn settle_cleared_links(
             continue;
         }
 
-        let cleared = pending
-            .iter()
-            .position(|(linked, linked_state)| {
-                linked.id == link.repository && linked_state.revision() == link.signature
-            })
-            .map(|index| pending.swap_remove(index));
+        let cleared = take_cleared(pending, link);
         let is_cleared = cleared.is_some();
+        if is_cleared
+            && shares_mounted_node(repository, state, &links, link, &[link.signature()])
+                .await
+                .forward::<StatusError>("reading a mount to settle")?
+        {
+            continue;
+        }
         let linked = if let Some(linked) = cleared {
             linked
         } else {
@@ -880,20 +1064,45 @@ async fn settle_cleared_links(
         }
 
         let content = LinkedStagedContent::of(linked_state, linked_repository).await;
-        settle_linked_staged_state(
-            state,
-            repository.clone(),
-            node,
-            link.branch,
-            &linked,
-            content,
-            token,
-        )
-        .await
-        .forward::<StatusError>("repinning settled link")?;
+        settled.extend(
+            settle_linked_staged_state(
+                state,
+                repository.clone(),
+                sharing_mounts(linked_state, &[node]),
+                link.branch,
+                &linked,
+                content,
+                token,
+            )
+            .await
+            .forward::<StatusError>("repinning settled link")?,
+        );
         changed = true;
     }
     Ok(changed)
+}
+
+/// The state of `link`'s revision whose markers `--check-dirty` cleared, taken from `pending`. The
+/// mounts of one repository each verify their own copy of the revision they share, so where
+/// several cleared one, none is taken: a copy holds only the clears below its own mount, and
+/// persisting it would drop the others' markers.
+fn take_cleared(pending: &mut Vec<LinkedState>, link: LinkReference) -> Option<LinkedState> {
+    let of_link = |(linked, linked_state): &LinkedState| {
+        linked.id == link.repository() && linked_state.revision() == link.signature()
+    };
+    let mut found = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, cleared)| of_link(cleared))
+        .map(|(index, _)| index);
+    match (found.next(), found.next()) {
+        (Some(index), None) => Some(pending.swap_remove(index)),
+        (Some(_), Some(_)) => {
+            pending.retain(|cleared| !of_link(cleared));
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Compare a repository's own tree against its staged state below `path`, or the whole of it where
@@ -923,10 +1132,11 @@ async fn report_repository_staged_diff(
 /// Compare the subtree a layer draws against its staged state, and report what differs at the
 /// mount it is materialized at.
 async fn report_layer_staged_diff(
-    diff: StagedDiff,
+    mut diff: StagedDiff,
     layer_state: layer::LayerState,
     selection: LayerSelection,
 ) -> Result<(), StatusError> {
+    diff.moves_from = None;
     let changes = state::diff_collect_subtree(
         layer::drawn_subtree_state(
             &layer_state.repository,
@@ -943,6 +1153,7 @@ async fn report_layer_staged_diff(
         )
         .await,
         selection.mount_path.clone(),
+        state::DiffFlags::empty(),
         FilterMode::CHANGES,
     )
     .await
@@ -1052,6 +1263,76 @@ async fn report_staged_diffs(
     Ok(())
 }
 
+/// Report the conflicts in `levels`, a merge's, that the diff against the staged state leaves out,
+/// by what it reported to `diff`: those inside the links it does not enter, as the diff reports a
+/// change, and each link row still unresolved whose link it did not report, at its mount.
+async fn report_merged_link_conflicts(
+    repository: &Arc<RepositoryContext>,
+    levels: Vec<branch::merge::MergedLevel>,
+    diff: &StagedDiff,
+) -> Result<(), StatusError> {
+    let Some(merge) = diff.merge.as_ref() else {
+        return Ok(());
+    };
+    let links = std::mem::take(&mut *merge.links.lock());
+    let levels = branch::merge::merged_link_conflicts(
+        levels,
+        &links,
+        branch::merge::CONFLICTS,
+        |id, node| (id, *node),
+    )
+    .await
+    .forward::<StatusError>("collecting the merge's link conflicts")?;
+    let mut changes = Vec::new();
+    for (level, files) in &levels {
+        changes.extend(
+            files
+                .files
+                .iter()
+                .zip(&files.kept)
+                .map(|(path, (id, node))| {
+                    let to = NodeChangeState::of(
+                        NodeMapping {
+                            repository: level.link_context.clone(),
+                            state: level.merged.clone(),
+                            path: path.clone(),
+                            node: *id,
+                        },
+                        node,
+                    );
+                    NodeChange {
+                        action: if node.is_staged_delete() {
+                            FileAction::Delete
+                        } else {
+                            FileAction::Add
+                        },
+                        flags: state::compute_change_flags(node),
+                        from: to.invalid(path.clone()),
+                        to,
+                    }
+                }),
+        );
+    }
+    report_staged_changes(repository, &changes, diff).await?;
+    let rows_reported = std::mem::take(&mut *merge.rows_reported.lock());
+    for (level, _) in &levels {
+        for row in &level.unresolved {
+            if rows_reported.contains(&row.link_path.to_lowercase()) {
+                continue;
+            }
+            event::LoreEvent::RepositoryStatusFile(LoreRepositoryStatusFileEventData::new(
+                &row.link_path,
+                0,
+                FileAction::Keep,
+                LoreNodeType::Link,
+                change::Flags::Staged | change::Flags::Conflict,
+            ))
+            .send();
+        }
+    }
+    Ok(())
+}
+
 /// Resolve `source_path` to the work needed to count its subtree, labelling
 /// descendant paths under `mount_path` for view filtering. The two differ for
 /// a layer: the node is resolved at the layer's `source_path` while paths are
@@ -1087,22 +1368,20 @@ async fn count_at_path_root(
         ));
     }
 
-    let Ok(link) = state
-        .find_node_link(repository.clone(), source_path.as_str())
+    let Ok(found) = state
+        .locate_node(repository.clone(), source_path.as_str())
         .await
     else {
         return Ok((0, 0, None));
     };
-    if !link.is_valid() {
+    if !found.is_valid() {
         return Ok((0, 0, None));
     }
 
-    let (repository, state) = link
-        .resolve(repository.clone(), state.clone())
-        .await
-        .forward::<StatusError>("resolving count path")?;
+    let (node_id, (repository, state)) =
+        found.held((repository.clone(), state.clone())).into_parts();
     let node = state
-        .node(repository.clone(), link.node)
+        .node(repository.clone(), node_id)
         .await
         .forward::<StatusError>("reading count path node")?;
 
@@ -1135,7 +1414,7 @@ async fn count_at_path_root(
         Some(CountWork {
             state,
             repository,
-            node_id: link.node,
+            node_id,
             path: mount_path.clone(),
             states,
         }),
@@ -1308,35 +1587,6 @@ async fn count_subtrees(roots: Vec<CountWork>) -> Result<(u64, u64), StatusError
     Ok((directories, files))
 }
 
-/// Resolve the remote's latest revision for a branch, degrading to the existing
-/// `NoRemote` state when the remote is unavailable so an unreachable remote never
-/// stalls a local status read; transport connect timeouts bound the wait.
-///
-/// Returns `(latest, authorized, available)`, where `available` reflects
-/// connectivity, not query success — a reachable remote that errors is still available.
-#[lore_macro::test_pub]
-async fn resolve_remote_latest(
-    repository: &Arc<RepositoryContext>,
-    branch_id: BranchId,
-) -> (Option<Hash>, bool, bool) {
-    let remote = match repository.remote().await {
-        Ok(r) => r,
-        Err(err) => {
-            lore_debug!("Remote unavailable for status: {err}");
-            return (None, false, false);
-        }
-    };
-
-    match branch::load_remote(remote, repository.id, branch_id).await {
-        Ok(status) => (Some(status.latest), true, true),
-        Err(err) if err.is_branch_not_found() => (None, true, true),
-        Err(err) => {
-            lore_debug!("Remote branch query failed: {err}");
-            (None, false, true)
-        }
-    }
-}
-
 /// Whether a branch has revisions the remote latest does not, and whether the remote latest has
 /// revisions the branch does not, answered as `(local_ahead, remote_ahead)` for `local_state`, the
 /// branch's local latest, and `remote_state`, a different remote latest.
@@ -1388,6 +1638,7 @@ async fn on_first_parent_history(
         repository.clone(),
         branch,
         latest_state.revision(),
+        revision_number,
         false,
         None,
         |state, _metadata| {
@@ -1421,14 +1672,15 @@ async fn on_first_parent_history(
 /// create exist. No scan starts after the first failure, which is the one returned once the
 /// scans in flight have finished.
 ///
-/// What the scans find stale is discarded once all of them have drained, since a discard clears
-/// marks other scans may still be carrying up through the directories they share. It is discarded
-/// whether or not a scan failed: a node a scan found stale is stale whatever stopped another scan,
-/// and left in the tree it would carry marks no file backs. A scan's failure is the error
-/// returned. Discarding is boxed as the cold path: most scans find nothing stale. Answers whether
-/// anything was discarded.
+/// What the scans find stale is discarded, and the unstaged dirty moves they find removed are
+/// returned, once all of them have drained, since a discard clears marks other scans may still be
+/// carrying up through the directories they share. It is discarded whether or not a scan failed: a
+/// node a scan found stale is stale whatever stopped another scan, and left in the tree it would
+/// carry marks no file backs. A scan's failure is the error returned. Discarding is boxed as the
+/// cold path: most scans find nothing stale. Answers whether a scan held a node to discard or
+/// return.
 pub(crate) async fn scan_paths(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: &Arc<RepositoryContext>,
     paths: &[Option<RelativePath>],
     state_current: &Arc<state::State>,
@@ -1504,7 +1756,7 @@ struct ScanTarget {
 ///
 /// A resolution reads the tree and the working tree alone and has no failure of its own.
 async fn resolve_scan_targets(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: &Arc<RepositoryContext>,
     state: &Arc<state::State>,
     paths: &[Option<RelativePath>],
@@ -1567,7 +1819,9 @@ async fn resolve_scan_targets(
 }
 
 /// Where `path` stands before it is scanned, or `None` where neither the tree nor the working
-/// tree holds it, which is reported ignored here where `report_ignored` asks.
+/// tree holds it, which is reported ignored here where `report_ignored` asks. Only whether the
+/// tree holds the path is asked, so its last name stops at the first node of it
+/// ([`state::State::find_to_link`]).
 ///
 /// The filter verdict is the one [`state::diff_filesystem`] reaches for the path, asked without
 /// reporting it: the scan reports it, and only a path the scan keeps creates directory nodes.
@@ -1575,7 +1829,7 @@ async fn resolve_scan_targets(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn resolve_scan_target(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state: Arc<state::State>,
     path: RelativePath,
@@ -1583,7 +1837,7 @@ fn resolve_scan_target(
 ) -> impl Future<Output = Option<ScanTarget>> + Send {
     async move {
         let (tracked, missing_below) = match state
-            .find_to_link(&repository, ROOT_NODE, path.as_str(), false)
+            .find_to_link::<false>(&repository, ROOT_NODE, path.as_str(), false)
             .await
         {
             Ok(state::PathStop {
@@ -1599,7 +1853,7 @@ fn resolve_scan_target(
                 state
                     .find_relative_from(repository.clone(), path.as_str(), stop)
                     .await
-                    .is_ok_and(|(node_link, _)| node_link.is_valid()),
+                    .is_ok_and(|found| found.is_valid()),
                 None,
             ),
             Ok(state::PathStop {
@@ -1680,7 +1934,8 @@ async fn create_shared_untracked_ancestors(
 
     fan_out::create_shared_ancestors(
         &ancestors,
-        |ancestor, nodes| {
+        |_, _| std::future::ready(Ok(std::iter::repeat(()))),
+        |ancestor, nodes, ()| {
             let (start, below) = match fan_out::longest_ancestor(ancestor, nodes) {
                 Some((prefix, node)) => (*node, &ancestor[prefix.len() + 1..]),
                 None => (ROOT_NODE, ancestor),
@@ -1709,7 +1964,7 @@ async fn create_shared_untracked_ancestors(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
 fn scan_path(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<state::State>,
     state_staged: Arc<state::State>,
@@ -1835,56 +2090,102 @@ async fn report_tree_diffs(
     layer_mounts: &Arc<Vec<state::LayerMountInfo>>,
     summary: &Arc<StatusSummaryStats>,
     plan: TreeDiffPlan,
+    branch: BranchId,
 ) -> Result<Vec<LinkedState>, StatusError> {
-    with_operation_if(
-        repository.file_system(),
-        plan.reads_working_tree(),
-        async |operation| {
-            let mut cleared_links = vec![];
-            if plan.compare_staged {
-                let diff = StagedDiff {
-                    summary: summary.clone(),
-                    show_scan: plan.scan,
-                    check_dirty: operation.clone().filter(|_| plan.checks_dirty()),
-                    cleared_links: Arc::default(),
-                };
-                let cleared = diff.cleared_links.clone();
-                report_staged_diffs(repository, paths, state_current, state_staged, layers, diff)
-                    .await?;
-                cleared_links = std::mem::take(&mut *cleared.lock());
-            }
-
-            let Some(operation) = operation.filter(|_| plan.scan) else {
-                return Ok(cleared_links);
-            };
-            let outside_layers;
-            let paths = if operation.holds_state() && !layers.is_empty() {
-                outside_layers = paths_outside_layer_mounts(paths, layers);
-                outside_layers.as_slice()
+    let moves_from = paths
+        .iter()
+        .all(|path| path.as_ref().is_none_or(RelativePath::is_empty))
+        .then(|| state_current.clone());
+    let work = async |operation: Option<Arc<InstanceReadOperation>>| {
+        let mut cleared_links = vec![];
+        if plan.compare_staged {
+            // The diff marks a link whose row is unresolved, so the rows are read first.
+            let levels = if state_staged.link_merge_hash().is_zero() {
+                None
             } else {
-                paths
+                Some(
+                    branch::merge::merged_link_levels(
+                        repository,
+                        state_staged.clone(),
+                        branch,
+                        paths,
+                    )
+                    .await
+                    .forward::<StatusError>("reading the merge's merged links")?,
+                )
             };
-            lore_debug!(
-                "Calculating deltas against filesystem for {} paths",
-                paths.len()
-            );
-            let report = ScanReport {
+            let merge = levels.as_ref().map(|levels| {
+                Arc::new(MergeNotes {
+                    rows: levels
+                        .iter()
+                        .flat_map(|level| &level.unresolved)
+                        .map(|row| row.link_path.to_lowercase())
+                        .collect(),
+                    ..MergeNotes::default()
+                })
+            });
+            let diff = StagedDiff {
                 summary: summary.clone(),
-                whole_deleted_directories: !plan.scan_asked,
+                show_scan: plan.scan,
+                check_dirty: operation.clone().filter(|_| plan.checks_dirty()),
+                cleared_links: Arc::default(),
+                moves_from: moves_from.clone(),
+                merge,
             };
-            scan_paths(
-                operation,
+            let cleared = diff.cleared_links.clone();
+            report_staged_diffs(
                 repository,
                 paths,
                 state_current,
                 state_staged,
-                layer_mounts,
-                Some(&report),
+                layers,
+                diff.clone(),
             )
             .await?;
-            Ok(cleared_links)
-        },
-    )
+            // Boxed, as only a merge of links reaches it.
+            if let Some(levels) = levels {
+                Box::pin(report_merged_link_conflicts(repository, levels, &diff)).await?;
+            }
+            cleared_links = std::mem::take(&mut *cleared.lock());
+        }
+
+        let Some(operation) = operation.filter(|_| plan.scan) else {
+            return Ok(cleared_links);
+        };
+        let outside_layers;
+        let paths = if operation.holds_state() && !layers.is_empty() {
+            outside_layers = paths_outside_layer_mounts(paths, layers);
+            outside_layers.as_slice()
+        } else {
+            paths
+        };
+        lore_debug!(
+            "Calculating deltas against filesystem for {} paths",
+            paths.len()
+        );
+        let report = ScanReport {
+            summary: summary.clone(),
+            whole_deleted_directories: !plan.scan_asked,
+            moves_from,
+        };
+        scan_paths(
+            operation,
+            repository,
+            paths,
+            state_current,
+            state_staged,
+            layer_mounts,
+            Some(&report),
+        )
+        .await?;
+        Ok(cleared_links)
+    };
+    if !plan.reads_working_tree() {
+        return work(None).await;
+    }
+    with_read_operation(repository.file_system(), async |operation| {
+        work(Some(operation)).await
+    })
     .await
 }
 
@@ -1957,10 +2258,19 @@ pub(crate) async fn status(
         .await
         .forward::<StatusError>("deserializing local state")?;
 
-    // Authorized only on an authoritative answer — a latest revision
-    // or branch not found; proving the identity is authorized and has access
-    let (remote_latest, remote_authorized, remote_available) =
-        resolve_remote_latest(&repository, branch.id).await;
+    let branch::RemoteLatest {
+        latest: remote_latest,
+        connected: remote_connected,
+        authorized: remote_authorized,
+        unauthenticated: remote_unauthenticated,
+        ..
+    } = if execution_context().globals().local() {
+        branch::RemoteLatest::default()
+    } else {
+        branch::resolve_remote_latest(&repository, branch.id)
+            .await
+            .map_err(StatusError::Cancelled)?
+    };
 
     let remote_state = if let Some(remote_latest) = remote_latest {
         state::State::deserialize(repository.clone(), remote_latest)
@@ -1970,79 +2280,19 @@ pub(crate) async fn status(
         None
     };
 
-    let branch_parent = branch_stack
-        .first()
-        .map(|parent| parent.branch)
-        .unwrap_or_default();
+    let branch_parent = branch_stack.first().map_or_default(|parent| parent.branch);
     let branch_point = branch_stack
         .first()
-        .map(|parent| parent.revision)
-        .unwrap_or_default();
+        .map_or_default(|parent| parent.revision);
 
     let revision_merged_parent_branch = if options.sync_point {
-        if branch_point.is_zero() {
-            Hash::default()
-        } else {
-            let mut search_point = state_current.revision();
-
-            // Repeatedly search for a revision that's the result of a merge and then
-            // check if the merged revision was coming from the parent branch.
-            loop {
-                let Ok(signature) = find::find_revision(
-                    repository.clone(),
-                    current_branch,
-                    search_point,
-                    false,
-                    None,
-                    |state, _metadata| {
-                        let is_branch_point = state.revision() == branch_point;
-                        let is_merge = !state.parent_other().is_zero();
-
-                        if is_merge || is_branch_point {
-                            find::FindMatchResult::Match
-                        } else {
-                            find::FindMatchResult::Continue
-                        }
-                    },
-                )
-                .await
-                else {
-                    break Hash::default();
-                };
-
-                if signature == branch_point {
-                    lore_debug!(
-                        "Found branch point {} as last merged in from parent branch",
-                        signature
-                    );
-                    break signature;
-                }
-
-                let branch_state = state::State::deserialize(repository.clone(), signature)
-                    .await
-                    .forward::<StatusError>("deserializing branch state")?;
-                let parent_state =
-                    state::State::deserialize(repository.clone(), branch_state.parent_other())
-                        .await
-                        .forward::<StatusError>("deserializing parent state")?;
-                let parent_state_metadata =
-                    Metadata::deserialize(repository.clone(), parent_state.metadata_hash())
-                        .await
-                        .forward::<StatusError>("deserializing parent metadata")?;
-                let parent_state_branch = parent_state_metadata
-                    .get_branch()
-                    .forward::<StatusError>("reading parent branch from metadata")?;
-                if parent_state_branch == branch_parent {
-                    lore_debug!(
-                        "Found revision {} as last merged in from parent branch",
-                        parent_state.revision()
-                    );
-                    break parent_state.revision();
-                }
-
-                search_point = branch_state.parent_self();
-            }
-        }
+        last_merged_from_parent(
+            &repository,
+            state_current.revision(),
+            branch_point,
+            branch_parent,
+        )
+        .await?
     } else {
         Hash::default()
     };
@@ -2114,9 +2364,10 @@ pub(crate) async fn status(
             },
             local_ahead,
             remote_ahead,
-            remote_available,
+            remote_connected,
             remote_authorized,
             remote_latest.is_some(),
+            remote_unauthenticated,
         );
         lore_debug!("Repository status: {data:?}");
         event::LoreEvent::RepositoryStatusRevision(data).send();
@@ -2199,6 +2450,7 @@ pub(crate) async fn status(
         &layer_mounts,
         &summary,
         plan,
+        current_branch,
     )
     .await?;
 
@@ -2332,4 +2584,262 @@ pub fn status_boxed(
     options: StatusOptions,
 ) -> crate::BoxFuture<'static, Result<(), StatusError>> {
     Box::pin(status(repository, paths, options))
+}
+
+/// The revision of the parent branch last merged into the line from `start` back through first
+/// parents: the other parent of the newest merge on the line whose other parent's metadata names
+/// `parent_branch`, or `branch_point` where the walk reaches it first. Zero, for none found, where
+/// `branch_point` or `start` is zero, which walks nothing, where the line ends or a revision of the
+/// line cannot be read before a merge answers, and where the search is cancelled before a merge
+/// answers. A failed read of a merged-in revision or its metadata fails the search where no newer
+/// merge answers it.
+///
+/// The line is read with one [`find::LinePager`], so the pages it requests ahead run on past each
+/// merge, while the merged-in revisions are read, as [`merged_from_parent_on_line`] describes.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
+#[allow(clippy::manual_async_fn)]
+fn last_merged_from_parent(
+    repository: &Arc<RepositoryContext>,
+    start: Hash,
+    branch_point: Hash,
+    parent_branch: BranchId,
+) -> impl Future<Output = Result<Hash, StatusError>> + '_ {
+    async move {
+        if branch_point.is_zero() || start.is_zero() {
+            return Ok(Hash::default());
+        }
+        let mut pager: find::LinePager =
+            find::LinePager::new(repository.clone(), find::lines_ahead());
+        let found =
+            merged_from_parent_on_line(repository, &mut pager, start, branch_point, parent_branch)
+                .await;
+        pager.finish().await;
+        found
+    }
+}
+
+/// The walk of [`last_merged_from_parent`] from `start`, each revision of the line read with
+/// `pager`, while the revisions merged in at the merges it passed are read. A read starts as soon
+/// as the walk passes a merge where none is in flight; the merges passed while one is form the
+/// next batch, read once it completes, and the walk waits for it where [`MERGED_BATCH_LIMIT`] are
+/// gathered. The batches are checked in line order, and the walk stops once one answers, or where
+/// it reaches the branch point, the line ends or a revision of the line cannot be read, after
+/// which the merges gathered are read. A step of the walk and a read in flight each run to their
+/// end. A cancel the walk sees stops it and starts no read, and the search answers what the read
+/// in flight answers, or zero where it answers nothing; a read that sees a cancel before it reads
+/// answers zero.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn merged_from_parent_on_line<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    pager: &'a mut find::LinePager,
+    start: Hash,
+    branch_point: Hash,
+    parent_branch: BranchId,
+) -> impl Future<Output = Result<Hash, StatusError>> + 'a {
+    async move {
+        let cancellation = CancellationCheck::current();
+        let mut gathering = MergedBatch::default();
+        let mut idle = MergedBatch::default();
+        let mut in_flight = None;
+        let mut revision = start;
+        let mut below = u64::MAX;
+        let mut end = Hash::default();
+        loop {
+            if in_flight.is_none() {
+                in_flight = read_gathered(
+                    &mut gathering,
+                    &mut idle,
+                    repository,
+                    parent_branch,
+                    &cancellation,
+                );
+            }
+            if revision.is_zero() || gathering.merged.len() >= MERGED_BATCH_LIMIT {
+                let Some(read) = in_flight.take() else {
+                    break;
+                };
+                let (batch, read) = read.await;
+                idle = batch;
+                if let Some(answer) = read.transpose() {
+                    return answer;
+                }
+                continue;
+            }
+            if cancellation.check().is_err() {
+                if let Some(read) = in_flight
+                    && let Some(answer) = read.await.1.transpose()
+                {
+                    return answer;
+                }
+                return Ok(Hash::default());
+            }
+            let walker = &mut *pager;
+            let mut step = pin!(async move {
+                walker.advance(below, 0).await;
+                walker.read_state(revision, 0).await
+            });
+            let stepped = loop {
+                let Some(read) = in_flight.as_mut() else {
+                    break step.as_mut().await;
+                };
+                tokio::select! {
+                    biased;
+                    (batch, read) = read => {
+                        idle = batch;
+                        if let Some(answer) = read.transpose() {
+                            let _ = step.as_mut().await;
+                            return answer;
+                        }
+                        in_flight = read_gathered(
+                            &mut gathering,
+                            &mut idle,
+                            repository,
+                            parent_branch,
+                            &cancellation,
+                        );
+                    }
+                    stepped = step.as_mut() => break stepped,
+                }
+            };
+            let Ok(state) = stepped else {
+                revision = Hash::default();
+                continue;
+            };
+            if revision == branch_point {
+                end = revision;
+                revision = Hash::default();
+                continue;
+            }
+            if !state.parent_other().is_zero() {
+                gathering.merged.push(state.parent_other());
+            }
+            below = state.revision_number();
+            revision = state.parent_self();
+        }
+        if end == branch_point {
+            lore_debug!("Found branch point {end} as last merged in from parent branch");
+        }
+        Ok(end)
+    }
+}
+
+/// The read of the merges `gathering` holds, where it holds any, as [`MergedBatch::read`] reads
+/// them: `gathering` takes the buffers of `idle`, and the read answers with its batch emptied, for
+/// `idle` to take. A read runs once for each batch and waits on the remote, a cold path beside the
+/// walk of [`merged_from_parent_on_line`], so its future is boxed.
+fn read_gathered<'a>(
+    gathering: &mut MergedBatch,
+    idle: &mut MergedBatch,
+    repository: &'a Arc<RepositoryContext>,
+    parent_branch: BranchId,
+    cancellation: &'a CancellationCheck,
+) -> Option<Pin<Box<impl Future<Output = MergedRead> + Send + use<'a>>>> {
+    if gathering.merged.is_empty() {
+        return None;
+    }
+    let mut batch = std::mem::replace(gathering, std::mem::take(idle));
+    Some(Box::pin(async move {
+        let read = batch.read(repository, parent_branch, cancellation).await;
+        batch.merged.clear();
+        batch.metadata.clear();
+        (batch, read)
+    }))
+}
+
+/// What the read of a [`MergedBatch`] answers, as [`read_gathered`] reads it: the batch emptied,
+/// and what [`MergedBatch::read`] answers.
+type MergedRead = (MergedBatch, Result<Option<Hash>, StatusError>);
+
+/// The most merged-in revisions a [`MergedBatch`] reads at once.
+#[lore_macro::test_pub]
+const MERGED_BATCH_LIMIT: usize = 64;
+
+/// The other parents of merges a walk of [`last_merged_from_parent`] has passed, newest first,
+/// read together. A batch of one is read as a single state and metadata read. A batch of more
+/// caches the states of its revisions with one [`immutable::cache`], and the metadata they name
+/// as [`cache_batch`] caches it; an offline or local-only call caches neither.
+#[derive(Default)]
+struct MergedBatch {
+    merged: Vec<Hash>,
+    /// The metadata hashes of the states of `merged` read, in `merged` order.
+    metadata: Vec<Hash>,
+}
+
+impl MergedBatch {
+    /// Reads the revisions gathered, and answers the newest whose metadata names `parent_branch`,
+    /// as reading them one at a time in line order would: a read that fails fails the batch only
+    /// where no newer revision answers. Answers zero, which ends the search, where `cancellation`
+    /// reports the call cancelled before the states or the metadata are read.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn read<'a>(
+        &'a mut self,
+        repository: &'a Arc<RepositoryContext>,
+        parent_branch: BranchId,
+        cancellation: &'a CancellationCheck,
+    ) -> impl Future<Output = Result<Option<Hash>, StatusError>> + Send + 'a {
+        async move {
+            if cancellation.check().is_err() {
+                return Ok(Some(Hash::default()));
+            }
+            if self.merged.len() > 1 && !execution_context().globals().offline_or_local() {
+                let addresses = self
+                    .merged
+                    .iter()
+                    .map(|merged| Address::zero_context_hash(*merged))
+                    .collect();
+                let _ = immutable::cache(repository.clone(), addresses, false).await;
+            }
+            let mut failed = None;
+            for merged in &self.merged {
+                match State::deserialize(repository.clone(), *merged).await {
+                    Ok(state) => self.metadata.push(state.metadata_hash()),
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
+                }
+            }
+            if cancellation.check().is_err() {
+                return Ok(Some(Hash::default()));
+            }
+            cache_batch(repository, &self.metadata).await;
+            for (merged, metadata) in self.merged.iter().zip(&self.metadata) {
+                let metadata = Metadata::deserialize(repository.clone(), *metadata)
+                    .await
+                    .forward::<StatusError>("deserializing parent metadata")?;
+                if metadata
+                    .get_branch()
+                    .forward::<StatusError>("reading parent branch from metadata")?
+                    == parent_branch
+                {
+                    lore_debug!("Found revision {merged} as last merged in from parent branch");
+                    return Ok(Some(*merged));
+                }
+            }
+            if let Some(err) = failed {
+                return Err(err).forward::<StatusError>("deserializing parent state");
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Caches the metadata blobs `hashes` name, where there are more than one, with one
+/// [`immutable::cache`], which also caches the fragments of a fragmented blob, and whose gets in
+/// flight the connection's cache get permits bound. A failed cache leaves each blob to be read on
+/// its own. An offline or local-only call caches nothing.
+async fn cache_batch(repository: &Arc<RepositoryContext>, hashes: &[Hash]) {
+    if hashes.len() > 1 && !execution_context().globals().offline_or_local() {
+        let addresses = hashes
+            .iter()
+            .map(|hash| Address::zero_context_hash(*hash))
+            .collect();
+        let _ = immutable::cache(repository.clone(), addresses, true).await;
+    }
 }

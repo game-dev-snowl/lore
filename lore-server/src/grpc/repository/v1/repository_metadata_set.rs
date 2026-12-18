@@ -3,17 +3,15 @@
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::KeyType;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetRequest;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetResponse;
 use lore_revision::metadata::Metadata;
-use lore_revision::metadata::MetadataType;
-use lore_revision::metadata::repository::READ_ONLY_KEYS;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::no_link_traversal;
 use lore_storage::hash;
 use tonic::Request;
 use tonic::Response;
@@ -21,26 +19,34 @@ use tonic::Status;
 
 use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
+use crate::authnz::repository_authorizer::flatten_denial;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
 use crate::grpc::get_write_token;
-use crate::grpc::no_repository_access_status;
+use crate::grpc::read_proposed_metadata;
+use crate::grpc::repository_metadata::authorize_unmergeable;
+use crate::grpc::repository_metadata::validate_read_only_fields;
+use crate::grpc::validate_binary_blobs;
 use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
 /// `lore.repository.v1.RepositoryService.RepositoryMetadataSet` handler.
 ///
 /// Compare-and-swap update of the repository metadata pointer.
-/// Validates that the proposed metadata blob (a) preserves all read-only
-/// fields and (b) references only existing immutable blobs for any
-/// Address-typed entries, then performs a CAS on the mutable store.
+/// Refuses a caller without `write` before reading anything, then validates
+/// that the proposed metadata blob (a) holds no key more than once
+/// ([`read_proposed_metadata`]), that (b) it adds, changes and removes no
+/// read-only field ([`validate_read_only_fields`]), that (c) where it
+/// changes the unmergeable key, the caller administers the repository and
+/// the key holds text ([`authorize_unmergeable`]), and that
+/// (d) it references only existing immutable blobs for any Address-typed
+/// entries, then performs a CAS on the mutable store.
 ///
-/// CAS hit / miss is signalled in-band by comparing
-/// `response.metadata` to `request.updated`; the gRPC status is always
-/// `Ok` unless an internal failure prevents the CAS from being attempted
-/// at all.
+/// A refused write answers its own status. A CAS miss answers `Ok` with
+/// the stored pointer, so a caller tells a hit from a miss by comparing
+/// `response.metadata` to `request.updated`.
 #[tracing::instrument(name = "RepositoryMetadataSet::v1::handle", skip_all)]
 pub async fn handler(
     request: Request<RepositoryMetadataSetRequest>,
@@ -65,6 +71,7 @@ pub async fn handler(
         immutable_store,
         mutable_store,
         repository_id.into(),
+        no_link_traversal(),
     ));
 
     LORE_CONTEXT
@@ -76,7 +83,7 @@ pub async fn handler(
                     Action::Write,
                 )
                 .await
-                .map_err(|_err| no_repository_access_status())?;
+                .map_err(flatten_denial)?;
 
             let current_metadata = if !expected.is_zero() {
                 Metadata::deserialize(repository.clone(), expected)
@@ -93,19 +100,18 @@ pub async fn handler(
                 Metadata::new()
             };
 
-            let proposed_metadata = Metadata::deserialize(repository.clone(), updated)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    warn_error_to_status(&err, |err| {
-                        Status::invalid_argument(format!(
-                            "failed to deserialize proposed metadata: {err}"
-                        ))
-                    })
-                })?;
+            let proposed_metadata = read_proposed_metadata(repository.clone(), updated).await?;
 
             validate_read_only_fields(&current_metadata, &proposed_metadata)?;
-            validate_binary_blobs(repository.clone(), &proposed_metadata).await?;
+            authorize_unmergeable(
+                &authorizer,
+                &extensions,
+                repository_id.into(),
+                &current_metadata,
+                &proposed_metadata,
+            )
+            .await?;
+            validate_binary_blobs(&repository, &current_metadata, &proposed_metadata).await?;
 
             let metadata_key = hash::hash_function_arg(
                 repository::SALT_LORE,
@@ -140,63 +146,4 @@ pub async fn handler(
             }))
         })
         .await
-}
-
-/// Reject a proposed metadata blob that mutates a read-only field.
-#[lore_macro::test_pub]
-fn validate_read_only_fields(current: &Metadata, proposed: &Metadata) -> Result<(), Status> {
-    for key in READ_ONLY_KEYS {
-        let current_value = current.get_typed(key);
-        let proposed_value = proposed.get_typed(key);
-
-        match (current_value, proposed_value) {
-            (Ok((current_bytes, current_type)), Ok((proposed_bytes, proposed_type))) => {
-                if current_type != proposed_type || current_bytes != proposed_bytes {
-                    return Err(Status::invalid_argument(format!(
-                        "cannot modify read-only key '{key}'"
-                    )));
-                }
-            }
-            (Ok(_), Err(_)) => {
-                return Err(Status::invalid_argument(format!(
-                    "cannot remove read-only key '{key}'"
-                )));
-            }
-            (Err(_), Ok(_) | Err(_)) => {}
-        }
-    }
-    Ok(())
-}
-
-/// Reject a proposed metadata blob that references an Address that is not
-/// currently addressable in CAS.
-async fn validate_binary_blobs(
-    repo: Arc<RepositoryContext>,
-    proposed: &Metadata,
-) -> Result<(), Status> {
-    let mut addresses = vec![];
-    proposed.walk(
-        |_key_slice: &[u8], value_slice: &[u8], value_type: MetadataType| {
-            if value_type == MetadataType::Address
-                && value_slice.len() == std::mem::size_of::<Address>()
-            {
-                let address: Address = value_slice.into();
-                addresses.push(address);
-            }
-        },
-    );
-
-    for address in addresses {
-        let options = lore_revision::immutable::read_options_from_repository(&repo).with_cache();
-        if lore_revision::immutable::read(repo.clone(), address, None, options)
-            .await
-            .filter_slow_down()?
-            .is_err()
-        {
-            return Err(Status::not_found(format!(
-                "binary blob not found: {address}"
-            )));
-        }
-    }
-    Ok(())
 }

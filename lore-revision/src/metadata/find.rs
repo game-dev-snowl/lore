@@ -6,13 +6,9 @@ use lore_error_set::prelude::*;
 
 use super::MetadataErrors;
 use crate::errors::FileNotFound;
-use crate::errors::MatchedStateErrors;
 use crate::link::LinkedState;
 use crate::lore::Hash;
 use crate::metadata::Metadata;
-use crate::node;
-use crate::node::NodeFileMetadata;
-use crate::node::NodeFileMetadataBlock;
 use crate::node::NodeID;
 use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
@@ -46,20 +42,11 @@ async fn linked_file_node(
     state: Arc<state::State>,
     path: &RelativePath,
 ) -> Result<Option<(NodeID, LinkedState)>, MetadataErrors> {
-    let found = state
-        .find_relative(repository.clone(), ROOT_NODE, path.as_str())
+    state
+        .locate_held_node_below_if_present(repository.clone(), ROOT_NODE, path.as_str())
         .await
-        .try_match("finding node")?;
-    match found {
-        Ok((node_link, linked)) => Ok(node_link.is_valid().then(|| {
-            (
-                node_link.node,
-                linked.unwrap_or((repository.clone(), state)),
-            )
-        })),
-        Err(MatchedStateErrors::NodeNotFound(_)) => Ok(None),
-        Err(other) => Err(other.forward("finding node")),
-    }
+        .map(|held| held.map(state::HeldNode::into_parts))
+        .forward("finding node")
 }
 
 pub(super) async fn file(
@@ -89,21 +76,19 @@ pub(super) async fn file(
         .into());
     };
 
-    let metadata_node = node::node_to_file_metadata(node);
-    let metadata_block_index = NodeFileMetadataBlock::index(metadata_node);
-    let metadata_node_index = NodeFileMetadata::index(metadata_node);
+    file_node(repository, &state, node).await
+}
 
-    let metadata_block = state
-        .block_file_metadata(repository.clone(), metadata_block_index)
+/// The metadata `state` records for its node `node`, `None` where it records none.
+pub(crate) async fn file_node(
+    repository: Arc<RepositoryContext>,
+    state: &state::State,
+    node: NodeID,
+) -> Result<Option<Metadata>, MetadataErrors> {
+    let metadata_hash = state
+        .file_metadata_hash(repository.clone(), node)
         .await
         .forward::<MetadataErrors>("deserializing metadata block")?;
-
-    let metadata_hash = {
-        let metadata_block_reader = metadata_block.read();
-        let node = metadata_block_reader.node(metadata_node_index);
-
-        node.metadata
-    };
 
     if metadata_hash.is_zero() {
         return Ok(None);

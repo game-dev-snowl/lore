@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 use std::env;
+use std::fmt::Write as _;
 use std::num::NonZeroU8;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use config::Config;
+use config::ValueKind;
 use lore_base::runtime::TokioSettings;
 use lore_base::types::FRAGMENT_SIZE_THRESHOLD;
 use lore_base::version::LORE_LIBRARY_VERSION;
@@ -22,6 +24,7 @@ use lore_storage::hash;
 use lore_storage::hash::StringHash;
 use lore_telemetry::TelemetryConfig;
 use lore_telemetry::TraceConfigError;
+use lore_transport::quic::client::CongestionAlgorithm;
 use serde::Deserialize;
 
 use crate::auth::jwk::JWKServiceSettings;
@@ -36,6 +39,8 @@ use crate::quic::client_monitor::default_quic_client_monitor_interval_secs;
 use crate::quic::initial_cwnd::DEFAULT_PEER_INITIAL_CWND_BYTES;
 use crate::quic::initial_cwnd::InitialCwndBytes;
 use crate::quic::initial_cwnd::default_peer_initial_cwnd_bytes;
+use crate::quic::stream_handler::DEFAULT_AUTHORIZED_STREAM_HELD;
+use crate::quic::stream_handler::DEFAULT_UNAUTHORIZED_STREAM_HELD;
 use crate::store::replica_factory::ReplicaFactorySettings;
 use crate::tls::CertificateSettings;
 use crate::topology::TopologySettings;
@@ -129,6 +134,10 @@ impl Settings {
     /// Every on-disk file is optional, so the server still starts from the
     /// built-in defaults (and environment variables) even when the config
     /// directory is absent.
+    ///
+    /// The returned hash fingerprints the merged configuration as written, before
+    /// deserialization. It includes unknown keys and the `RUST_LOG` log filter. Equal
+    /// configurations produce the same hash on every load.
     pub fn load(
         config_path: Option<&str>,
         environment: Option<&str>,
@@ -172,17 +181,58 @@ impl Settings {
             settings_builder.add_source(config::Environment::with_prefix("lore").separator("__"));
 
         let settings = settings_builder.build()?;
+        let mut canonical = String::new();
+        // The log filter comes from outside the configuration, but it changes what the server does.
+        let log_filter = env::var("RUST_LOG").unwrap_or_default();
+        write_canonical(&settings.cache, &mut canonical)
+            .and_then(|()| write!(canonical, "RUST_LOG={log_filter:?}"))
+            .expect("writing to a String cannot fail");
+        // Settings are case-sensitive, so their hash is too.
+        let settings_hash = hash::hash_string_bytes(canonical.as_bytes());
         let settings: Settings = settings.try_deserialize()?;
         validate_trace_config(&settings)?;
         validate_feature_config(&settings)?;
+        validate_server_config(&settings.server)?;
         validate_auth_config(&settings)?;
-        let settings_string = format!("{settings:?}");
-        let settings_hash = hash::hash_string(&settings_string);
 
         // Logger isn't configured yet.
-        println!("Loaded config: {settings_string}");
+        println!("Loaded config: {settings:?}");
 
         Ok((settings, settings_hash))
+    }
+}
+
+/// Writes `value` to `out` with every table's keys in sorted order, so the text depends on the
+/// configuration alone and not on the order its tables iterate in.
+fn write_canonical(value: &config::Value, out: &mut String) -> std::fmt::Result {
+    match &value.kind {
+        ValueKind::Nil => out.write_str("nil"),
+        ValueKind::Boolean(value) => write!(out, "{value}"),
+        ValueKind::I64(value) => write!(out, "{value}"),
+        ValueKind::I128(value) => write!(out, "{value}"),
+        ValueKind::U64(value) => write!(out, "{value}"),
+        ValueKind::U128(value) => write!(out, "{value}"),
+        ValueKind::Float(value) => write!(out, "{value:?}"),
+        ValueKind::String(value) => write!(out, "{value:?}"),
+        ValueKind::Array(items) => {
+            out.write_char('[')?;
+            for item in items {
+                write_canonical(item, out)?;
+                out.write_char(',')?;
+            }
+            out.write_char(']')
+        }
+        ValueKind::Table(table) => {
+            let mut entries: Vec<_> = table.iter().collect();
+            entries.sort_unstable_by_key(|(key, _)| key.as_str());
+            out.write_char('{')?;
+            for (key, value) in entries {
+                write!(out, "{key:?}=")?;
+                write_canonical(value, out)?;
+                out.write_char(',')?;
+            }
+            out.write_char('}')
+        }
     }
 }
 
@@ -351,12 +401,45 @@ fn validate_trace_config(settings: &Settings) -> Result<(), config::ConfigError>
     Ok(())
 }
 
-/// A cached revision-list blob is a single `CachedRevisionListHeader`
-/// followed by `history_step_size` packed `CachedRevisionItem`s. The
-/// whole blob is written to the immutable store as one fragment, so it
-/// must fit strictly under `FRAGMENT_SIZE_THRESHOLD` — otherwise pushes
-/// would silently fail to materialize cache entries.
+/// Checks the bounds of the `[server]` settings that their types cannot express.
+#[lore_macro::test_pub]
+fn validate_server_config(server: &ServerSettings) -> Result<(), config::ConfigError> {
+    if server.storage_usage_report_interval_seconds == 0 {
+        return Err(config::ConfigError::Message(
+            "server.storage_usage_report_interval_seconds must be at least 1".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the bounds of the `[feature]` settings that their types cannot express.
+#[lore_macro::test_pub]
 fn validate_feature_config(settings: &Settings) -> Result<(), config::ConfigError> {
+    let share_window = settings
+        .feature
+        .as_ref()
+        .map(crate::grpc::server::FeatureSettings::branch_list_share_window);
+    let max_share_window = crate::grpc::revision::v1::branch_list::MAX_BRANCH_LIST_SHARE_WINDOW;
+    if share_window.is_some_and(|window| window > max_share_window) {
+        return Err(config::ConfigError::Message(format!(
+            "feature.branch_list_share_window_millis must be at most {}",
+            max_share_window.as_millis(),
+        )));
+    }
+    let lookups_in_flight = settings
+        .feature
+        .as_ref()
+        .and_then(|f| f.branch_push_max_fragment_lookups_in_flight);
+    // Each push's limit becomes a semaphore's permits, and a semaphore holds no more.
+    if lookups_in_flight.is_some_and(|limit| limit.get() > tokio::sync::Semaphore::MAX_PERMITS) {
+        return Err(config::ConfigError::Message(format!(
+            "feature.branch_push_max_fragment_lookups_in_flight must be at most {}",
+            tokio::sync::Semaphore::MAX_PERMITS,
+        )));
+    }
+    // A cached revision-list blob is one header followed by `history_step_size` packed items,
+    // written to the immutable store as one fragment. A blob that does not fit strictly under the
+    // fragment threshold is never stored, so pushes would silently stop filling the cache.
     let history_step_size = settings
         .feature
         .as_ref()
@@ -392,7 +475,7 @@ fn trace_config_error_to_config(err: TraceConfigError) -> config::ConfigError {
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct AuthSettings {
-    /// Optional JWK override. Verification is enabled by `[server.auth]`.
+    /// Optional JWK settings. Verification is enabled by `[server.auth]`.
     /// If this or its `endpoint` is absent, the JWKS endpoint is
     /// resolved through OIDC discovery against `jwt_issuer`.
     pub jwk: Option<JWKServiceSettings>,
@@ -652,7 +735,11 @@ pub struct QuicSettings {
     /// the peer's first acknowledgements arrive. When unset, the internal endpoint uses 1 MiB and
     /// the public endpoint its congestion controller's own default.
     pub initial_cwnd_bytes: Option<InitialCwndBytes>,
-    /// Keep below a threshold for whatever Load Balancer sits infront of the server
+    /// Congestion controller a connection runs when the endpoint accepts it, which paces what the
+    /// server sends on it: `bbr` or `cubic`. When unset, the public endpoint uses BBR and the
+    /// internal endpoint Cubic.
+    pub congestion_algorithm: Option<CongestionAlgorithm>,
+    /// Keep below a threshold for whatever Load Balancer sits in front of the server
     /// or is expecting responses. If request handlers exceed this reasonable threshold
     /// then assume something has gone wrong and return a timeout response so we can get metrics
     /// and clients don't hang forever
@@ -668,10 +755,50 @@ pub struct QuicSettings {
     /// How long a request may wait for one of the `stream_message_limit` permits before the
     /// server answers `SlowDown`. Defaults to roughly one round trip, 100ms.
     pub permit_timeout_ms: Option<u64>,
+    /// How long a response may wait for its stream's writer, or take to write, before the server
+    /// logs it as slow. Unset, no response is logged. The log is rate limited; the response metrics
+    /// record every response either way.
+    pub slow_send_threshold_ms: Option<u64>,
+    /// Bytes a stream may hold that are not yet framed into messages while its connection is not
+    /// authorized. The server closes the connection of a stream over it. At least one whole
+    /// message. Read for the public endpoint only.
+    #[serde(default = "default_unauthorized_stream_held_bytes_limit")]
+    pub unauthorized_stream_held_bytes_limit: u64,
+    /// As `unauthorized_stream_held_bytes_limit`, once the connection is authorized.
+    #[serde(default = "default_authorized_stream_held_bytes_limit")]
+    pub authorized_stream_held_bytes_limit: u64,
+    /// Chunks a stream may hold that are not yet framed into messages while its connection is not
+    /// authorized. The server closes the connection of a stream over it. At least one whole
+    /// message in chunks of 1024 bytes. Read for the public endpoint only.
+    #[serde(default = "default_unauthorized_stream_held_chunks_limit")]
+    pub unauthorized_stream_held_chunks_limit: u64,
+    /// As `unauthorized_stream_held_chunks_limit`, once the connection is authorized.
+    #[serde(default = "default_authorized_stream_held_chunks_limit")]
+    pub authorized_stream_held_chunks_limit: u64,
+}
+
+fn default_unauthorized_stream_held_bytes_limit() -> u64 {
+    DEFAULT_UNAUTHORIZED_STREAM_HELD.bytes
+}
+
+fn default_authorized_stream_held_bytes_limit() -> u64 {
+    DEFAULT_AUTHORIZED_STREAM_HELD.bytes
+}
+
+fn default_unauthorized_stream_held_chunks_limit() -> u64 {
+    DEFAULT_UNAUTHORIZED_STREAM_HELD.chunks
+}
+
+fn default_authorized_stream_held_chunks_limit() -> u64 {
+    DEFAULT_AUTHORIZED_STREAM_HELD.chunks
 }
 
 /// Only Lore servers connect to the internal endpoint, so its connections start with the window
-/// known to suit the path between peers rather than the controller's default.
+/// known to suit the path between peers rather than the controller's default. Unless configured,
+/// they run Cubic, which shrinks the window only on packet loss, so a peer that goes quiet between
+/// replication bursts doesn't come back to a window BBR has drained and stall the next large get.
+/// What a peer sends here, such as the content it replicates, follows the controller its
+/// replicated store's `congestion_algorithm` names.
 fn deserialize_quic_internal<'de, D>(deserializer: D) -> Result<Option<QuicSettings>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -681,6 +808,9 @@ where
         settings
             .initial_cwnd_bytes
             .get_or_insert(DEFAULT_PEER_INITIAL_CWND_BYTES);
+        settings
+            .congestion_algorithm
+            .get_or_insert(CongestionAlgorithm::Cubic);
     }
     Ok(settings)
 }
@@ -726,6 +856,21 @@ pub struct ServerSettings {
     /// Disk space monitoring for the local store paths.
     #[serde(default)]
     pub local_store_monitor: LocalStoreMonitorSettings,
+    /// The channels to the services the environment's `auth_url` and
+    /// `user_url` name.
+    #[serde(default)]
+    pub auth_service_client: AuthServiceClientSettings,
+    /// Seconds between the reports an open usage window makes to the `StorageUsage` hooks. At
+    /// least 1: startup refuses 0.
+    #[serde(default = "default_storage_usage_report_interval_seconds")]
+    pub storage_usage_report_interval_seconds: u64,
+}
+
+impl ServerSettings {
+    /// How often an open usage window reports to the `StorageUsage` hooks.
+    pub fn storage_usage_report_interval(&self) -> Duration {
+        Duration::from_secs(self.storage_usage_report_interval_seconds)
+    }
 }
 
 /// The machine server's Unix sockets, one per container, each carrying the storage protocol and
@@ -839,7 +984,7 @@ pub struct LocalStoreMonitorSettings {
 impl Default for LocalStoreMonitorSettings {
     fn default() -> Self {
         Self {
-            check_interval_seconds: 30,
+            check_interval_seconds: 10,
             low_space_threshold_bytes: 10 * 1024 * 1024 * 1024,
         }
     }
@@ -891,12 +1036,80 @@ impl GrpcInternalClientSettings {
     }
 }
 
+/// Longest duration an auth service client setting takes. The HTTP/2 client
+/// adds its durations to the current instant, which panics past the clock's
+/// range, so a setting above this is refused when the settings are read.
+const MAX_AUTH_SERVICE_CLIENT_SECONDS: u64 = 24 * 60 * 60;
+
+fn bounded_seconds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroU64, D::Error> {
+    let seconds = NonZeroU64::deserialize(deserializer)?;
+    if seconds.get() > MAX_AUTH_SERVICE_CLIENT_SECONDS {
+        return Err(serde::de::Error::custom(format!(
+            "{seconds} seconds is more than the {MAX_AUTH_SERVICE_CLIENT_SECONDS} allowed"
+        )));
+    }
+    Ok(seconds)
+}
+
+// For when this server acts as a client to the auth service, the repository
+// catalog's service and the repository registry. Permission checks, the catalog
+// and the registry each keep one channel that all of their calls share.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AuthServiceClientSettings {
+    /// How long the TCP connect may take, split evenly across the service's
+    /// addresses of each IP family, with the two families racing. It covers neither the name lookup nor
+    /// the TLS handshake. Calls made while a channel redials wait on the
+    /// connect, so it bounds how long an address that answers nothing holds
+    /// them.
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub connect_timeout_seconds: NonZeroU64,
+    /// Idle time before TCP keep-alive probes start. Holds open any NAT or
+    /// proxy flow state on the path while the channel is idle between calls.
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub tcp_keepalive_seconds: NonZeroU64,
+    /// HTTP/2 keep-alive PING interval. Keep below the idle timeout of
+    /// anything on the path that reaps idle connections, and above the
+    /// shortest PING interval the service allows.
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub http2_keepalive_interval_seconds: NonZeroU64,
+    /// How long a keep-alive PING may go unanswered before the connection is
+    /// dropped and redialed.
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub http2_keepalive_timeout_seconds: NonZeroU64,
+    /// Also PING while no call is open. Off by default: a gRPC server may close
+    /// a connection that PINGs often with no call open.
+    pub http2_keepalive_while_idle: bool,
+}
+
+impl AuthServiceClientSettings {
+    pub const DEFAULT: Self = Self {
+        connect_timeout_seconds: NonZeroU64::new(5).unwrap(),
+        tcp_keepalive_seconds: NonZeroU64::new(30).unwrap(),
+        http2_keepalive_interval_seconds: NonZeroU64::new(20).unwrap(),
+        http2_keepalive_timeout_seconds: NonZeroU64::new(10).unwrap(),
+        http2_keepalive_while_idle: false,
+    };
+}
+
+impl Default for AuthServiceClientSettings {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct UserAgentSettings {
     #[serde(default)]
     pub user_agent_patterns: Vec<String>,
     #[serde(default)]
     pub unknown_user_agent_sample_rate: f64,
+}
+
+fn default_storage_usage_report_interval_seconds() -> u64 {
+    crate::hooks::dispatch::DEFAULT_STORAGE_USAGE_REPORT_INTERVAL.as_secs()
 }
 
 fn default_connection_close_timeout() -> u16 {
@@ -938,6 +1151,10 @@ pub struct CompositeStoreSettings {
     /// milliseconds, at least 1. Absent uses
     /// [`DEFAULT_ROUND_ROBIN_TRY_LIMIT`](lore_revision::store::composite::DEFAULT_ROUND_ROBIN_TRY_LIMIT).
     pub round_robin_try_limit_ms: Option<NonZeroU64>,
+    /// Free space, in bytes, on the local tier's volume below which the composite store stops
+    /// writing to the local tier what it reads, stores and copies. The reading is the one
+    /// `[server.local_store_monitor]` takes. Absent writes whatever the free space.
+    pub local_cache_min_free_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -962,6 +1179,10 @@ pub struct ImmutableStoreSettings {
     pub replicated: Option<ReplicatedStoreSettings>,
 }
 
+/// The server's cap on a local store's delayed group flushes in flight, which keeps an operation
+/// that touches every group from having all their index writes queue on the I/O pool at once.
+pub const DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES: usize = 16;
+
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct LocalImmutableStoreSettings {
@@ -978,12 +1199,18 @@ pub struct LocalImmutableStoreSettings {
     pub target_capacity_percentage: Option<usize>,
     pub target_size_percentage: Option<usize>,
     pub compaction_parallel_groups: Option<usize>,
+    /// Most delayed group flushes of the store's index in flight at once, or `0` for no cap.
+    /// Unset, the server caps them at [`DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES`].
+    pub max_parallel_background_flushes: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct LocalMutableStoreSettings {
     pub flush_delay_seconds: u16,
+    /// Most delayed group flushes of the store's index in flight at once, or `0` for no cap.
+    /// Unset, the server caps them at [`DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES`].
+    pub max_parallel_background_flushes: Option<usize>,
     /// Filesystem location for the local store. When empty (the default), the
     /// server derives `<system temp dir>/lore-server` at startup so a stand
     /// alone server binary with no external config can run as-is.
@@ -1010,6 +1237,12 @@ pub struct RemoteStoreSettings {
     /// read, and a heal they ask for reaches the upstream.
     #[serde(default)]
     pub verify: bool,
+    /// Congestion controller of the storage connections the store establishes to the upstream,
+    /// which paces what the server sends there, such as the content it writes through: `bbr` or
+    /// `cubic`. A connection to the upstream already established is reused as it is. Defaults to
+    /// BBR.
+    #[serde(default)]
+    pub congestion_algorithm: CongestionAlgorithm,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1034,6 +1267,22 @@ pub struct ReplicatedStoreSettings {
     /// refreshed.
     #[serde(default = "default_peer_initial_cwnd_bytes")]
     pub initial_cwnd_bytes: InitialCwndBytes,
+    /// Congestion controller of each connection a client establishes to the remote's internal QUIC
+    /// endpoint, which paces what this server sends there, such as the content it replicates:
+    /// `bbr` or `cubic`. Defaults to Cubic, which shrinks the window only on packet loss, so a
+    /// connection that sits quiet between replication bursts keeps its window rather than having
+    /// it drained.
+    #[serde(default = "default_replicated_store_congestion_algorithm")]
+    pub congestion_algorithm: CongestionAlgorithm,
+    /// How long a response from the remote may take to start arriving after its request, which
+    /// includes the remote's handling and the round trip, or to arrive once started, or a request
+    /// may wait to be written, before the response is logged as slow. Unset, no response is
+    /// logged. The log is rate limited; the response metrics record every response either way.
+    pub slow_response_threshold_ms: Option<u64>,
+}
+
+fn default_replicated_store_congestion_algorithm() -> CongestionAlgorithm {
+    CongestionAlgorithm::Cubic
 }
 
 fn default_replicated_store_num_clients() -> NonZeroUsize {

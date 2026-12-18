@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::future::Shared;
+use lore_base::cancellation::unless_cancelled;
 use lore_base::lore_spawn_net;
 use lore_base::retry::Retry;
 use lore_base::retry::retry;
@@ -18,6 +19,7 @@ use lore_transport::SessionPool;
 use lore_transport::StorageSession;
 use lore_transport::connection::RECONNECT_MAX_DELAY;
 use lore_transport::connection::RECONNECT_START_DELAY;
+use lore_transport::quic::client::CongestionAlgorithm;
 use tokio::time::Instant;
 
 use crate::errors::is_refusal;
@@ -31,16 +33,52 @@ pub fn connect<'a>(
     identity: &'a str,
     repository: crate::lore::RepositoryId,
 ) -> impl Future<Output = Result<Arc<Connection>, ProtocolError>> + 'a {
-    connect_over(remote_url, identity, repository, None)
+    connect_over(remote_url, identity, repository, None, None)
+}
+
+/// [`connect`], giving up the wait for a connect at a cancel of the current call, with
+/// `Cancelled`. A connection the connection cache holds is taken at once. Otherwise the connect runs
+/// as the library's work ([`shared_connect`]), to its end whether or not the call waits for it, and
+/// caches the connection it establishes.
+#[lore_macro::test_pub]
+pub(crate) async fn connect_unless_cancelled(
+    remote_url: &str,
+    identity: &str,
+    repository: RepositoryId,
+) -> Result<Arc<Connection>, ProtocolError> {
+    let cached = {
+        let execution = crate::lore::execution_context();
+        let globals = execution.globals();
+        lore_transport::connection::cached_connection(
+            remote_url,
+            identity,
+            globals.identity_token(),
+            globals.access_token(),
+            globals.auth_mode,
+        )
+    };
+    if let Some(connection) = cached {
+        take_server_compression_mode(&connection);
+        return Ok(connection);
+    }
+    let remote_url = remote_url.to_string();
+    let identity = identity.to_string();
+    unless_cancelled(shared_connect(async move {
+        connect(&remote_url, &identity, repository).await
+    }))
+    .await?
 }
 
 /// [`connect`], asking for `storage_connections` storage connections where it opens a new
-/// connection, or for the execution's count where `None`.
+/// connection, or for the execution's count where `None`, and for `congestion_algorithm` as the
+/// controller they run, or the one the process names where `None`
+/// ([`lore_transport::connect`]).
 async fn connect_over(
     remote_url: &str,
     identity: &str,
     repository: crate::lore::RepositoryId,
     storage_connections: Option<usize>,
+    congestion_algorithm: Option<CongestionAlgorithm>,
 ) -> Result<Arc<Connection>, ProtocolError> {
     let execution = crate::lore::execution_context();
     let globals = execution.globals();
@@ -52,6 +90,7 @@ async fn connect_over(
         globals.identity_token(),
         globals.access_token(),
         globals.auth_mode,
+        congestion_algorithm,
     )
     .await?;
     take_server_compression_mode(&connection);
@@ -70,36 +109,63 @@ pub struct RemoteConnections {
     /// The storage connections a connect asks for where it opens a new connection, or the
     /// execution's count where `None`.
     storage_connections: Option<usize>,
+    /// The congestion controller the storage connections of a connection a connect establishes
+    /// run, or the one the process names where `None`. A connection already cached is reused as
+    /// it is.
+    congestion_algorithm: Option<CongestionAlgorithm>,
     connect: Connect,
     connections: parking_lot::Mutex<HashMap<RepositoryId, Remote>>,
 }
 
 /// How [`RemoteConnections`] connects to its remote, as its identity, for a repository, asking for
-/// its storage connections.
+/// its storage connections and their congestion controller.
 pub type Connect = fn(
     Arc<str>,
     Arc<str>,
     RepositoryId,
     Option<usize>,
+    Option<CongestionAlgorithm>,
 ) -> BoxFuture<'static, Result<Arc<Connection>, ProtocolError>>;
 
 /// A connect shared by every caller awaiting it.
 #[lore_macro::test_pub]
 pub(crate) type RemoteFuture = Shared<BoxFuture<'static, Result<Arc<Connection>, ProtocolError>>>;
 
-/// `connect` run as a task of its own on the network runtime and shared by every caller awaiting
-/// it, so it runs to its end whichever of them drop.
+/// `connect` run as a task of its own on the network runtime, outside the call that starts it, and
+/// shared by every caller awaiting it, so it runs to its end whichever of them drop.
 pub(crate) fn shared_connect(
     connect: impl Future<Output = Result<Arc<Connection>, ProtocolError>> + Send + 'static,
 ) -> RemoteFuture {
-    let handle = lore_spawn_net!(connect);
+    let handle = lore_base::runtime::outside_call(|| lore_spawn_net!(connect));
+    async move { joined(handle).await }.boxed().shared()
+}
+
+/// [`shared_connect`] started by its first poll rather than now, and run outside this call, in the
+/// `LORE_CONTEXT` [`lore_base::runtime::outside_call`] gives it, whichever task polls it first.
+#[lore_macro::test_pub]
+pub(crate) fn lazy_shared_connect(
+    connect: impl Future<Output = Result<Arc<Connection>, ProtocolError>> + Send + 'static,
+) -> RemoteFuture {
+    let context = lore_base::runtime::outside_call(lore_base::runtime::try_lore_context);
     async move {
-        handle
-            .await
-            .unwrap_or_else(|_| Err(ProtocolError::internal("connect task failed")))
+        let handle = match context {
+            Some(context) => {
+                lore_base::runtime::LORE_CONTEXT.sync_scope(context, || lore_spawn_net!(connect))
+            }
+            None => lore_spawn_net!(connect),
+        };
+        joined(handle).await
     }
     .boxed()
     .shared()
+}
+
+async fn joined(
+    handle: tokio::task::JoinHandle<Result<Arc<Connection>, ProtocolError>>,
+) -> Result<Arc<Connection>, ProtocolError> {
+    handle
+        .await
+        .unwrap_or_else(|_| Err(ProtocolError::internal("connect task failed")))
 }
 
 /// The connection [`RemoteConnections`] holds for one repository. A connect's back-off is the
@@ -130,9 +196,21 @@ impl RemoteConnections {
             remote_url: Arc::from(remote_url.into()),
             identity: Arc::from(identity.unwrap_or_default()),
             storage_connections: None,
-            connect: |remote_url, identity, repository, storage_connections| {
+            congestion_algorithm: None,
+            connect: |remote_url,
+                      identity,
+                      repository,
+                      storage_connections,
+                      congestion_algorithm| {
                 async move {
-                    connect_over(&remote_url, &identity, repository, storage_connections).await
+                    connect_over(
+                        &remote_url,
+                        &identity,
+                        repository,
+                        storage_connections,
+                        congestion_algorithm,
+                    )
+                    .await
                 }
                 .boxed()
             },
@@ -144,6 +222,13 @@ impl RemoteConnections {
     /// than the execution's count where it opens a new connection.
     pub fn connecting_over(mut self, storage_connections: usize) -> Self {
         self.storage_connections = Some(storage_connections);
+        self
+    }
+
+    /// These connections, whose storage connections run `congestion_algorithm` rather than the one
+    /// the process names where a connect establishes a connection.
+    pub fn congestion_algorithm(mut self, congestion_algorithm: CongestionAlgorithm) -> Self {
+        self.congestion_algorithm = Some(congestion_algorithm);
         self
     }
 
@@ -248,6 +333,7 @@ impl RemoteConnections {
                         self.identity.clone(),
                         repository,
                         self.storage_connections,
+                        self.congestion_algorithm,
                     ));
                     connections.insert(
                         repository,

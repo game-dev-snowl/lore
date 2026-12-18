@@ -18,12 +18,15 @@
 //! - Session pools: the pool a context holds and reuses, and the endpoint it takes pools from
 //!   where one is set, over a detached connection.
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use lore_base::error::Disconnected;
 use lore_base::error::NoRemote;
 use lore_base::runtime::LORE_CONTEXT;
+use lore_base::test_util::TempDir;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::FragmentFlags;
@@ -33,17 +36,26 @@ use lore_revision::immutable::read_options_from_repository;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::lore::RepositoryId;
 use lore_revision::protocol::RemoteFuture;
+use lore_revision::repository::MountKind;
 use lore_revision::repository::RemoteState;
+use lore_revision::repository::RemoteStatus;
+use lore_revision::repository::RepositoryConfig;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::test_util::context_with_state;
 use lore_storage::options::ReadOptions;
+use lore_transport::Connection;
 use lore_transport::ProtocolError;
 
 use super::test_helpers::built_context;
+use super::test_helpers::cached_remote_url;
 use super::test_helpers::counted_endpoint;
 use super::test_helpers::store_fragment;
+use super::test_helpers::with_auth_path;
 use crate::helper::setup_test_execution;
 use crate::helper::test_execution_with;
+use crate::immutable::serving::Serving;
+use crate::immutable::serving::remote_copy;
+use crate::immutable::serving::serving_remote;
 
 fn disconnected() -> ProtocolError {
     ProtocolError::from(Disconnected)
@@ -245,28 +257,49 @@ async fn the_endpoint_replaces_a_stale_pool() {
         .await;
 }
 
-/// A link context keeps the local reads and the endpoint of the context it is derived from, and
-/// asks the endpoint for a pool on the link's partition.
+/// A link context keeps the local reads, the trust of the remote and the endpoint of the context it
+/// is derived from, and asks the endpoint for a pool on the link's partition. Each context trusts
+/// the remote where the call's globals don't, and the reverse, so the link reads with the context's
+/// trust only where it keeps it.
 #[tokio::test]
-async fn a_link_context_keeps_the_local_reads_and_the_endpoint() {
+async fn a_link_context_keeps_the_local_reads_the_remote_trust_and_the_endpoint() {
     type Build = fn(RepositoryContext) -> RepositoryContext;
-    let builds: [(Build, (bool, bool, bool)); 2] = [
-        (RepositoryContext::reading_remote_only, (false, true, false)),
-        (RepositoryContext::strict_local_reads, (true, false, true)),
+    let builds: [(Build, (bool, bool, bool, bool)); 2] = [
+        (
+            RepositoryContext::reading_remote_only,
+            (false, true, false, true),
+        ),
+        (
+            RepositoryContext::strict_local_reads,
+            (true, false, true, false),
+        ),
     ];
-    LORE_CONTEXT
-        .scope(setup_test_execution(), async {
-            for (build, expected) in builds {
+    for (build, expected) in builds {
+        let trust = expected.3;
+        let globals = LoreGlobalArgs {
+            trust_remote: u8::from(!trust),
+            ..LoreGlobalArgs::default()
+        };
+        LORE_CONTEXT
+            .scope(test_execution_with(globals), async {
                 let link_id: RepositoryId = Context::from(uuid::Uuid::now_v7()).into();
                 let (endpoint, connection) = counted_endpoint(link_id).await;
-                let context =
-                    built_context(|context| build(context).with_remote_endpoint(endpoint.clone()))
-                        .await;
+                let context = built_context(|context| {
+                    build(context)
+                        .with_remote_trust(trust)
+                        .with_remote_endpoint(endpoint.clone())
+                })
+                .await;
                 let link = context.to_link_context(link_id).await;
 
                 let options = read_options_from_repository(&link);
                 assert_eq!(
-                    (options.local, options.no_local_write, options.strict_local),
+                    (
+                        options.local,
+                        options.no_local_write,
+                        options.strict_local,
+                        options.trust_remote
+                    ),
                     expected
                 );
                 let pool = link
@@ -280,9 +313,9 @@ async fn a_link_context_keeps_the_local_reads_and_the_endpoint() {
                         .get(link_id, "c1")
                         .is_some_and(|held| Arc::ptr_eq(&held, &pool))
                 );
-            }
-        })
-        .await;
+            })
+            .await;
+    }
 }
 
 /// Only the terminal no-remote state answers yes. A failure and a connect
@@ -314,6 +347,258 @@ async fn a_held_state_lock_does_not_answer_offline() {
     assert!(!context.is_offline());
     drop(guard);
     assert!(context.is_offline());
+}
+
+/// The configuration naming the remote at `remote_url`.
+fn remote_config(remote_url: String) -> RepositoryConfig {
+    RepositoryConfig {
+        remote_url: Some(remote_url),
+        ..Default::default()
+    }
+}
+
+/// A connected context keeps its connection, whatever the configuration names.
+#[tokio::test]
+async fn a_connected_context_keeps_its_connection_on_reconnect() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let held = Connection::detached(Vec::new());
+            let config = remote_config(cached_remote_url(Connection::detached(Vec::new())));
+            let context = context_with_state(RemoteState::Connected(held.clone())).await;
+
+            context.reconnect_if_lost(&config);
+            let remote = context.remote().await.expect("the context is connected");
+
+            assert!(Arc::ptr_eq(&remote, &held));
+        })
+        .await;
+}
+
+/// A context whose connection went stale, as one does once the transport gives up reconnecting
+/// it, reaches a new connection on reconnect.
+#[tokio::test]
+async fn a_context_whose_connection_went_stale_reconnects() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let stale = Connection::detached(Vec::new());
+            stale.stale.store(true, Ordering::Relaxed);
+            let fresh = Connection::detached(Vec::new());
+            let config = remote_config(cached_remote_url(fresh.clone()));
+            let context = context_with_state(RemoteState::Connected(stale)).await;
+
+            context.reconnect_if_lost(&config);
+            let remote = context.remote().await.expect("the context reconnects");
+
+            assert!(Arc::ptr_eq(&remote, &fresh));
+        })
+        .await;
+}
+
+/// A context whose connect failed reads through the connect armed in its place, not the storage
+/// session it held for the failed one.
+#[tokio::test]
+async fn a_context_reads_through_a_connect_armed_after_one_failed() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (source, address, _) = remote_copy(b"held by the remote alone", 3, 0).await;
+            let context =
+                context_with_state(RemoteState::Pending(ready_remote(Err(disconnected())))).await;
+            let failed = load_raw(
+                context.clone(),
+                address,
+                read_options_from_repository(&context),
+            )
+            .await;
+            let storage = serving_remote(&source, Serving::default());
+            let url = cached_remote_url(Connection::detached(vec![storage]));
+
+            context.reconnect_if_lost(&remote_config(url));
+            let read = load_raw(
+                context.clone(),
+                address,
+                read_options_from_repository(&context),
+            )
+            .await;
+
+            assert!(failed.is_err());
+            assert_eq!(
+                read.expect("the read reaches the remote").1.as_ref(),
+                b"held by the remote alone"
+            );
+        })
+        .await;
+}
+
+/// A reconnect runs in the execution context that armed it, so it reads the credential store of
+/// that call, whichever call polls it first.
+#[tokio::test]
+async fn a_reconnect_runs_in_the_context_that_armed_it() {
+    let armed_with = TempDir::new("lore-remote-armed-auth-");
+    let polled_with = TempDir::new("lore-remote-polled-auth-");
+    let connection = Connection::detached(Vec::new());
+    let context = LORE_CONTEXT
+        .scope(with_auth_path(&armed_with), async {
+            let config = remote_config(cached_remote_url(connection.clone()));
+            let context = context_with_state(RemoteState::Failed(disconnected())).await;
+            context.reconnect_if_lost(&config);
+            context
+        })
+        .await;
+
+    let remote = LORE_CONTEXT
+        .scope(with_auth_path(&polled_with), context.remote())
+        .await;
+
+    assert!(Arc::ptr_eq(
+        &remote.expect("the connect finds the connection of the arming call"),
+        &connection
+    ));
+}
+
+/// The context of a repository mounted as `mount` in `parent`, as a command builds it.
+async fn mounted_context(
+    parent: &RepositoryContext,
+    id: RepositoryId,
+    mount: MountKind,
+) -> Arc<RepositoryContext> {
+    match mount {
+        MountKind::Link => parent.to_link_context(id).await,
+        MountKind::Layer => parent.to_layer_context(id).await,
+    }
+}
+
+/// A context `mount` builds from a parent whose connect is pending connects through that connect
+/// only once it is used, and answers what it answers.
+async fn assert_mounted_context_connects_through_its_parent_when_used<F>(mount: F)
+where
+    F: AsyncFnOnce(&RepositoryContext, RepositoryId) -> Arc<RepositoryContext>,
+{
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let polled = Arc::new(AtomicBool::new(false));
+            let connect = {
+                let polled = polled.clone();
+                async move {
+                    polled.store(true, Ordering::SeqCst);
+                    Err(disconnected())
+                }
+                .boxed()
+                .shared()
+            };
+            let parent = context_with_state(RemoteState::Pending(connect)).await;
+
+            let mounted = mount(&parent, RepositoryId::from([4; 16])).await;
+            tokio::task::yield_now().await;
+            let polled_before_use = polled.load(Ordering::SeqCst);
+            let remote = mounted.remote().await;
+
+            assert!(
+                !polled_before_use,
+                "the parent's connect is not polled before the context is used"
+            );
+            assert!(matches!(remote, Err(ProtocolError::Disconnected(_))));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_context_mounted_on_first_use_connects_through_its_parent_when_used() {
+    assert_mounted_context_connects_through_its_parent_when_used(async |parent, id| {
+        parent.to_mounted_context_on_first_use(id, MountKind::Link)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_link_context_does_not_poll_its_parents_connect_until_used() {
+    assert_mounted_context_connects_through_its_parent_when_used(async |parent, id| {
+        mounted_context(parent, id, MountKind::Link).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_layer_context_does_not_poll_its_parents_connect_until_used() {
+    assert_mounted_context_connects_through_its_parent_when_used(async |parent, id| {
+        mounted_context(parent, id, MountKind::Layer).await
+    })
+    .await;
+}
+
+/// A parent with no remote gives mounted contexts with none, which answer offline at once.
+#[tokio::test]
+async fn a_link_context_of_an_offline_parent_is_offline() {
+    let parent = context_with_state(RemoteState::Offline).await;
+    for mount in [MountKind::Link, MountKind::Layer] {
+        let mounted = mounted_context(&parent, RepositoryId::from([4; 16]), mount).await;
+
+        assert!(mounted.is_offline());
+        assert!(matches!(
+            mounted.remote_status().await,
+            RemoteStatus::Offline
+        ));
+    }
+}
+
+/// A parent whose connect failed gives mounted contexts that report the same failure.
+#[tokio::test]
+async fn a_link_context_of_a_failed_parent_has_failed() {
+    let parent = context_with_state(RemoteState::Failed(disconnected())).await;
+    for mount in [MountKind::Link, MountKind::Layer] {
+        let mounted = mounted_context(&parent, RepositoryId::from([4; 16]), mount).await;
+
+        assert!(matches!(
+            mounted.remote_status().await,
+            RemoteStatus::Failed(ProtocolError::Disconnected(_))
+        ));
+    }
+}
+
+/// A connected parent's connection serves mounted contexts at once.
+#[tokio::test]
+async fn a_link_context_of_a_connected_parent_shares_its_connection() {
+    let connection = Connection::detached(Vec::new());
+    let parent = context_with_state(RemoteState::Connected(connection.clone())).await;
+    for mount in [MountKind::Link, MountKind::Layer] {
+        let mounted = mounted_context(&parent, RepositoryId::from([4; 16]), mount).await;
+
+        let remote = mounted.remote().await.expect("the parent is connected");
+        assert!(Arc::ptr_eq(&remote, &connection));
+    }
+}
+
+/// A caller that awaited a connect which failed leaves the connect armed in its place since as it
+/// is, rather than promoting the old failure over it.
+#[tokio::test]
+async fn an_awaited_connect_does_not_promote_over_one_armed_since() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (fail, failed) = tokio::sync::oneshot::channel::<()>();
+            let first = async move {
+                let _ = failed.await;
+                Err(disconnected())
+            }
+            .boxed()
+            .shared();
+            let context = context_with_state(RemoteState::Pending(first)).await;
+            let mut waiting = Box::pin(context.remote());
+            assert!(futures::poll!(&mut waiting).is_pending());
+            fail.send(()).expect("the first connect is awaited");
+            let promoted = context.remote().await;
+            let connection = Connection::detached(Vec::new());
+            context.reconnect_if_lost(&remote_config(cached_remote_url(connection.clone())));
+
+            let waited = waiting.await;
+            let remote = context.remote().await;
+
+            assert!(matches!(promoted, Err(ProtocolError::Disconnected(_))));
+            assert!(matches!(waited, Err(ProtocolError::Disconnected(_))));
+            assert!(Arc::ptr_eq(
+                &remote.expect("the connect armed since reaches the remote"),
+                &connection
+            ));
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -466,4 +751,44 @@ async fn cancelled_awaiter_does_not_break_subsequent_callers() {
     assert!(matches!(result, Err(ProtocolError::Disconnected(_))));
     let state = ctx.remote.read().await;
     assert!(matches!(*state, RemoteState::Failed(_)));
+}
+
+/// **A cancel stops a caller waiting for the pending connect** of a context, a caller with no
+/// cancel waiting on the same connect is unaffected, and a later caller takes the connection the
+/// connect established.
+#[tokio::test]
+async fn a_cancel_stops_a_caller_waiting_for_the_pending_connect() {
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let connection = lore_transport::Connection::detached(Vec::new());
+    let established = connection.clone();
+    let gated: BoxFuture<'static, _> = async move {
+        let _ = released.await;
+        Ok::<_, ProtocolError>(established)
+    }
+    .boxed();
+    let ctx = context_with_state(RemoteState::Pending(gated.shared())).await;
+    let mut waiting = std::pin::pin!(ctx.remote());
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+
+    let (answer, sites) =
+        super::repository_lock_tests::cancelled_at_its_first_wait(ctx.remote_unless_cancelled())
+            .await;
+    assert!(
+        matches!(answer, Err(ProtocolError::Cancelled(_))),
+        "{:?}",
+        answer.err()
+    );
+    assert!(
+        crate::remote_wait::one_wait_in(&sites, "repository.rs"),
+        "{sites:?}"
+    );
+
+    release.send(()).expect("the connect is still pending");
+    let waited = waiting.await.expect("the caller with no cancel connects");
+    assert!(Arc::ptr_eq(&waited, &connection));
+    let later = ctx
+        .remote_unless_cancelled()
+        .await
+        .expect("a later caller connects");
+    assert!(Arc::ptr_eq(&later, &connection));
 }

@@ -4,14 +4,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lore_base::types::BranchPoint;
+use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
+use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::allow_all_repositories;
 use lore_server::grpc::get_write_token;
 use lore_server::grpc::handlers::branch_push;
+use lore_storage::ImmutableStore;
+use lore_storage::MutableStore;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::store::test_support::GatedLoadStore;
@@ -33,6 +38,22 @@ pub fn setup_test_execution() -> std::sync::Arc<lore_revision::interface::Execut
 pub fn allow_all_authorizer()
 -> std::sync::Arc<dyn lore_server::authnz::repository_authorizer::RepositoryAuthorizer> {
     std::sync::Arc::new(lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer)
+}
+
+/// Admits the caller to the request's repository and to no repository a link
+/// points into.
+pub struct HostOnlyAuthorizer;
+
+#[async_trait::async_trait]
+impl lore_server::authnz::repository_authorizer::RepositoryAuthorizer for HostOnlyAuthorizer {
+    async fn check_repository_access(
+        &self,
+        _token: Option<&lore_server::authnz::repository_authorizer::VerifiedToken<'_>>,
+        _repository_id: RepositoryId,
+        _action: lore_server::authnz::repository_authorizer::Action,
+    ) -> Result<(), tonic::Status> {
+        Ok(())
+    }
 }
 
 /// Every push permitted, protected branches included: for tests of `push`
@@ -75,6 +96,7 @@ pub async fn create_test_branch(
 
     let latest = branch_push::push(
         repository_context.clone(),
+        None,
         main,
         state_hash,
         PUSH_ANY,
@@ -82,7 +104,11 @@ pub async fn create_test_branch(
         false,
         branch::DEFAULT_HISTORY_STEP_SIZE,
         lore_server::grpc::server::RevisionListAcceleration::default(),
-        &mut branch_push::PushReport::new(branch_push::PushHandler::Legacy, Default::default()),
+        &mut branch_push::PushReport::new(
+            branch_push::PushHandler::Legacy,
+            Default::default(),
+            branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
     )
     .await
     .expect("Failed to push latest revision")
@@ -192,4 +218,35 @@ pub async fn wait_for_message<T: PartialEq + std::fmt::Debug>(
 ) {
     let next = tokio::time::timeout(Duration::from_secs(10), received.recv()).await;
     assert_eq!(next.ok().flatten(), Some(message), "{expected}");
+}
+
+/// A channel to the service at `url`, with the default client settings. It
+/// dials on its first call, so building it makes no connection.
+pub(crate) fn auth_channel(url: &str) -> tonic::transport::Channel {
+    lore_server::authnz::auth::auth_service_channel(
+        url,
+        "auth service",
+        &lore_server::settings::AuthServiceClientSettings::DEFAULT,
+    )
+    .expect("a channel to a well-formed URL")
+}
+
+/// In-memory stores holding `ids`, registered the way `repository
+/// create` registers a new partition.
+pub async fn stores_holding(
+    ids: &[RepositoryId],
+) -> (Arc<dyn ImmutableStore>, Arc<dyn MutableStore>) {
+    let (immutable, mutable) = repository::create_client_memory_stores().await.unwrap();
+    let context = Arc::new(RepositoryContext::new_server_context(
+        immutable.clone(),
+        mutable.clone(),
+        Context::default().into(),
+        allow_all_repositories(),
+    ));
+    for (index, id) in ids.iter().enumerate() {
+        repository::store_name_to_id(context.clone(), format!("repository-{index}"), *id)
+            .await
+            .unwrap();
+    }
+    (immutable, mutable)
 }

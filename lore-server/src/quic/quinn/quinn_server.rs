@@ -34,6 +34,7 @@ use tracing::warn;
 
 use crate::protocol::attribute_map::AttributeMap;
 use crate::protocol::attribute_map::ConnectionId;
+use crate::protocol::attribute_map::QuinnConnection;
 use crate::quic::StreamDataHandler;
 use crate::quic::StreamHandlerFactory;
 use crate::quic::initial_cwnd::InitialCwndBytes;
@@ -101,24 +102,21 @@ impl QuinnServer {
             transport_config.max_idle_timeout(Some(settings.idle_timeout.try_into()?));
             transport_config.keep_alive_interval(Some(settings.keep_alive));
 
-            let bandwidth_estimate = settings.transport_bits_per_second / 8;
-            let recv_window = (bandwidth_estimate / 1000) * settings.transport_rtt;
-            // Any stream can use at most 25% of available recv window
-            let stream_recv_window = recv_window / 4;
-            let send_window = recv_window;
-            info!("QUIC stream recv window: {stream_recv_window}");
-            info!("QUIC recv window: {recv_window}");
-            info!("QUIC send window: {send_window}");
+            let windows = settings.transport_windows()?;
+            info!(
+                stream_recv_window = windows.stream_receive.into_inner(),
+                recv_window = windows.receive.into_inner(),
+                send_window = windows.send,
+                "QUIC windows"
+            );
             transport_config
-                .stream_receive_window(VarInt::from_u32(stream_recv_window as u32))
-                .receive_window(VarInt::from_u32(recv_window as u32))
-                .send_window(send_window as u64)
-                .datagram_receive_buffer_size(None)
-                .datagram_send_buffer_size(0);
+                .stream_receive_window(windows.stream_receive)
+                .receive_window(windows.receive)
+                .send_window(windows.send);
             transport_config.congestion_controller_factory(
                 settings.congestion_algorithm.controller_factory(
                     settings.initial_cwnd.map(InitialCwndBytes::get),
-                    send_window as u64,
+                    windows.send,
                 ),
             );
             transport_config
@@ -450,6 +448,7 @@ async fn handle_conn(
     let context = Arc::new(AttributeMap::default());
     context.insert(conn_span.clone());
     context.insert(ConnectionId(connection_id));
+    context.insert(QuinnConnection(connection.clone()));
 
     let _stats_guard = track_connection_stats(
         service_name,

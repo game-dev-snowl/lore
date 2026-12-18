@@ -35,14 +35,15 @@
 
 use std::sync::Arc;
 
+use lore_base::cancellation::CancellationCheck;
 use lore_base::error::AddressNotFound;
-use lore_base::lore_spawn;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Partition;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
+use lore_revision::event::LoreErrorDetail;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
 use lore_revision::lore_debug;
@@ -52,22 +53,30 @@ use lore_storage::immutable_store::CopyBehavior;
 use lore_storage::options::ReadOptions;
 use lore_storage::read::load_fragment;
 use lore_transport::ProtocolError;
-use tokio::task::JoinSet;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
 use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
-use crate::storage::item_detail;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One copy item — relocate content from `(source_partition, source_address)` to
 /// `(target_partition, source_address.hash, target_context)`, preserving the content hash.
 #[repr(C)]
 #[derive(
-    Copy, Clone, Default, Debug, PartialEq, ValidateText, bitcode::Encode, bitcode::Decode,
+    Copy,
+    Clone,
+    Default,
+    Debug,
+    PartialEq,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
 )]
 pub struct LoreStorageCopyItem {
     /// Caller-chosen id echoed back in `COPY_ITEM_COMPLETE`
@@ -86,7 +95,16 @@ pub struct LoreStorageCopyItem {
 
 /// Arguments for `lore_storage_copy`.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(copy_local)]
 pub struct LoreStorageCopyArgs {
     /// Open storage handle
@@ -96,12 +114,12 @@ pub struct LoreStorageCopyArgs {
 }
 
 /// Copy content between partitions for one or more items.
-pub async fn copy(
+pub fn copy(
     globals: LoreGlobalArgs,
     args: LoreStorageCopyArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, copy_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, copy_local)
 }
 
 async fn copy_local(
@@ -111,7 +129,7 @@ async fn copy_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -137,7 +155,11 @@ async fn copy_local(
                         unique_sources.insert(item.source_partition);
                     }
                 }
+                let cancellation = CancellationCheck::current();
                 for source_partition in unique_sources {
+                    if cancellation.check().is_err() {
+                        break;
+                    }
                     store.ensure_partition_authorized(source_partition).await;
                 }
             }
@@ -146,37 +168,20 @@ async fn copy_local(
             let mut reuse = crate::storage::store::SessionReuse::default();
             let mut local_mirror_errors = 0usize;
 
-            let call_result = if let [item] = items {
-                let session =
-                    reuse.session_for(&store, item.target_partition, !effective.no_remote);
-                let outcome = copy_item(store, *item, effective, session).await;
-                local_mirror_errors += usize::from(outcome.local_mirror_failed);
-                let mut outcomes = crate::storage::ItemOutcomes::default();
-                outcomes.push(outcome.result);
-                outcomes.into_call_result(total, "copy")
-            } else {
-                let mut tasks: JoinSet<CopyOutcome> = JoinSet::new();
-                for item in items.iter().copied() {
+            let outcomes = crate::storage::fan_out_items!(
+                @outcomes items,
+                |&item| {
                     let session =
                         reuse.session_for(&store, item.target_partition, !effective.no_remote);
-                    let store = store.clone();
-                    lore_spawn!(tasks, async move {
-                        copy_item(store, item, effective, session).await
-                    });
-                }
-                let mut outcomes = crate::storage::ItemOutcomes::default();
-                while let Some(joined) = tasks.join_next().await {
-                    let outcome = joined.unwrap_or_else(|err| {
-                        CopyOutcome::settled(Err(StorageError::internal_with_context(
-                            err,
-                            "joining copy item task",
-                        )))
-                    });
-                    outcomes.push(outcome.result);
+                    copy_item(store.clone(), item, effective, session)
+                },
+                settle = |outcome| {
                     local_mirror_errors += usize::from(outcome.local_mirror_failed);
-                }
-                outcomes.into_call_result(total, "copy")
-            };
+                    outcome.result
+                },
+                unstarted = |item| emit_complete(item, Err(unstarted_item())),
+            );
+            let call_result = outcomes.into_call_result(total, "copy");
 
             if local_mirror_errors > 0 {
                 lore_debug!(
@@ -185,7 +190,7 @@ async fn copy_local(
             }
             call_result
         },
-    )
+    ))
     .await
 }
 
@@ -372,7 +377,7 @@ fn emit_complete(
         target_partition: item.target_partition,
         source_address,
         target_context: item.target_context,
-        error: item_detail(&result),
+        error: LoreErrorDetail::from_result(&result),
     })
     .send();
     result

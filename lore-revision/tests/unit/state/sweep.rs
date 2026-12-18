@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Tests for the sweep of detached slots (C15): what it frees and what it never follows, the flags
+//! Tests for the sweep of detached slots: what it frees and what it never follows, the flags
 //! that bring a block to it, what the served sweep keeps, and the reclaim count that makes older
 //! marks and absences stale.
 
@@ -256,7 +256,13 @@ async fn a_sweep_frees_a_pending_subtree_once() {
         }
         sweep(&state, &repository).await;
         let marked = state
-            .node_discard_pending(repository.clone(), p, ROOT_NODE, hash_string("p"))
+            .node_discard_pending(
+                repository.clone(),
+                p,
+                ROOT_NODE,
+                hash_string("p"),
+                &mut Vec::new(),
+            )
             .await
             .expect("the pending discard runs");
         assert_eq!(marked, Some(3));
@@ -473,6 +479,37 @@ async fn a_sweep_that_frees_makes_older_marks_and_absences_stale() {
         );
         let fresh = absence("k");
         assert_eq!(attach("k", &fresh).await, 0, "a fresh absence stands");
+    })
+    .await;
+}
+
+/// A mark stands unchanged while only the prepends its holder counted changed the chain, and not
+/// once an add it did not count landed, nor once a sweep freed a slot, though the slot was
+/// detached before the mark and the chain's count stands.
+#[tokio::test]
+async fn a_mark_is_unchanged_until_an_uncounted_add_or_a_freeing_sweep() {
+    with_state(|repository, state| async move {
+        let d = add(&state, &repository, ROOT_NODE, directory("d"), "d").await;
+        let a = add(&state, &repository, d, file("a"), "a").await;
+        detach(&state, &repository, a).await;
+        let (_, mark) = state
+            .node_children_with_name_hash_marked(repository.clone(), d)
+            .await
+            .expect("the listing");
+        let mut mark = mark.expect("a directory's listing is marked");
+        assert!(mark.unchanged(&state), "nothing changed since the mark");
+        add(&state, &repository, d, file("b"), "b").await;
+        assert!(!mark.unchanged(&state), "an add the holder did not count");
+        mark.count_own_prepend();
+        assert!(
+            mark.unchanged(&state),
+            "the add counted as the holder's own"
+        );
+        assert_eq!(sweep(&state, &repository).await.file_count, 1);
+        assert!(
+            !mark.unchanged(&state),
+            "a sweep freed a slot since the mark"
+        );
     })
     .await;
 }
@@ -698,7 +735,13 @@ async fn a_sweep_freeing_only_a_pending_subtree_makes_older_marks_stale() {
         let before = state.reclaims();
         assert_eq!(
             state
-                .node_discard_pending(repository.clone(), p, ROOT_NODE, hash_string("p"))
+                .node_discard_pending(
+                    repository.clone(),
+                    p,
+                    ROOT_NODE,
+                    hash_string("p"),
+                    &mut Vec::new()
+                )
                 .await
                 .expect("the pending discard runs"),
             Some(1)

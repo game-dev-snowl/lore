@@ -1,12 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::DateTime;
 use clap::Args;
 use clap::Subcommand;
-use lore::auth::LoreAuthUserInfoArgs;
 use lore::call_delegation::run_command;
 use lore::interface::LoreArray;
 use lore::interface::LoreEvent;
@@ -21,6 +18,7 @@ use parking_lot::Mutex;
 use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
+use crate::commands::auth;
 use crate::println;
 use crate::styling::CommonStyles;
 use crate::styling::LogStyles;
@@ -156,7 +154,7 @@ fn handle_lock_status(globals: LoreGlobalArgs, args: &FileLockStatusArgs) -> u8 
                 );
             }
             LoreEvent::LockFileStatus(data) => {
-                let timestamp = parse_timestamp(data.locked_at);
+                let timestamp = util::rfc2822_display(data.locked_at).unwrap_or_default();
 
                 status_data_clone.lock().push(LockEventData {
                     branch: String::default(),
@@ -177,10 +175,9 @@ fn handle_lock_status(globals: LoreGlobalArgs, args: &FileLockStatusArgs) -> u8 
 
     let display_path = util::cwd_relativizer(&globals);
 
-    let auth_data = resolve_user_ids(globals, status_data.clone());
+    let auth_data = auth::resolve_user_ids(globals, owners(&status_data));
 
     let status_data = status_data.lock();
-    let auth_data = auth_data.lock();
     for data in status_data.iter() {
         let owner = auth_data.get(&data.owner).unwrap_or(&data.owner);
         println!(
@@ -210,7 +207,7 @@ fn handle_lock_query(globals: LoreGlobalArgs, args: &FileLockQueryArgs) -> u8 {
                 println!("{}Locks found:{}", CommonStyles::HEADERS, anstyle::Reset);
             }
             LoreEvent::LockFileQuery(data) => {
-                let timestamp = parse_timestamp(data.locked_at);
+                let timestamp = util::rfc2822_display(data.locked_at).unwrap_or_default();
 
                 query_data_clone.lock().push(LockEventData {
                     branch: data.branch.to_string(),
@@ -228,9 +225,8 @@ fn handle_lock_query(globals: LoreGlobalArgs, args: &FileLockQueryArgs) -> u8 {
 
     let display_path = util::cwd_relativizer(&globals);
 
-    let auth_data = resolve_user_ids(globals, query_data.clone());
+    let auth_data = auth::resolve_user_ids(globals, owners(&query_data));
     let query_data = query_data.lock();
-    let auth_data = auth_data.lock();
     for data in query_data.iter() {
         let owner = auth_data.get(&data.owner).unwrap_or(&data.owner);
         println!(
@@ -296,44 +292,9 @@ pub fn handle_lock_file_commands(globals: LoreGlobalArgs, cmd: &LockFileCommands
     }
 }
 
-fn parse_timestamp(timestamp: u64) -> String {
-    DateTime::from_timestamp_millis(timestamp as i64)
-        .map(|time| time.to_rfc2822())
-        .unwrap_or_default()
-}
-
-fn resolve_user_ids(
-    globals: LoreGlobalArgs,
-    data: Arc<Mutex<Vec<LockEventData>>>,
-) -> Arc<Mutex<HashMap<String, String>>> {
-    let user_ids = data
-        .lock()
+fn owners(data: &Mutex<Vec<LockEventData>>) -> Vec<LoreString> {
+    data.lock()
         .iter()
         .map(|data| LoreString::from(&data.owner))
-        .collect();
-
-    let auth_args = LoreAuthUserInfoArgs {
-        user_ids: LoreArray::from_vec(user_ids),
-    };
-
-    let auth_data: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::default()));
-
-    let auth_data_clone = auth_data.clone();
-    // Sub-operation callback; safe to ignore error events.
-    let callback =
-        output_formatter().unwrap_or(Some(Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::AuthUserInfo(data) => {
-                auth_data_clone
-                    .lock()
-                    .insert(data.id.to_string(), data.name.to_string());
-            }
-            LoreEvent::Maintenance(data) => {
-                util::handle_maintenance_event(data);
-            }
-            _ => (),
-        })));
-
-    let _result = run_command(globals.clone(), auth_args.into(), callback) as u8;
-
-    auth_data
+        .collect()
 }

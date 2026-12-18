@@ -7,7 +7,6 @@ publish = false
 [dependencies]
 anstream = { workspace = true }
 anstyle = { workspace = true }
-chrono = { workspace = true }
 clap = { workspace = true }
 clap-markdown = { workspace = true }
 clap_complete = { version = "4.5.47" }
@@ -33,6 +32,7 @@ test-util = []
 
 [dev-dependencies]
 lore-client = { path = ".", features = ["test-util"] }
+lore-base = { workspace = true, features = ["test-util"] }
 
 [build-dependencies]
 winresource = "0.1.23"

@@ -51,13 +51,14 @@ tempfile = { workspace = true, optional = true }
 serde = { workspace = true }
 uuid = { workspace = true, features = ["zerocopy"] }
 
-# log
-chrono = { workspace = true }
+# log, timestamp
+time = { workspace = true }
 
 # runtime
 lore-io = { workspace = true }
 pin-project = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 
 # tests
 lore-macro = { workspace = true }

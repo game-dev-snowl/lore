@@ -36,6 +36,7 @@ use crate::correlation::CorrelationId;
 use crate::protocol::attribute_map::AttributeMap;
 use crate::protocol::attribute_map::ConnectionId;
 use crate::protocol::client_identify::UserAgentValue;
+use crate::protocol::storage::connect::connection_authorized;
 use crate::protocol::storage::connect::connection_permits;
 use crate::protocol::storage::messages::LoreResponse;
 use crate::protocol::storage::messages::Message;
@@ -57,7 +58,6 @@ use crate::telemetry::Transport;
 /// between v0 (`LoreStorageService`) and v4 (`StorageServiceV4`); the caller
 /// passes its `StorageProtocol` so v0 and v4 are distinguishable in traces via
 /// the `protocol` attribute.
-#[lore_macro::test_pub]
 pub(crate) fn build_storage_protocol_request_span(
     cmd: QuicOpCode,
     protocol: StorageProtocol,
@@ -518,7 +518,9 @@ impl QuicService for StorageService {
         request: Self::ParsedRequestType,
     ) -> Result<Vec<Bytes>, Self::RequestHandlerError> {
         if let Some(action) = request.required_action()
-            && connection_permits(&context, self.repository_authorizer.as_ref(), action).await
+            && connection_permits(&context, self.repository_authorizer.as_ref(), action)
+                .await
+                .map_err(MessageHandleError::from_authorization)?
                 == Some(false)
         {
             return Err(MessageHandleError::AuthorizationFailure(
@@ -593,6 +595,10 @@ impl QuicService for StorageService {
 
     fn max_chunk_size(&self) -> usize {
         MAX_CHUNK_SIZE
+    }
+
+    fn connection_authorized(&self, context: &AttributeMap) -> bool {
+        connection_authorized(&self.token_verification, context)
     }
 
     fn build_request_span(

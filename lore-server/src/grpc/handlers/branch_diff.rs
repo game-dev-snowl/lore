@@ -11,6 +11,7 @@ use lore_revision::branch;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::revision::LinkSettlement;
 use lore_revision::state::State;
 use lore_revision::state::StateError;
 use lore_telemetry::tracing::fields::REPOSITORY_ID;
@@ -22,6 +23,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
+use crate::grpc::FilterCancelledExt;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
@@ -56,10 +58,12 @@ pub async fn handler(
 
     let execution = setup_execution(module_path!(), correlation_id, user_id);
 
-    let repository = Arc::new(
-        RepositoryContext::new_server_context(immutable_store, mutable_store, repository_id)
-            .with_link_read(can_read),
-    );
+    let repository = Arc::new(RepositoryContext::new_server_context(
+        immutable_store,
+        mutable_store,
+        repository_id,
+        can_read,
+    ));
     LORE_CONTEXT
         .scope(execution, async move {
             branch_diff_handler(
@@ -143,7 +147,7 @@ async fn branch_diff_handler(
 
     let repository_id = repository.id;
     let link_repository = repository.clone();
-    let result = branch::diff3_collect(
+    let result = branch::diff3_collect_with_graft(
         repository,
         branch_source,
         revision_source.unwrap_or(source.latest),
@@ -152,9 +156,11 @@ async fn branch_diff_handler(
         None,  /* No path */
         false, /* Do not include identical changes */
         auto_resolve,
+        None,
+        LinkSettlement::Display,
     )
     .await;
-    match result.filter_slow_down()? {
+    match result.filter_slow_down()?.filter_cancelled()? {
         Ok(result) => {
             debug!("Found {} changes", result.changes.len());
             // The changes are base -> source; compare the registries over the

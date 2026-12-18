@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+// Fixtures plant Lore directories and shared stores directly, outside any repository command.
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::Arc;
 
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait_in;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_revision::repository::*;
 use lore_storage::ImmutableStore;
@@ -328,4 +332,308 @@ async fn an_exclusive_caller_dropped_while_it_waits_lets_shared_callers_join() {
             );
         })
         .await;
+}
+
+/// The remote the instances planted for the immutable store's hold name.
+const HOLD_REMOTE: &str = "lore://example.invalid/repository";
+
+/// Plants the Lore directory of an instance at `root`, with a repository ID and the config
+/// `config`.
+fn plant_instance(root: &std::path::Path, config: &str) {
+    let dot = root.join(DOT_LORE);
+    std::fs::create_dir_all(&dot).expect("make the Lore directory");
+    std::fs::write(dot.join(ID), [7u8; 16]).expect("write the repository ID");
+    std::fs::write(dot.join(CONFIG), config).expect("write the config");
+}
+
+/// Takes the lock of the store directory `store` through a lock file of its own, as another
+/// process takes it, or `None` where anything holds it.
+async fn take_elsewhere(store: &std::path::Path) -> Option<lore_base::fs::lock::FSLock> {
+    lore_base::fs::lock::FSLock::try_acquire_exact_path(&store.join("lock"))
+        .await
+        .expect("looks at the flock")
+}
+
+/// **Holding the immutable store in a directory holds its lock** until the hold is dropped, and
+/// answers busy while another process holds that store.
+#[tokio::test]
+async fn holding_the_immutable_store_holds_its_lock_until_dropped() {
+    let root = lore_base::test_util::TempDir::new("lore-hold-store-");
+    let store = root.path().join("immutable");
+    std::fs::create_dir(&store).expect("make the store");
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let ImmutableStoreHold::Held(hold) = try_hold_immutable_store(root.path()).await else {
+                panic!("the store is held");
+            };
+            assert!(
+                take_elsewhere(&store).await.is_none(),
+                "the hold keeps the store's flock"
+            );
+            drop(hold);
+
+            let other = take_elsewhere(&store)
+                .await
+                .expect("the flock goes with the hold");
+            assert!(
+                matches!(
+                    try_hold_immutable_store(root.path()).await,
+                    ImmutableStoreHold::Busy
+                ),
+                "a store another process holds is busy"
+            );
+            drop(other);
+        })
+        .await;
+}
+
+/// **Holding the immutable store in a directory that holds none holds nothing**, and makes no
+/// store directory, which the open then makes as it would without the hold.
+#[tokio::test]
+async fn holding_a_missing_immutable_store_holds_nothing() {
+    let root = lore_base::test_util::TempDir::new("lore-hold-missing-store-");
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            assert!(matches!(
+                try_hold_immutable_store(root.path()).await,
+                ImmutableStoreHold::Nothing
+            ));
+        })
+        .await;
+    assert!(
+        !root.path().join("immutable").exists(),
+        "no store directory is made"
+    );
+}
+
+/// **An open prepared up to its stores holds none of their locks**, and names the immutable store
+/// in the instance's Lore directory, which a hold on it then keeps.
+#[tokio::test]
+async fn a_prepared_open_holds_no_lock_and_names_the_instances_own_store() {
+    let root = lore_base::test_util::TempDir::new("lore-prepared-own-store-");
+    plant_instance(root.path(), "");
+    let store = root.path().join(DOT_LORE).join("immutable");
+    std::fs::create_dir(&store).expect("make the store");
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let prepared = prepare_open(root.path(), RepositoryAccess::ReadOnly, None)
+                .await
+                .expect("prepares the open");
+            let other = take_elsewhere(&store).await;
+            assert!(
+                other.is_some(),
+                "the prepared open leaves the store's flock to another process"
+            );
+            drop(other);
+
+            let directory = prepared
+                .immutable_store_directory()
+                .expect("the stores are on disk");
+            let ImmutableStoreHold::Held(hold) = try_hold_immutable_store(directory).await else {
+                panic!("the instance's own store is held");
+            };
+            assert!(
+                take_elsewhere(&store).await.is_none(),
+                "the hold keeps the store the open opens"
+            );
+            drop(hold);
+        })
+        .await;
+}
+
+/// **An open of an instance over a shared store, prepared up to its stores, names the shared
+/// store's immutable store**, and nothing in the instance's own Lore directory.
+#[tokio::test]
+async fn a_prepared_open_names_the_shared_store_the_config_names() {
+    use lore_revision::shared_store::SHARED_STORE_CONFIG;
+    use lore_revision::shared_store::SHARED_STORE_DIR;
+    use lore_revision::shared_store::shared_store_subdir_for_remote;
+
+    let root = lore_base::test_util::TempDir::new("lore-prepared-shared-instance-");
+    let base = lore_base::test_util::TempDir::new("lore-prepared-shared-stores-");
+    let shared = base
+        .path()
+        .join(shared_store_subdir_for_remote(HOLD_REMOTE))
+        .join(SHARED_STORE_DIR);
+    std::fs::create_dir_all(shared.join("immutable")).expect("make the shared store");
+    std::fs::write(
+        shared.join(SHARED_STORE_CONFIG),
+        format!("remote_url = \"{HOLD_REMOTE}\"\n"),
+    )
+    .expect("write the shared store's config");
+    plant_instance(
+        root.path(),
+        &format!(
+            "remote_url = \"{HOLD_REMOTE}\"\n[shared_store_to_use]\nuse_shared_store = true\n\
+             shared_store_path = {:?}\n",
+            base.path()
+        ),
+    );
+    let offline = crate::fs::filesystem_provider::test_execution_with(
+        lore_revision::interface::LoreGlobalArgs {
+            offline: 1,
+            ..Default::default()
+        },
+    );
+
+    LORE_CONTEXT
+        .scope(offline, async {
+            let prepared = prepare_open(root.path(), RepositoryAccess::ReadOnly, None)
+                .await
+                .expect("prepares the open");
+            let directory = prepared
+                .immutable_store_directory()
+                .expect("the stores are on disk");
+            let ImmutableStoreHold::Held(hold) = try_hold_immutable_store(directory).await else {
+                panic!("the shared store is held");
+            };
+            assert!(
+                take_elsewhere(&shared.join("immutable")).await.is_none(),
+                "the hold keeps the shared store's flock"
+            );
+            assert!(
+                !root.path().join(DOT_LORE).join("immutable").exists(),
+                "and nothing of a store in the instance's Lore directory"
+            );
+            drop(hold);
+        })
+        .await;
+}
+
+/// [`cancelled_at_its_first_wait_in`] a client context made with the default globals.
+pub(crate) fn cancelled_at_its_first_wait<F: std::future::Future>(
+    work: F,
+) -> impl std::future::Future<Output = (F::Output, Vec<&'static std::panic::Location<'static>>)> {
+    cancelled_at_its_first_wait_with(lore_revision::interface::LoreGlobalArgs::default(), work)
+}
+
+/// [`cancelled_at_its_first_wait_in`] a client context made with `globals`.
+pub(crate) fn cancelled_at_its_first_wait_with<F: std::future::Future>(
+    globals: lore_revision::interface::LoreGlobalArgs,
+    work: F,
+) -> impl std::future::Future<Output = (F::Output, Vec<&'static std::panic::Location<'static>>)> {
+    cancelled_at_its_first_wait_in(
+        |cancellation| {
+            Arc::new(
+                lore_revision::interface::ExecutionContext::new_client_with_user_id(
+                    globals,
+                    lore_revision::relay::EventDispatcher::no_dispatch(),
+                    "test-user".to_string(),
+                )
+                .with_cancellation(cancellation),
+            )
+        },
+        work,
+    )
+}
+
+/// Whether `opened` failed as cancelled at a wait in `repository.rs`, the only check or wait in
+/// `sites`.
+fn cancelled_at_one_wait<T>(
+    opened: &Result<T, RepositoryError>,
+    sites: &[&'static std::panic::Location<'static>],
+) -> bool {
+    matches!(opened, Err(RepositoryError::Cancelled(_)))
+        && matches!(sites, [site] if site.file().ends_with("repository.rs"))
+}
+
+/// **A cancel stops a shared caller waiting for another caller to take the repository flock**, and
+/// the lock is then taken as before.
+#[tokio::test]
+async fn a_cancel_stops_a_caller_waiting_for_another_to_take_the_repository_flock() {
+    let root = lore_base::test_util::TempDir::new("lore-repo-lock-cancel-init-");
+    let dot_path = lock_directory(&root);
+    let elsewhere = lore_base::fs::lock::FSLock::acquire_directory_lock(&dot_path)
+        .await
+        .expect("another process takes the repository flock");
+    let mut taking = std::pin::pin!(shared(&dot_path));
+    assert!(futures::poll!(taking.as_mut()).is_pending());
+
+    let (opened, sites) = cancelled_at_its_first_wait(shared(&dot_path)).await;
+    assert!(cancelled_at_one_wait(&opened, &sites), "{sites:?}");
+
+    drop(elsewhere);
+    let (held, _) = taking.await.expect("takes the lock");
+    let (joined, _) = shared(&dot_path).await.expect("joins the lock");
+    assert!(Arc::ptr_eq(&held, &joined));
+}
+
+/// **A cancel stops a shared caller waiting for the repository flock** another process holds, and
+/// the lock is then taken as before.
+#[tokio::test]
+async fn a_cancel_stops_a_caller_waiting_for_the_repository_flock() {
+    let root = lore_base::test_util::TempDir::new("lore-repo-lock-cancel-flock-");
+    let dot_path = lock_directory(&root);
+    let elsewhere = lore_base::fs::lock::FSLock::acquire_directory_lock(&dot_path)
+        .await
+        .expect("another process takes the repository flock");
+
+    let (opened, sites) = cancelled_at_its_first_wait(shared(&dot_path)).await;
+    assert!(cancelled_at_one_wait(&opened, &sites), "{sites:?}");
+
+    drop(elsewhere);
+    shared(&dot_path).await.expect("takes the lock");
+}
+
+/// **A cancel stops an open of the immutable store waiting for another open of it**, which waits
+/// for the store's flock another process holds, and the store then opens as before.
+#[tokio::test]
+async fn a_cancel_stops_an_open_waiting_for_another_open_of_the_immutable_store() {
+    let root = lore_base::test_util::TempDir::new("lore-store-open-cancel-immutable-");
+    let store = root.path().join("immutable");
+    std::fs::create_dir_all(&store).expect("store directory");
+    let elsewhere = take_elsewhere(&store)
+        .await
+        .expect("takes the store's flock");
+    let open = || {
+        create_immutable_store_at_path(
+            root.path().to_path_buf(),
+            ImmutableStoreCreateOptions::none(),
+            false,
+        )
+    };
+    let mut opening = std::pin::pin!(open());
+    assert!(futures::poll!(opening.as_mut()).is_pending());
+
+    let (opened, sites) = cancelled_at_its_first_wait(open()).await;
+    assert!(cancelled_at_one_wait(&opened, &sites), "{sites:?}");
+
+    drop(elsewhere);
+    let (first, _) = opening.await.expect("opens");
+    let (again, _) = open().await.expect("opens");
+    assert!(Arc::ptr_eq(&first, &again));
+}
+
+/// **A cancel stops an open of the mutable store waiting for another open of it**, which waits for
+/// the store's flock another process holds, and the store then opens as before.
+#[tokio::test]
+async fn a_cancel_stops_an_open_waiting_for_another_open_of_the_mutable_store() {
+    let root = lore_base::test_util::TempDir::new("lore-store-open-cancel-mutable-");
+    let (immutable, opening) = create_immutable_store_at_path(
+        root.path().to_path_buf(),
+        ImmutableStoreCreateOptions::none(),
+        false,
+    )
+    .await
+    .expect("opens the immutable store");
+    drop(opening);
+    let store = root.path().join("mutable");
+    std::fs::create_dir_all(&store).expect("store directory");
+    let elsewhere = take_elsewhere(&store)
+        .await
+        .expect("takes the store's flock");
+    let open = || create_mutable_store_at_path(root.path().to_path_buf(), immutable.clone());
+    let mut opening = std::pin::pin!(open());
+    assert!(futures::poll!(opening.as_mut()).is_pending());
+
+    let (opened, sites) = cancelled_at_its_first_wait(open()).await;
+    assert!(cancelled_at_one_wait(&opened, &sites), "{sites:?}");
+
+    drop(elsewhere);
+    let (first, _) = opening.await.expect("opens");
+    let (again, _) = open().await.expect("opens");
+    assert!(Arc::ptr_eq(&first, &again));
 }

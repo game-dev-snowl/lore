@@ -165,6 +165,85 @@ async fn path_resolves_a_leaf_whose_case_variation_coexists() {
     );
 }
 
+/// A path the file system holds under two spellings, none of them the one asked for, is refused as
+/// ambiguous, at the leaf and at a directory above a path both spellings hold, and the error names
+/// the path asked for. Only a case-sensitive filesystem can hold the two spellings.
+#[tokio::test]
+async fn a_path_held_under_two_other_spellings_is_ambiguous() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let operation = os_operation(dir.path()).await;
+    for directory in ["Assets", "ASSETS"] {
+        std::fs::create_dir_all(dir.path().join(directory).join("Rock.mesh"))
+            .expect("create a spelling");
+    }
+    std::fs::write(dir.path().join("Assets/Rock.mesh/a.txt"), b"a").expect("write");
+    std::fs::write(dir.path().join("ASSETS/Rock.mesh/a.txt"), b"a").expect("write");
+
+    for asked in ["assets", "assets/Rock.mesh/a.txt"] {
+        let path: RelativePath = std::str::FromStr::from_str(asked).expect("relative path");
+        let err = filesystem_path(&operation, "", &path, None)
+            .await
+            .expect_err("two spellings, neither asked for, are ambiguous");
+        assert_eq!(ambiguous_path(&err), Some(asked), "{asked}: {err}");
+    }
+}
+
+/// A path the file system holds under two spellings below one spelling of a directory, where
+/// another spelling of the directory holds nothing of it, is refused as ambiguous, not as missing.
+#[tokio::test]
+async fn a_path_held_under_two_spellings_below_one_spelling_of_its_directory_is_ambiguous() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let operation = os_operation(dir.path()).await;
+    std::fs::create_dir_all(dir.path().join("Assets")).expect("create a spelling");
+    std::fs::create_dir_all(dir.path().join("ASSETS")).expect("create a spelling");
+    std::fs::write(dir.path().join("ASSETS/Rock.mesh"), b"a").expect("write");
+    std::fs::write(dir.path().join("ASSETS/ROCK.MESH"), b"a").expect("write");
+
+    let asked = "assets/rock.mesh";
+    let path: RelativePath = std::str::FromStr::from_str(asked).expect("relative path");
+    let err = filesystem_path(&operation, "", &path, None)
+        .await
+        .expect_err("two spellings, neither asked for, are ambiguous");
+    assert_eq!(ambiguous_path(&err), Some(asked), "{err}");
+}
+
+/// A path one spelling of a directory holds once, where another spelling of that directory holds it
+/// under two spellings, none of them the one asked for, is refused as ambiguous as a whole: the
+/// ambiguity below one spelling fails the path even though the other settles it.
+#[tokio::test]
+async fn an_ambiguity_below_one_spelling_fails_the_path_another_spelling_holds_once() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let operation = os_operation(dir.path()).await;
+    for file in ["ASSETS/rock.mesh", "Assets/ROCK.mesh", "Assets/Rock.MESH"] {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("create a spelling");
+        std::fs::write(path, b"a").expect("write");
+    }
+
+    let asked = "assets/rock.mesh";
+    let path: RelativePath = std::str::FromStr::from_str(asked).expect("relative path");
+    let err = filesystem_path(&operation, "", &path, None)
+        .await
+        .expect_err("the ambiguity below one spelling fails the path");
+    assert_eq!(ambiguous_path(&err), Some(asked), "{err}");
+}
+
+/// The path an [`AmbiguousSpelling`] error names, `None` for any other error.
+fn ambiguous_path(err: &std::io::Error) -> Option<&str> {
+    err.get_ref()?
+        .downcast_ref::<AmbiguousSpelling>()
+        .map(|ambiguous| ambiguous.0.as_str())
+}
+
 /// The path already in the case the filesystem holds it in - the case
 /// [`filesystem_path`] is built around - comes back unchanged.
 #[tokio::test]
@@ -272,7 +351,7 @@ async fn resolved_prefixes_answer_for_the_paths_under_them() {
 
     // Shallowest first, as the caller has them.
     let shared = depth_paths(&["assets", "assets/meshes"]);
-    let prefixes = resolve_prefixes(&operation, dir.path(), &shared).await;
+    let prefixes = resolve_prefixes(operation.read_operation(), dir.path(), &shared).await;
 
     assert_eq!(prefixes.len(), 2);
     assert_eq!(prefixes.longest_prefix_of("assets"), Some((1, "Assets")));
@@ -314,7 +393,7 @@ async fn resolved_prefixes_leave_out_what_they_cannot_settle() {
     std::fs::create_dir(dir.path().join("Assets")).expect("create dir");
 
     let shared = depth_paths(&["absent", "absent/deeper"]);
-    let prefixes = resolve_prefixes(&operation, dir.path(), &shared).await;
+    let prefixes = resolve_prefixes(operation.read_operation(), dir.path(), &shared).await;
     assert!(prefixes.is_empty(), "nothing there resolves");
 
     // The path still resolves through the walk, which reports it as missing
@@ -332,7 +411,7 @@ async fn resolved_prefixes_leave_out_what_they_cannot_settle() {
     std::fs::create_dir(dir.path().join("assets")).expect("create second variation");
     let shared = depth_paths(&["ASSETS"]);
     assert!(
-        resolve_prefixes(&operation, dir.path(), &shared)
+        resolve_prefixes(operation.read_operation(), dir.path(), &shared)
             .await
             .is_empty(),
         "two case variations answer for it, so the caller has to fork and decide"
@@ -351,7 +430,12 @@ async fn a_resolved_prefix_does_not_survive_the_directory_being_renamed() {
     std::fs::create_dir(dir.path().join("Assets")).expect("create dir");
     std::fs::write(dir.path().join("Assets").join("rock.mesh"), b"").expect("write file");
 
-    let prefixes = resolve_prefixes(&operation, dir.path(), &depth_paths(&["Assets"])).await;
+    let prefixes = resolve_prefixes(
+        operation.read_operation(),
+        dir.path(),
+        &depth_paths(&["Assets"]),
+    )
+    .await;
     assert_eq!(prefixes.longest_prefix_of("Assets"), Some((1, "Assets")));
 
     std::fs::rename(dir.path().join("Assets"), dir.path().join("ASSETS")).expect("rename");
@@ -395,7 +479,7 @@ async fn a_resolved_prefix_answers_exactly_as_the_walk_would() {
         "assets/meshes",
         "absent",
     ]);
-    let prefixes = resolve_prefixes(&operation, dir.path(), &shared).await;
+    let prefixes = resolve_prefixes(operation.read_operation(), dir.path(), &shared).await;
 
     for asked in [
         // Given exactly as the filesystem holds it.
@@ -422,6 +506,127 @@ async fn a_resolved_prefix_answers_exactly_as_the_walk_would() {
     }
 }
 
+/// A record whose root holds `Dir_Net` and `Dir_net` as the stage listed it, and the fold the
+/// two share.
+fn record_of_two_spellings() -> (ResolvedPrefixes, u64) {
+    let fold = lore_storage::hash::hash_string("Dir_Net");
+    let record = ResolvedPrefixes::default();
+    record.record_listing(
+        "",
+        vec![(fold, "Dir_Net".to_owned()), (fold, "Dir_net".to_owned())],
+    );
+    (record, fold)
+}
+
+/// A walk that reads the listing a settling left, one spelling, and finds the directory held
+/// under the tree's spelling alone, takes the settling rather than recording over it: the
+/// settling merged the other spelling in, which a walk taking the tree's spelling as held would
+/// miss.
+#[test]
+fn a_directory_read_after_its_settling_keeps_the_settling() {
+    let (record, fold) = record_of_two_spellings();
+    let expected_root = DirectorySpelling::Settled("Dir_Net".to_owned());
+    assert_eq!(
+        record.record_settled_directory("Dir_Net", "Dir_Net"),
+        expected_root
+    );
+    assert_eq!(
+        record.listed_spellings("", fold),
+        Some(vec!["Dir_Net".to_owned()])
+    );
+    assert_eq!(
+        record.record_directory_spelling("Dir_Net", DirectorySpelling::Tree),
+        expected_root
+    );
+    assert_eq!(record.directory_spelling("Dir_Net"), Some(expected_root));
+}
+
+/// A nested directory whose settled disk path differs from the tree's spelling trims its
+/// parent's listing and keeps the settling against a later `Missing` read.
+#[test]
+fn a_nested_directory_read_after_its_settling_keeps_the_settling() {
+    let fold = lore_storage::hash::hash_string("Dir_Net");
+    let record = ResolvedPrefixes::default();
+    record.record_listing(
+        "sub",
+        vec![(fold, "Dir_Net".to_owned()), (fold, "Dir_net".to_owned())],
+    );
+    let expected_nested = DirectorySpelling::Settled("sub/Dir_net".to_owned());
+    assert_eq!(
+        record.record_settled_directory("Sub/Dir_Net", "sub/Dir_net"),
+        expected_nested
+    );
+    assert_eq!(
+        record.listed_spellings("sub", fold),
+        Some(vec!["Dir_net".to_owned()])
+    );
+    assert_eq!(
+        record.record_directory_spelling("Sub/Dir_Net", DirectorySpelling::Missing),
+        expected_nested
+    );
+    assert_eq!(
+        record.directory_spelling("Sub/Dir_Net"),
+        Some(expected_nested)
+    );
+}
+
+/// The settling of a directory is recorded with the listing it leaves at once: a walk reading
+/// on another thread while it is recorded finds the listing it leaves, one spelling, only
+/// where it finds the settling too.
+#[test]
+fn a_settled_directory_is_recorded_with_the_listing_it_leaves() {
+    let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<Arc<ResolvedPrefixes>>(0);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            while let Ok(record) = work_rx.recv() {
+                record.record_settled_directory("Dir_Net", "Dir_Net");
+                if done_tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        for _ in 0..20_000 {
+            let (record, fold) = record_of_two_spellings();
+            let record = Arc::new(record);
+            work_tx.send(record.clone()).expect("the settling thread");
+            let mut finished = false;
+            loop {
+                let one_spelling = record
+                    .listed_spellings("", fold)
+                    .is_some_and(|listed| listed.len() == 1);
+                let spelling = record.directory_spelling("Dir_Net");
+                assert!(
+                    !one_spelling || spelling.is_some(),
+                    "the listing a settling leaves is read without the settling"
+                );
+                if spelling.is_some() {
+                    break;
+                }
+                if !finished {
+                    match done_rx.try_recv() {
+                        Ok(()) => finished = true,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            panic!("the settling thread stopped without recording the settling");
+                        }
+                    }
+                }
+                assert!(
+                    !finished || record.directory_spelling("Dir_Net").is_some(),
+                    "the settling thread ended without recording the settling"
+                );
+            }
+            if !finished {
+                done_rx.recv().expect("the settling thread");
+            }
+        }
+        drop(work_tx);
+    });
+}
+
 const EXEC: u16 = NodeFileMode::Executable.bits();
 
 #[test]
@@ -440,6 +645,45 @@ fn an_unobserved_bit_keeps_the_stored_one() {
 fn only_a_file_carries_a_mode() {
     assert_eq!(0, mode_from_observed(false, Some(true), EXEC));
     assert_eq!(0, mode_from_observed(false, None, EXEC));
+}
+
+/// The disk holds no unmergeability decision, so a mode rebuilt from it keeps the stored one beside
+/// the observed bit, and one rebuilt with no bit observed keeps the whole stored mode.
+#[test]
+fn an_observed_bit_keeps_the_stored_decision() {
+    for decision in [
+        NodeFileMode::UnmergeableSet.bits(),
+        NodeFileMode::UNMERGEABLE,
+        NodeFileMode::UnmergeableValue.bits(),
+    ] {
+        assert_eq!(
+            EXEC | decision,
+            mode_from_observed(true, Some(true), decision)
+        );
+        assert_eq!(
+            decision,
+            mode_from_observed(true, Some(false), EXEC | decision)
+        );
+        assert_eq!(
+            EXEC | decision,
+            mode_from_observed(true, None, EXEC | decision)
+        );
+        assert_eq!(0, mode_from_observed(false, Some(true), EXEC | decision));
+    }
+}
+
+/// A change of the decision alone changes a node's mode, as a change of the executable bit does,
+/// while the disk, which holds the executable bit alone, sees only the latter.
+#[test]
+fn a_decision_changes_the_mode_and_not_the_executable_bit() {
+    let decision = NodeFileMode::UNMERGEABLE;
+    assert!(mode_changed(0, decision));
+    assert!(mode_changed(NodeFileMode::UnmergeableSet.bits(), decision));
+    assert!(mode_changed(0, EXEC));
+    assert!(!mode_changed(EXEC | decision, EXEC | decision));
+    assert!(!executable_changed(0, decision));
+    assert!(!executable_changed(EXEC, EXEC | decision));
+    assert!(executable_changed(decision, EXEC | decision));
 }
 
 /// An unlink holds no `Metadata` across the removal it awaits: the stat it decides by is reduced
@@ -967,12 +1211,19 @@ async fn an_unlink_removes_a_read_only_junction_and_leaves_its_target_read_only(
 }
 
 /// Creates a junction at `link` to the directory `target`, which Windows does without a privilege.
+/// `mklink` takes neither a verbatim path nor a forward separator, so it is given neither.
 #[cfg(windows)]
-fn junction(link: &Path, target: &Path) {
+pub(crate) fn junction(link: &Path, target: &Path) {
+    let plain = |path: &Path| {
+        let text = path.to_string_lossy();
+        text.strip_prefix(r"\\?\")
+            .unwrap_or(&text)
+            .replace('/', "\\")
+    };
     let created = std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
+        .arg(plain(link))
+        .arg(plain(target))
         .output()
         .expect("run mklink");
     assert!(created.status.success(), "mklink /J failed: {created:?}");

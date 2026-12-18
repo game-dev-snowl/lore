@@ -11,6 +11,7 @@ use lore_revision::lore::BranchId;
 use lore_revision::notification::NotificationSender;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::no_link_traversal;
 use lore_revision::util;
 use lore_telemetry::InstrumentProvider;
 use lore_telemetry::tracing::fields::BRANCH_ID;
@@ -25,10 +26,12 @@ use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::BranchWriteFollowUp;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::ServerResultExt;
+use crate::grpc::check_request_cancelled;
 use crate::grpc::create_branch_detached;
 use crate::grpc::forwarded_requests::CallerContext;
 use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::hook_error_to_status;
+use crate::grpc::repository::v1::scope::requested_scope_id;
 use crate::grpc::require_action;
 use crate::hooks::HookContext;
 use crate::hooks::HookDispatcher;
@@ -83,11 +86,17 @@ pub async fn handler(
     instrument_provider: &(impl InstrumentProvider + Clone + Send + 'static),
 ) -> Result<Response<BranchCreateResponse>, Status> {
     require_action(authorizer, &request, Action::Write).await?;
+    let forwarded = forwarded_requests
+        .as_ref()
+        .filter(|forwarded_requests| forwarded_requests.rpc_flags().revision_branch_create);
     let caller_context = CallerContext::from_original_request(&request)?;
+    let caller_context = if forwarded.is_some() {
+        caller_context.with_forwarded_user_agent(&request)
+    } else {
+        caller_context.with_hook_user_agent(&request, hook_dispatcher, HookPoint::BranchCreate)
+    };
     let req = request.into_inner();
-    if let Some(forwarded_requests) = forwarded_requests
-        && forwarded_requests.rpc_flags().revision_branch_create
-    {
+    if let Some(forwarded_requests) = forwarded {
         forward_branch_create(req, caller_context, forwarded_requests).await
     } else {
         branch_create_implementation(
@@ -124,6 +133,7 @@ async fn forward_branch_create(
 }
 
 /// This `BranchCreateRequest` should be fulfilled by this server.
+#[allow(clippy::too_many_arguments)]
 pub async fn branch_create_implementation(
     req: BranchCreateRequest,
     context: CallerContext,
@@ -137,6 +147,10 @@ pub async fn branch_create_implementation(
     let category = req.category;
     let creator = req.creator.unwrap_or_else(|| context.user_id.clone());
     let stack: Vec<BranchPoint> = req.stack.into_iter().map(BranchPoint::from).collect();
+    let scope = req
+        .scope
+        .map(|scope| requested_scope_id(&scope))
+        .transpose()?;
 
     let branch = BranchId::from(req.id);
 
@@ -151,6 +165,7 @@ pub async fn branch_create_implementation(
         immutable_store,
         mutable_store,
         context.repository_id,
+        no_link_traversal(),
     ));
 
     LORE_CONTEXT
@@ -162,6 +177,7 @@ pub async fn branch_create_implementation(
                 .hook_point(HookPoint::BranchCreate)
                 .repository(context.repository_id)
                 .user(&context.user_id)
+                .user_agent(context.user_agent.as_deref())
                 .branch(branch)
                 .metadata(METADATA_BRANCH_NAME, &name)
                 .metadata(
@@ -177,6 +193,7 @@ pub async fn branch_create_implementation(
 
             debug!({BRANCH_ID} = %branch, branch_name = %name, stack = ?stack, "Creating branch");
 
+            check_request_cancelled()?;
             let branch_id = create_branch_detached(
                 repository.clone(),
                 branch,
@@ -185,6 +202,7 @@ pub async fn branch_create_implementation(
                 creator,
                 created,
                 stack,
+                scope,
                 BranchWriteFollowUp {
                     notification_sender,
                     hook_dispatcher: hook_dispatcher.clone(),

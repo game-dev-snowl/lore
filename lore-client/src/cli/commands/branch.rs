@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use chrono::DateTime;
 use clap::Args;
 use clap::Subcommand;
 use lore::branch::LoreBranchMetadataClearArgs;
@@ -22,7 +22,10 @@ use lore::interface::LoreBranchLatestListArgs;
 use lore::interface::LoreBranchListArgs;
 use lore::interface::LoreBranchLocation;
 use lore::interface::LoreBranchMergeAbortArgs;
+use lore::interface::LoreBranchMergeConflictsListArgs;
 use lore::interface::LoreBranchMergeIntoArgs;
+use lore::interface::LoreBranchMergeLinkPinConflictEventData;
+use lore::interface::LoreBranchMergeLinkPinResolvedEventData;
 use lore::interface::LoreBranchMergeResolveArgs;
 use lore::interface::LoreBranchMergeResolveMineArgs;
 use lore::interface::LoreBranchMergeResolveTheirsArgs;
@@ -36,6 +39,7 @@ use lore::interface::LoreBranchSwitchArgs;
 use lore::interface::LoreBranchUnprotectArgs;
 use lore::interface::LoreEvent;
 use lore::interface::LoreGlobalArgs;
+use lore::interface::LoreLinkPinResolution;
 use lore::interface::LoreMetadataType;
 use lore::interface::LoreString;
 use lore::interface::Partition;
@@ -45,6 +49,11 @@ use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
 use crate::commands::auth;
+use crate::commands::file::FileDiffPatchArgs;
+use crate::commands::file::print_file_diff;
+use crate::commands::scope;
+use crate::eprintln;
+use crate::pager::Pager;
 use crate::println;
 use crate::progress_bar::ProgressBar;
 use crate::progress_bar::progress_debug;
@@ -69,6 +78,15 @@ pub struct BranchCreateArgs {
     /// Optional explicit branch ID (hex-encoded 16-byte identifier)
     #[clap(long = "id", value_name = "id")]
     id: Option<String>,
+
+    /// Scope to create the branch in, by ID or by the name of a live scope, which the remote is
+    /// asked for. Without it a new branch inherits the scope of its parent, and an archived branch
+    /// that `--id` restores keeps its scope. Push a branch created with `--scope` before the
+    /// branches created off it: a branch the remote creates takes the scope of the nearest branch
+    /// of its stack the remote holds, and keeps it. A server that predates scopes fails the create
+    /// as unsupported, and puts a branch whose first push it receives in the default scope
+    #[clap(long = "scope", value_name = "id|name")]
+    scope: Option<String>,
 }
 
 #[derive(Args)]
@@ -111,7 +129,7 @@ pub struct BranchSwitchArgs {
     #[clap(long, action)]
     reset: bool,
 
-    /// Only update anchor tracking without modifying or verifying files, useful for bare repositories
+    /// Only update anchor tracking without modifying or verifying files, useful for bare repositories. Don't commit after merging, reverting or cherry-picking in such an instance: the commit can delete a directory the instance never had on disk, with everything in it
     #[clap(long, action)]
     bare: bool,
 }
@@ -134,7 +152,7 @@ impl From<&BranchSourceSpecifier> for LoreString {
             return name.into();
         }
 
-        println!(
+        eprintln!(
             "Use of --branch-id is deprecated, the branch name argument can now take an ID directly"
         );
         value.id.unwrap_or_default().to_string().into()
@@ -239,7 +257,8 @@ pub struct BranchMergeUnresolveArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -276,7 +295,8 @@ pub struct BranchMergeRestartArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -292,7 +312,8 @@ pub struct BranchMergeResolveArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -304,7 +325,8 @@ pub struct BranchMergeResolveSubcommandArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -331,6 +353,9 @@ pub struct BranchDiffArgs {
     /// Attempt to auto resolve conflicts if true
     #[clap(long, action)]
     auto_resolve: bool,
+
+    #[clap(flatten)]
+    patch: FileDiffPatchArgs,
 }
 
 #[derive(Args)]
@@ -389,6 +414,21 @@ pub enum BranchMergeCommands {
 
     /// Abort a merge process
     Abort(BranchMergeAbortArgs),
+
+    /// Conflicts held by the merge in progress
+    Conflicts(BranchMergeConflictsArgs),
+}
+
+#[derive(Args)]
+pub struct BranchMergeConflictsArgs {
+    #[command(subcommand)]
+    subcommand: BranchMergeConflictsCommands,
+}
+
+#[derive(Subcommand)]
+pub enum BranchMergeConflictsCommands {
+    /// List every conflict the merge still holds
+    List,
 }
 
 #[derive(Args)]
@@ -416,7 +456,7 @@ pub struct BranchResetArgs {
 
 #[derive(Subcommand)]
 pub enum BranchCommands {
-    /// List available branches
+    /// List the local branches, or the remote's branches with `--remote`
     List(BranchListArgs),
 
     /// Get info about the given branch
@@ -580,6 +620,7 @@ fn handle_branch_create(globals: LoreGlobalArgs, args: &BranchCreateArgs) -> u8 
         branch,
         category,
         id,
+        scope: LoreString::from(&args.scope),
     };
 
     let dry_run = globals.dry_run();
@@ -619,6 +660,14 @@ fn handle_branch_create(globals: LoreGlobalArgs, args: &BranchCreateArgs) -> u8 
                     );
                 }
             }
+            LoreEvent::BranchScope(data) => {
+                println!(
+                    "  {}Scope:{} {}",
+                    CommonStyles::HEADERS,
+                    anstyle::Reset,
+                    scope::branch_scope_line(data),
+                );
+            }
             LoreEvent::LinkBranchCreate(data) => {
                 let outcome = if data.reused != 0 {
                     "reusing existing branch"
@@ -656,10 +705,15 @@ fn handle_branch_info(globals: LoreGlobalArgs, args: &BranchInfoArgs) -> u8 {
 
     let description = Arc::new(Mutex::new(None));
     let description_cb = description.clone();
+    let scope_line = Arc::new(Mutex::new(None));
+    let scope_line_cb = scope_line.clone();
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::BranchInfo(data) => {
                 *description_cb.lock() = Some(data.clone());
+            }
+            LoreEvent::BranchScope(data) => {
+                *scope_line_cb.lock() = Some(scope::branch_scope_line(data));
             }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -724,8 +778,15 @@ fn handle_branch_info(globals: LoreGlobalArgs, args: &BranchInfoArgs) -> u8 {
                 data.category
             );
         }
+        if let Some(scope_line) = scope_line.lock().take() {
+            println!(
+                "  {}Scope:{} {scope_line}",
+                CommonStyles::HEADERS,
+                anstyle::Reset
+            );
+        }
         if !data.creator.is_empty() {
-            let names = auth::resolve_user_ids(globals, std::slice::from_ref(&data.creator));
+            let names = auth::resolve_user_ids(globals, vec![data.creator.clone()]);
             let creator = if let Some(creator) = names.get(&data.creator.to_string()) {
                 creator.clone()
             } else {
@@ -738,9 +799,7 @@ fn handle_branch_info(globals: LoreGlobalArgs, args: &BranchInfoArgs) -> u8 {
             );
         }
 
-        if let Some(created) =
-            DateTime::from_timestamp_millis(data.created as i64).map(|time| time.to_rfc2822())
-        {
+        if let Some(created) = util::rfc2822_display(data.created) {
             println!(
                 "  {}Created:{} {created}",
                 CommonStyles::HEADERS,
@@ -858,6 +917,9 @@ impl FragmentProgress {
 
 pub fn handle_branch_push(globals: LoreGlobalArgs, args: &BranchPushArgs) -> u8 {
     let response_message = Arc::new(Mutex::new(String::new()));
+    // Reported once the push succeeds: a push that finds the remote past its revision can still
+    // fail as diverged.
+    let remote_moved_forward = Arc::new(Mutex::new(false));
 
     // The push events identify a branch by ID, so keep the names reported by the
     // `BranchPush` event of every branch the cascade visits — it precedes that
@@ -881,6 +943,7 @@ pub fn handle_branch_push(globals: LoreGlobalArgs, args: &BranchPushArgs) -> u8 
     };
 
     let debug = progress_debug();
+    let dry_run = globals.dry_run();
     let progress_bar = ProgressBar::new(0);
     // Branches push at once, so the bar shows the fragments of every branch together.
     let fragments = Mutex::new(BTreeMap::<(Partition, Context), FragmentProgress>::new());
@@ -911,12 +974,18 @@ pub fn handle_branch_push(globals: LoreGlobalArgs, args: &BranchPushArgs) -> u8 
                     if data.flag_link == 0 && data.flag_layer == 0 {
                         println!("Revision is already pushed and at remote latest");
                     }
-                } else if data.local_history == 0 && main_branch_prints {
-                    println!("Revision is already pushed and remote has moved forward");
+                } else if data.local_history == 0
+                    && !data.remote_revision.is_zero()
+                    && globals.force == 0
+                {
+                    if data.flag_link == 0 && data.flag_layer == 0 {
+                        *remote_moved_forward.lock() = true;
+                    }
                 } else if data.remote_history == 0 && main_branch_prints {
                     println!(
-                        "Local branch is {} revision(s) ahead of remote, pushing all revisions",
-                        data.local_history
+                        "Local branch is {} revision(s) ahead of remote, {} all revisions",
+                        data.local_history,
+                        if dry_run { "would push" } else { "pushing" }
                     );
                     if data.flag_link != 0 {
                         println!("Linked repository {}", data.repository);
@@ -938,7 +1007,11 @@ pub fn handle_branch_push(globals: LoreGlobalArgs, args: &BranchPushArgs) -> u8 
             }
             LoreEvent::BranchPushFragmentBegin(data) => {
                 if data.fragments > 0 {
-                    println!("Pushing {} fragment(s)", data.fragments);
+                    println!(
+                        "{} {} fragment(s)",
+                        if dry_run { "Would push" } else { "Pushing" },
+                        data.fragments
+                    );
                 }
                 show_fragments(
                     &|branch| branch.begin(data.fragments),
@@ -981,13 +1054,14 @@ pub fn handle_branch_push(globals: LoreGlobalArgs, args: &BranchPushArgs) -> u8 
             }
             LoreEvent::BranchPushBranchCreateBegin(data) => {
                 println!(
-                    "Creating branch {} at {}",
+                    "{} branch {} at {}",
+                    if dry_run { "Would create" } else { "Creating" },
                     name_of(data.repository, data.branch),
                     data.local_revision
                 );
             }
             LoreEvent::BranchPushRevisionPushBegin(data)
-                if data.local_revision != data.remote_revision => {
+                if !dry_run && data.local_revision != data.remote_revision => {
                     println!(
                         "Pushing {} to branch {}",
                         data.local_revision,
@@ -1011,7 +1085,8 @@ pub fn handle_branch_push(globals: LoreGlobalArgs, args: &BranchPushArgs) -> u8 
                     );
                 } else if data.old_remote_revision != data.new_remote_revision {
                     println!(
-                        "Pushed revision {} -> {} to branch {}",
+                        "{} revision {} -> {} to branch {}",
+                        if dry_run { "Would push" } else { "Pushed" },
                         data.new_remote_revision_number,
                         data.new_remote_revision,
                         name_of(data.repository, data.branch)
@@ -1027,6 +1102,9 @@ pub fn handle_branch_push(globals: LoreGlobalArgs, args: &BranchPushArgs) -> u8 
             }
             LoreEvent::Complete(data)
                 if data.status == 0 => {
+                    if *remote_moved_forward.lock() {
+                        println!("Revision is already pushed and remote has moved forward");
+                    }
                     let message = response_message.lock();
                     if !message.is_empty() {
                         println!("{}", *message);
@@ -1179,11 +1257,17 @@ fn handle_branch_merge_start(globals: LoreGlobalArgs, args: &BranchMergeStartArg
     let debug = progress_debug();
     let progress_bar = ProgressBar::new(0);
 
-    let display_path = util::cwd_relativizer(&globals);
+    let link_conflicts = LinkPinConflicts::default();
+    let seen_link_conflicts = link_conflicts.clone();
+    // Printed once the command returns, under one header: a carried linked repository reports its
+    // conflicts before the stats, and the parent after them.
+    let files = ConflictFiles::default();
+    let seen_files = files.clone();
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::BranchMergeStartBegin(_data) => {}
+            LoreEvent::BranchMergeLinkPinConflict(data) => seen_link_conflicts.push(data),
             LoreEvent::RevisionSyncProgress(data) => {
                 apply_sync_progress_to_bar(&progress_bar, data);
                 if debug {
@@ -1193,13 +1277,6 @@ fn handle_branch_merge_start(globals: LoreGlobalArgs, args: &BranchMergeStartArg
             LoreEvent::BranchMergeStartEnd(data) => {
                 println!("\r{}", merge_result_display(&data.stats));
                 println!("\rStaged merged repository state {}", data.signature);
-                if data.has_conflicts == 1 {
-                    println!(
-                        "{}Files in conflict:{}",
-                        CommonStyles::HEADERS,
-                        anstyle::Reset
-                    );
-                }
             }
             LoreEvent::RevisionCommitRevision(data) => {
                 println!(
@@ -1207,14 +1284,7 @@ fn handle_branch_merge_start(globals: LoreGlobalArgs, args: &BranchMergeStartArg
                     data.revision_number, data.revision
                 );
             }
-            LoreEvent::BranchMergeConflictFile(data) => {
-                println!(
-                    "{}{}{}",
-                    BranchStyles::CONFLICT,
-                    display_path(data.path.as_str()),
-                    anstyle::Reset
-                );
-            }
+            LoreEvent::BranchMergeConflictFile(data) => seen_files.push(&data.path),
             LoreEvent::Complete(_) => {}
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -1224,7 +1294,10 @@ fn handle_branch_merge_start(globals: LoreGlobalArgs, args: &BranchMergeStartArg
             .with_defaults(),
     ));
 
-    return run_command(globals, merge_start_args.into(), callback) as u8;
+    let status = run_command(globals.clone(), merge_start_args.into(), callback) as u8;
+    files.print_any(&globals);
+    link_conflicts.print_any(globals);
+    status
 }
 
 fn handle_branch_merge_resolve(globals: LoreGlobalArgs, args: &BranchMergeResolveArgs) -> u8 {
@@ -1256,34 +1329,19 @@ fn handle_branch_merge_resolve_impl(
 
     let merge_resolve_args = LoreBranchMergeResolveArgs { paths };
 
-    let count_atomic = AtomicU64::default();
+    let resolved = ResolvedConflicts::default();
     let display_path = util::cwd_relativizer(&globals);
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::BranchMergeResolveFile(data) => {
-                let count = count_atomic.load(Ordering::Relaxed);
-                if count == 0 {
-                    println!(
-                        "{}Resolved conflicts:{}",
-                        CommonStyles::HEADERS,
-                        anstyle::Reset
-                    );
-                }
-                println!(
-                    "{}{}{}",
-                    CommonStyles::SUCCESS,
-                    display_path(data.path.as_str()),
-                    anstyle::Reset
-                );
-
-                count_atomic.fetch_add(1, Ordering::Relaxed);
+                resolved.print(&display_path(data.path.as_str()));
             }
-            LoreEvent::Complete(data) if data.status == 0 => {
-                let count = count_atomic.load(Ordering::Relaxed);
-                if count == 0 {
-                    println!("No conflicts resolved");
-                }
+            LoreEvent::BranchMergeLinkPinResolved(data) => {
+                resolved.print_link(data, &display_path(data.link_path.as_str()));
+            }
+            LoreEvent::Complete(data) if data.status == 0 && !resolved.any() => {
+                println!("No conflicts resolved");
             }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -1304,8 +1362,14 @@ fn handle_branch_merge_resolve_mine(
 
     let merge_resolve_mine_args = LoreBranchMergeResolveMineArgs { paths };
 
+    let resolved = ResolvedConflicts::default();
+    let display_path = util::cwd_relativizer(&globals);
+
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::BranchMergeLinkPinResolved(data) => {
+                resolved.print_link(data, &display_path(data.link_path.as_str()));
+            }
             LoreEvent::Complete(_) => {}
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -1326,8 +1390,14 @@ fn handle_branch_merge_resolve_theirs(
 
     let merge_resolve_theirs_args = LoreBranchMergeResolveTheirsArgs { paths };
 
+    let resolved = ResolvedConflicts::default();
+    let display_path = util::cwd_relativizer(&globals);
+
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::BranchMergeLinkPinResolved(data) => {
+                resolved.print_link(data, &display_path(data.link_path.as_str()));
+            }
             LoreEvent::Complete(_) => {}
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -1435,6 +1505,194 @@ pub fn handle_branch_merge(globals: LoreGlobalArgs, args: &BranchMergeArgs) -> u
         BranchMergeCommands::Resolve(sub_args) => {
             return handle_branch_merge_resolve(globals, sub_args);
         }
+        BranchMergeCommands::Conflicts(sub_args) => {
+            return handle_branch_merge_conflicts(globals, sub_args);
+        }
+    }
+}
+
+fn handle_branch_merge_conflicts(globals: LoreGlobalArgs, args: &BranchMergeConflictsArgs) -> u8 {
+    match args.subcommand {
+        BranchMergeConflictsCommands::List => handle_branch_merge_conflicts_list(globals),
+    }
+}
+
+fn handle_branch_merge_conflicts_list(globals: LoreGlobalArgs) -> u8 {
+    let files = ConflictFiles::default();
+    let links = LinkPinConflicts::default();
+    let (seen_files, seen_links) = (files.clone(), links.clone());
+
+    let formatter = output_formatter();
+    let formatted = formatter.is_some();
+    let callback = formatter.unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::BranchMergeConflictFile(data) => seen_files.push(&data.path),
+            LoreEvent::BranchMergeLinkPinConflict(data) => seen_links.push(data),
+            LoreEvent::Maintenance(data) => {
+                util::handle_maintenance_event(data);
+            }
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+
+    let status = run_command(
+        globals.clone(),
+        LoreBranchMergeConflictsListArgs {}.into(),
+        callback,
+    ) as u8;
+    if status != 0 || formatted {
+        return status;
+    }
+
+    let any_files = files.print_any(&globals);
+    if !links.print_any(globals) && !any_files {
+        println!("No conflicts");
+    }
+
+    status
+}
+
+/// The paths of the files in conflict, printed under one header once the command returns.
+#[derive(Clone, Default)]
+struct ConflictFiles(Arc<Mutex<Vec<String>>>);
+
+impl ConflictFiles {
+    fn push(&self, path: &LoreString) {
+        self.0.lock().push(path.to_string());
+    }
+
+    fn print_any(&self, globals: &LoreGlobalArgs) -> bool {
+        let files = self.0.lock();
+        if files.is_empty() {
+            return false;
+        }
+        println!(
+            "{}Files in conflict:{}",
+            CommonStyles::HEADERS,
+            anstyle::Reset
+        );
+        let display_path = util::cwd_relativizer(globals);
+        for path in files.iter() {
+            println!(
+                "{}{}{}",
+                BranchStyles::CONFLICT,
+                display_path(path.as_str()),
+                anstyle::Reset
+            );
+        }
+        true
+    }
+}
+
+/// Link pin conflicts render after the command returns: naming a branch runs a
+/// sub-command, which cannot be driven from inside the callback's runtime thread.
+#[derive(Clone, Default)]
+struct LinkPinConflicts(Arc<Mutex<Vec<LoreBranchMergeLinkPinConflictEventData>>>);
+
+impl LinkPinConflicts {
+    fn push(&self, data: &LoreBranchMergeLinkPinConflictEventData) {
+        self.0.lock().push(data.clone());
+    }
+
+    fn print_any(&self, globals: LoreGlobalArgs) -> bool {
+        let conflicts = self.0.lock();
+        if conflicts.is_empty() {
+            return false;
+        }
+
+        println!(
+            "{}Linked repositories in conflict:{}",
+            CommonStyles::HEADERS,
+            anstyle::Reset
+        );
+        let display_path = util::cwd_relativizer(&globals);
+        let mut branches = util::BranchNameResolver::new(globals);
+        for data in conflicts.iter() {
+            print_link_pin_conflict(data, &display_path(data.link_path.as_str()), &mut branches);
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct ResolvedConflicts(AtomicBool);
+
+impl ResolvedConflicts {
+    fn print(&self, path: &str) {
+        if !self.0.swap(true, Ordering::Relaxed) {
+            println!(
+                "{}Resolved conflicts:{}",
+                CommonStyles::HEADERS,
+                anstyle::Reset
+            );
+        }
+        println!("{}{}{}", CommonStyles::SUCCESS, path, anstyle::Reset);
+    }
+
+    fn print_link(&self, data: &LoreBranchMergeLinkPinResolvedEventData, display_path: &str) {
+        let side = match data.resolution {
+            LoreLinkPinResolution::Mine => "mine",
+            LoreLinkPinResolution::Theirs => "theirs",
+        };
+        self.print(&format!("{display_path} ({side})"));
+    }
+
+    fn any(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn link_pin_conflict_kind(data: &LoreBranchMergeLinkPinConflictEventData) -> &'static str {
+    let mounts_read = !data.mine.source_path.is_empty() && !data.theirs.source_path.is_empty();
+    if mounts_read && data.mine.source_path != data.theirs.source_path {
+        "mount change"
+    } else if data.mine.branch != data.theirs.branch {
+        "branch change"
+    } else if data.mine.flags != data.theirs.flags {
+        "flag change"
+    } else {
+        "revision divergence"
+    }
+}
+
+/// Only the attributes that differ, and each side's message, so the output carries the decision
+/// rather than the whole row twice.
+fn print_link_pin_conflict(
+    data: &LoreBranchMergeLinkPinConflictEventData,
+    display_path: &str,
+    branches: &mut util::BranchNameResolver,
+) {
+    let link_path = data.link_path.as_str();
+    println!(
+        "\n- Link conflict: {} ({})",
+        display_path,
+        link_pin_conflict_kind(data)
+    );
+
+    for (label, side, other) in [
+        ("Mine", &data.mine, &data.theirs),
+        ("Theirs", &data.theirs, &data.mine),
+    ] {
+        println!("    {}:", label);
+        if side.branch != other.branch {
+            println!("      Branch: {}", branches.name(side.branch, link_path));
+        }
+        if side.flags != other.flags {
+            println!(
+                "      Flags: {}",
+                super::link::format_link_flags(side.flags)
+            );
+        }
+        if side.source_path != other.source_path {
+            println!("      Source path: {}", side.source_path);
+        }
+        if side.revision != other.revision {
+            println!("      Revision: {}", side.revision);
+        }
+        if !side.message.as_str().is_empty() {
+            println!("      Message: {}", side.message);
+        }
     }
 }
 
@@ -1444,14 +1702,9 @@ pub fn handle_branch_list(globals: LoreGlobalArgs, args: &BranchListArgs) -> u8 
     };
 
     let archived_section = std::sync::atomic::AtomicBool::new(false);
-    let remote_seen = std::sync::atomic::AtomicBool::new(false);
-    let warn_on_missing_remote = !globals.local() && !globals.remote() && !globals.offline();
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::BranchListBegin(data) => {
-                if data.location == LoreBranchLocation::Remote {
-                    remote_seen.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
                 if data.location == LoreBranchLocation::Local
                     && archived_section.load(std::sync::atomic::Ordering::Relaxed)
                 {
@@ -1500,16 +1753,6 @@ pub fn handle_branch_list(globals: LoreGlobalArgs, args: &BranchListArgs) -> u8 
                     }
                 }
             }
-            LoreEvent::Complete(_)
-                if warn_on_missing_remote
-                    && !remote_seen.load(std::sync::atomic::Ordering::Relaxed) =>
-            {
-                println!(
-                    "{}Warning: Could not query remote branch list{}",
-                    LogStyles::WARNING,
-                    anstyle::Reset,
-                );
-            }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
             }
@@ -1527,7 +1770,15 @@ pub fn handle_branch_diff(globals: LoreGlobalArgs, args: &BranchDiffArgs) -> u8 
         target: LoreString::from(&args.target),
         path: LoreString::default(),
         auto_resolve: args.auto_resolve.into(),
+        file_diff: args.patch.file_diff.into(),
+        context_lines: args.patch.display.context,
+        ignore_whitespace_eol: args.patch.display.ignore_space_at_eol.into(),
+        ignore_whitespace_inline: args.patch.display.ignore_space_change.into(),
     };
+
+    let _pager = args.patch.file_diff.then(Pager::new);
+
+    let display_path = util::cwd_relativizer(&globals);
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
@@ -1602,6 +1853,12 @@ pub fn handle_branch_diff(globals: LoreGlobalArgs, args: &BranchDiffArgs) -> u8 
                     }
                 );
             }
+            LoreEvent::FileDiff(data) => print_file_diff(
+                data.path.as_str(),
+                data.patch.as_str(),
+                data.action,
+                &display_path,
+            ),
             LoreEvent::BranchDiffConflictEnd(_data) => {}
             LoreEvent::BranchDiffEnd(_data) => {}
             LoreEvent::Complete(_) => {}
@@ -1670,6 +1927,17 @@ pub fn handle_branch_unprotect(globals: LoreGlobalArgs, args: &BranchUnprotectAr
     return run_command(globals, unprotect_args.into(), callback) as u8;
 }
 
+/// Where an archive reaches the branch, in the local store or on the remote, as a dry run of
+/// `lore branch archive` prints it after the branch's name.
+fn archive_places(local: bool, remote: bool) -> &'static str {
+    match (local, remote) {
+        (true, true) => " locally and on the remote",
+        (true, false) => " locally",
+        (false, true) => " on the remote",
+        (false, false) => "",
+    }
+}
+
 pub fn handle_branch_archive(globals: LoreGlobalArgs, args: &BranchArchiveArgs) -> u8 {
     let archive_args = LoreBranchArchiveArgs {
         branch: LoreString::from(&args.branch),
@@ -1679,8 +1947,19 @@ pub fn handle_branch_archive(globals: LoreGlobalArgs, args: &BranchArchiveArgs) 
         include_links: u8::from(args.include_links),
     };
 
+    let dry_run = globals.dry_run();
+
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::BranchArchive(data) if dry_run => {
+                println!(
+                    "{}Would archive branch {}{}{}",
+                    CommonStyles::SUCCESS,
+                    data.name,
+                    archive_places(data.local != 0, data.remote != 0),
+                    anstyle::Reset
+                );
+            }
             LoreEvent::BranchArchive(data) => {
                 println!(
                     "{}Archived branch {}{}",
@@ -1770,7 +2049,7 @@ pub fn handle_branch_metadata_set(globals: LoreGlobalArgs, args: &BranchMetadata
 
     let elements = convert_paths_and_targets(&args.pairs, &None);
     if !elements.as_slice().len().is_multiple_of(2) {
-        println!(
+        eprintln!(
             "error: metadata set requires <key> <value> pairs; each key must be followed by a value"
         );
         return 1;
@@ -1815,8 +2094,7 @@ pub fn handle_branch_metadata_clear(globals: LoreGlobalArgs, args: &BranchMetada
     let keys: Vec<LoreString> = args
         .keys
         .as_ref()
-        .map(|k| k.iter().map(|s| LoreString::from(s.as_str())).collect())
-        .unwrap_or_default();
+        .map_or_default(|k| k.iter().map(|s| LoreString::from(s.as_str())).collect());
 
     let clear_args = LoreBranchMetadataClearArgs {
         branch: resolve_branch_arg(&args.branch),

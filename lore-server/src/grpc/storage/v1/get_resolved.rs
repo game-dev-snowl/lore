@@ -18,6 +18,7 @@
 //! So `Err(Status)` is reserved for genuinely stream-fatal conditions: a request that fails to
 //! decode, or one whose `request_id` is zero and therefore cannot be answered in-band.
 use std::pin::Pin;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -25,6 +26,7 @@ use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
+use lore_base::types::Fragment;
 use lore_base::types::Hash;
 use lore_proto::lore::storage::v1 as storage_v1;
 use lore_telemetry::InstrumentProvider;
@@ -52,6 +54,7 @@ use tracing::Instrument;
 use tracing::debug;
 use tracing::info_span;
 
+use super::open_usage_window;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
@@ -59,6 +62,8 @@ use crate::grpc::interpret_streaming_error;
 use crate::grpc::log_server_error;
 use crate::grpc::map_message_handle_error_to_status;
 use crate::grpc::rpc_code_to_str;
+use crate::grpc::until_request_cancelled;
+use crate::hooks::HookDispatcher;
 use crate::protocol::storage::get_resolved::handle_get_resolved;
 use crate::protocol::storage::messages::LoreResponse;
 use crate::protocol::storage::messages::MessageHandleError;
@@ -131,12 +136,20 @@ pub async fn handler(
     request: Request<Streaming<storage_v1::GetResolvedRequest>>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    hook_dispatcher: &Arc<HookDispatcher>,
     instrument_provider: &impl InstrumentProvider,
 ) -> Result<Response<GetResolvedResponseStream>, Status> {
     let repository = get_repository(request.metadata())?;
     let user_id = get_user_id(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
-    let mut stream = request.into_inner();
+    let usage = open_usage_window(
+        &request,
+        hook_dispatcher,
+        repository,
+        &user_id,
+        &correlation_id,
+    );
+    let stream = request.into_inner();
 
     let (tx, rx) = mpsc::channel(super::STREAM_PROCESS_LIMIT);
 
@@ -150,6 +163,9 @@ pub async fn handler(
         .scope(execution, async move {
             lore_spawn!(async move {
                 let task_limiter = Arc::new(Semaphore::new(super::STREAM_PROCESS_LIMIT));
+                // Ends once nobody reads the answers. An item already started finishes, so no
+                // store operation is cut off part way.
+                let mut stream = pin!(until_request_cancelled(stream));
                 while let Some(request) = stream.next().await {
                     let permit = match Arc::clone(&task_limiter).acquire_owned().await {
                         Ok(p) => p,
@@ -162,6 +178,7 @@ pub async fn handler(
                     let mutable_store = mutable_store.clone();
                     let immutable_store = immutable_store.clone();
                     let tx = tx.clone();
+                    let usage = usage.clone();
                     let correlation_id = correlation_id.clone();
                     let user_id = user_id.clone();
                     let histogram = histogram.clone();
@@ -231,6 +248,15 @@ pub async fn handler(
                                     status.code()
                                 }
                             };
+                            if let Some(usage) = &usage
+                                && let Ok(response) = &response
+                                && code == Code::Ok
+                                && let Some(fragment) = &response.fragment
+                            {
+                                usage
+                                    .window()
+                                    .record_get(&Fragment::from(fragment), response.payload.len());
+                            }
                             let elapsed_ms = start.elapsed().as_millis() as f64;
                             histogram.record(
                                 elapsed_ms,

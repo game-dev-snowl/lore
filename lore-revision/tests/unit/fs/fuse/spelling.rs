@@ -115,10 +115,16 @@ fn copy_children_of_leaves_the_record_intact() {
     record.record(1, 6, b"file", true);
     record.record(2, 7, b"inner", true);
 
+    record.record(3, 8, b"other", true);
+
     let mut out = Vec::new();
-    record.copy_children_of(1, &mut out);
+    record.copy_children_of(&[1, 2], &mut out);
     out.sort();
-    assert_eq!(out, [&b"Dir"[..], b"dir", b"file"].map(Name::from_slice));
+    assert_eq!(
+        out,
+        [(1, &b"Dir"[..]), (1, b"dir"), (1, b"file"), (2, b"inner")]
+            .map(|(parent, name)| (parent, Name::from_slice(name)))
+    );
     assert_eq!(record.take(1, 5).map(|s| s.seen.len()), Some(2));
     assert!(record.take(2, 7).is_some());
 }
@@ -129,14 +135,7 @@ fn recording_known_spelling_allocates_nothing() {
     record.record(1, 5, b"Known", true);
     record.record(1, 5, b"missing", false);
 
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    lore_base::allocator::set_allocation_counting(true);
-    let _restore = Restore;
+    let _counting = lore_base::allocator::count_allocations();
 
     let before = lore_base::allocator::thread_allocation_count();
     let positive = std::hint::black_box(record.record(1, 5, b"Known", true));
@@ -154,14 +153,7 @@ fn recording_known_spelling_allocates_nothing() {
 fn recording_a_known_spelling_allocates_nothing_in_a_full_shard() {
     let record = SpellingRecord::new();
 
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    lore_base::allocator::set_allocation_counting(true);
-    let _restore = Restore;
+    let _counting = lore_base::allocator::count_allocations();
 
     for name_hash in 0..4096 {
         record.record(1, name_hash, b"Known", true);

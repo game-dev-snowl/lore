@@ -70,6 +70,51 @@ class LocalModificationsError(LocalChanges):
 #: The exit status of a command refused by local modifications.
 LOCAL_MODIFICATIONS = 44
 
+#: The exit status of a command refused by a divergent history.
+DIVERGENT = 42
+
+#: The exit status of a command refused for its arguments.
+INVALID_ARGUMENTS = 3
+
+#: The exit status of a command line the argument parser rejects.
+USAGE_ERROR = 2
+
+#: The exit status of a command naming a path that is not a link.
+NOT_A_LINK = 6
+
+#: The exit status of a command that needs a remote the repository has none of.
+NO_REMOTE = 111
+
+#: The exit status of a command run with `--no-block` that found the instance in use.
+WOULD_BLOCK = 55
+
+#: The exit status of a command refused because a branch already exists.
+BRANCH_ALREADY_EXISTS = 57
+
+#: The exit status of a command refused because the target name or resource already exists.
+ALREADY_EXISTS = 59
+
+#: The exit status of a command that names a resource the remote doesn't hold.
+NOT_FOUND = 79
+
+#: The exit status of a command that names a revision the repository doesn't hold.
+REVISION_NOT_FOUND = 88
+
+#: The exit status of a command that names a repository the remote doesn't hold.
+REPOSITORY_NOT_FOUND = 89
+
+#: The exit status of an operation the remote or the environment doesn't support.
+NOT_SUPPORTED = 9
+
+#: The exit status of a command the remote refuses for the caller's identity.
+NOT_AUTHENTICATED = 16
+
+#: The exit status of a command the remote refuses for the caller's permissions.
+NOT_AUTHORIZED = 17
+
+#: The exit status of an internal error, `Internal`: -1 as a `u8`.
+INTERNAL = 255
+
 
 class FileAlreadyExist(LoreException): ...
 
@@ -167,18 +212,15 @@ class NotALinkError(LoreException): ...
 class LinkNotFoundError(LoreException): ...
 
 
-class LinkPinDivergedError(LoreException): ...
-
-
-class LinkMountDivergedError(LoreException): ...
-
-
 class LinkDivergedError(LoreException):
     """Raised when a push stops at a link whose branch has newer revisions on
     the remote than the local history holds."""
 
 
 class OverlappingLinkError(LoreException): ...
+
+
+class OverlappingMountError(LoreException): ...
 
 
 class NotALayerError(LoreException): ...
@@ -216,6 +258,10 @@ FuseOutsideServiceError = VfsOutsideServiceError
 
 class MountsBusyError(LoreException):
     """A service stop refused because something holds one of its mounts."""
+
+
+class LinkPinsDivergeError(LoreException):
+    """The mounts of one linked repository disagree on their pin."""
 
 
 ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
@@ -264,7 +310,6 @@ ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
     ("Unable to delete a protected branch", DeleteProtectedError),
     ("Not authorized to access repository", ProtectedError),
     ("Branch has diverged", BranchDivergedError),
-    ("already exists, use switch instead", BranchAlreadyExistsError),
     ("Failed to find path between", BisectDivergentRevisions),
     ("No merge is in progress", NotInProgress),
     ("Failed to send command to Lore service because", ServiceCallError),
@@ -281,14 +326,14 @@ ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
         "local mutable store but is configured to use a shared store",
         LocalMutableStoreWithSharedStore,
     ),
-    ("Branch has been advanced by another instance", BranchAdvanced),
+    ("The branch's latest revision has moved on", BranchAdvanced),
     ("Nothing staged for commit", NothingStagedError),
     ("Path is not a link", NotALinkError),
     ("Link not found", LinkNotFoundError),
-    ("Link pin conflict at", LinkPinDivergedError),
-    ("Link mount conflict at", LinkMountDivergedError),
     ("Can't push the link at", LinkDivergedError),
     ("overlaps the link already mounted at", OverlappingLinkError),
+    ("overlaps the link mounted at", OverlappingMountError),
+    ("overlaps the layer mounted at", OverlappingMountError),
     ("Path is not a layer", NotALayerError),
     ("Failed to connect to remote URL", BadSharedStoreRemoteUrl),
     ("Local modifications prevent synchronization", LocalModificationsError),
@@ -305,12 +350,15 @@ ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
     ),
     ("without using the service", VfsOutsideServiceError),
     ("Mounts are busy:", MountsBusyError),
+    ("disagree on their revision, branch or flags", LinkPinsDivergeError),
     ("invalid arguments:", ImproperArgumentsError),
     ("Address not found", AddressNotFound),
 ]
 
 
 def get_error_type(e: CalledProcessError) -> type[LoreException]:
+    if e.returncode == BRANCH_ALREADY_EXISTS:
+        return BranchAlreadyExistsError
     output = (e.stdout or "") + (e.stderr or "")
     for pattern, error_class in ERROR_MAP:
         if isinstance(pattern, re.Pattern):

@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use chrono::DateTime;
 use clap::Args;
 use clap::Subcommand;
 use clap::ValueEnum;
@@ -23,10 +23,13 @@ use lore::interface::LoreRepositoryGcArgs;
 use lore::interface::LoreRepositoryInfoArgs;
 use lore::interface::LoreRepositoryInstanceCloneMethod;
 use lore::interface::LoreRepositoryInstanceClonePhase;
+use lore::interface::LoreRepositoryInstanceMountState;
+use lore::interface::LoreRepositoryInstanceVfs;
 use lore::interface::LoreRepositoryListArgs;
 use lore::interface::LoreRepositoryMetadataClearArgs;
 use lore::interface::LoreRepositoryMetadataGetArgs;
 use lore::interface::LoreRepositoryMetadataSetArgs;
+use lore::interface::LoreRepositoryPrefetchArgs;
 use lore::interface::LoreRepositoryStatusArgs;
 use lore::interface::LoreRepositoryStoreImmutableQueryArgs;
 use lore::interface::LoreRepositoryVerifyFragmentArgs;
@@ -34,12 +37,14 @@ use lore::interface::LoreRepositoryVerifyStateArgs;
 use lore::interface::LoreSharedStoreMode;
 use lore::interface::LoreString;
 use lore::repository::LoreRepositoryDeleteArgs;
+use lore::repository::LoreRepositoryRenameArgs;
 use lore::repository::LoreVfsType;
 use parking_lot::Mutex;
 
 use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
+use crate::eprintln;
 use crate::println;
 use crate::progress_bar::ProgressBar;
 use crate::styling::BranchStyles;
@@ -106,7 +111,8 @@ pub struct RepositoryStatusArgs {
     /// Optional paths in repository
     path: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -120,10 +126,10 @@ pub enum VfsType {
     /// Use whichever VFS system is preferred based on the user's system.
     Default,
     /// Use Epic's Split Write File System as the Virtual File System. An SWFS instance keeps its
-    /// content in the shared store made for its remote, so it needs a reachable remote: it cannot
-    /// be created offline, or for a repository with no remote.
+    /// content in the shared store of its remote. Creating the instance makes that store if it
+    /// doesn't exist.
     Swfs,
-    /// A writable virtual clone: a Linux FUSE mount served by the Lore service.
+    /// A writable virtual instance: a Linux FUSE mount served by the Lore service.
     Fuse,
 }
 
@@ -167,6 +173,7 @@ pub struct RepositoryCreateArgs {
     shared_store_path: Option<String>,
 }
 
+#[lore_macro::test_pub]
 #[derive(Args)]
 pub struct RepositoryCloneArgs {
     /// URL of repository
@@ -189,11 +196,13 @@ pub struct RepositoryCloneArgs {
     #[clap(long, value_name = "branch", conflicts_with = "revision")]
     branch: Option<String>,
 
-    /// Clone without files, only fetch latest revision tree
+    /// Clone without files, only fetch latest revision tree. Don't commit after merging, reverting or cherry-picking in such an instance: the commit can delete a directory the instance never had on disk, with everything in it
     #[clap(long, action)]
     bare: bool,
 
-    /// Write directly to the destination file instead of write to a temporary file and move into place
+    /// On Windows, write files past the file cache. A clone writes every file directly, with no
+    /// temporary file, with or without this option. Applies to this clone only: the new instance's
+    /// `[file] direct_write` setting is left as it is, and later commands follow that setting
     #[clap(long, action)]
     direct_file_write: bool,
 
@@ -210,7 +219,7 @@ pub struct RepositoryCloneArgs {
     #[clap(long, value_name = "key")]
     layer_metadata: Option<String>,
 
-    /// Access recording whose paths a virtual clone warms in the background (one path per line, directories ending with `/`)
+    /// Access recording whose paths a virtual instance warms in the background (one path per line, directories ending with `/`)
     #[clap(long, value_name = "file")]
     prefetch: Option<String>,
 
@@ -226,21 +235,29 @@ pub struct RepositoryCloneArgs {
     #[clap(long, action)]
     no_tracking: bool,
 
-    /// Root files for dependency-based selective clone (only clone these files and their dependencies). A root file inside a link is skipped
+    /// Root files for dependency-based selective cloning (only clone these files and their dependencies). A root file inside a link is skipped. Don't commit after merging, reverting or cherry-picking in such an instance: the commit can delete a directory the instance never had on disk, with everything in it
     #[clap(long = "root-file", value_name = "path")]
     root_files: Vec<String>,
 
-    /// Tags to filter dependencies by during dependency-based clone
+    /// Tags to filter dependencies by during dependency-based cloning
     #[clap(long = "dependency-tag", value_name = "tag")]
     dependency_tags: Vec<String>,
 
-    /// Follow transitive dependencies recursively during dependency-based clone
+    /// Follow transitive dependencies recursively during dependency-based cloning
     #[clap(long, action)]
     dependency_recursive: bool,
 
     /// Maximum dependency traversal depth (0 means unlimited)
     #[clap(long, value_name = "depth", default_value = "0")]
     dependency_depth_limit: u32,
+
+    /// Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
+    #[clap(long, value_name = "fragments")]
+    max_capacity: Option<NonZeroU64>,
+
+    /// Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
+    #[clap(long, value_name = "bytes")]
+    max_size: Option<NonZeroU64>,
 }
 
 #[derive(Args)]
@@ -248,6 +265,18 @@ pub struct RepositoryDeleteArgs {
     /// URL of repository, or a bare name or ID resolved against this repository's remote
     #[clap(value_name = "url")]
     url: String,
+}
+
+#[lore_macro::test_pub]
+#[derive(Args)]
+pub struct RepositoryRenameArgs {
+    /// The new name of the repository
+    #[clap(long, value_name = "new-name")]
+    name: String,
+
+    /// URL of repository, or a bare name or ID resolved against the current instance's remote. Defaults to the repository of the current instance
+    #[clap(value_name = "url", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    url: Option<String>,
 }
 
 #[derive(Args)]
@@ -372,15 +401,49 @@ pub enum RepositoryCommands {
 
     /// Clone a remote repository into the given path
     ///
-    /// A clone needs the remote, so `--offline` does not keep it from connecting: it prepares the
-    /// clone for working offline instead. With it, as with `--cache`, a clone that writes its files
-    /// caches every file metadata block of the cloned revision, which staging and committing write
-    /// to, so both work without the remote, and fails if it cannot. A bare or virtual clone writes no
-    /// files and reads them from the remote when a command needs them.
-    Clone(RepositoryCloneArgs),
+    /// Cloning needs the remote, so `--offline` does not keep it from connecting: it prepares the
+    /// new instance for working offline instead. With it, as with `--cache`, cloning into an
+    /// instance that writes its files caches every file metadata block of the cloned revision, which
+    /// staging and committing write to, so both work without the remote, and fails if it cannot. A
+    /// bare or virtual instance writes no files and reads them from the remote when a command needs
+    /// them.
+    Clone(Box<RepositoryCloneArgs>),
+
+    /// Fetch a revision's tree and file content into a local store ahead of demand
+    ///
+    /// Fetches into the store of the repository instance the command runs in, or with `--url`,
+    /// into the shared store for that remote URL, which is created if it does not exist. The
+    /// command returns when the prefetch ends. It fetches the paths a prefetch file names, or
+    /// with `--all`, the content of every file of the revision. Either way it fetches what the
+    /// revision's links mount. Inside an instance it keeps to the instance's view filter, and
+    /// `--all` also fetches what the instance's layers mount. A prefetch file's path below a
+    /// layer is fetched only in an SWFS instance that serves the revision, and is skipped
+    /// elsewhere. A path the revision does not hold is skipped.
+    ///
+    /// An item that fails to fetch does not stop the prefetch. The first items that fail are
+    /// each printed, and past a limit the rest are counted. An item that fails for a cause
+    /// already printed, as a path below a link that failed to load, is counted and not printed.
+    /// The command then exits with the error code of its highest-severity failure.
+    Prefetch(RepositoryPrefetchArgs),
 
     /// Delete a repository
     Delete(RepositoryDeleteArgs),
+
+    /// Rename a repository
+    ///
+    /// The repository keeps its ID, so instances, links and layers that refer to it keep working
+    /// without a new clone. The old name is free once the rename completes: a clone or lookup by
+    /// the old name finds no repository, and another repository can take it unless the remote's
+    /// registry keeps it. Renaming takes the permission that deleting the repository takes:
+    /// `owner` or `admin`, or `write` for the repository's creator.
+    ///
+    /// A rename the remote may have stopped after its checks passed fails as incomplete, with
+    /// exit code 54, naming the repository by a URL that carries its ID. Running the same rename
+    /// again on that URL is safe and completes it; if another repository has taken the new name
+    /// meanwhile, rename the repository back to its old name.
+    /// A rename that fails as disconnected can also be incomplete. A rename to the name the
+    /// repository already holds succeeds.
+    Rename(RepositoryRenameArgs),
 
     /// Verify repository state consistency
     Verify(RepositoryVerifyArgs),
@@ -417,25 +480,39 @@ pub struct RepositoryInstanceArgs {
 
 #[derive(Subcommand)]
 pub enum RepositoryInstanceCommands {
-    /// List all registered instances for this repository
+    /// List the registered instances of this repository that the local store can read. A virtual
+    /// instance is listed with its VFS, `swfs` or `fuse`. If the Lore service runs the command,
+    /// the listing also says whether the instance is mounted. Otherwise the mount state is
+    /// unknown. An instance whose VFS can't be read is listed with `(vfs unreadable)`, and a
+    /// warning gives the reason
     List,
-    /// Remove stale instance entries: paths that no longer exist, paths that hold no revision, and
-    /// paths that now hold a different instance. An SWFS instance is kept while its `.lore` remains
-    /// in the global data directory, even when it is not mounted.
+    /// Remove stale instance registrations: paths that no longer exist, paths that hold no
+    /// revision, paths that now hold a different instance, and registrations whose data is missing
+    /// from the local store or malformed. An SWFS instance is kept while its `.lore` remains in the
+    /// external root, even when it's not mounted, and so is an instance whose external directory
+    /// can't be checked, as while the external root is unavailable. Paths are judged as this
+    /// machine sees them, so this can discard work: an instance in use on another machine or in
+    /// another container is removed too, and loses its current
+    /// branch, current revision and staged state. Its files stay, but it no longer opens and has
+    /// to be cloned again. Run with --dry-run first to list what would be removed and remove
+    /// nothing
     Prune,
-    /// Delete the current instance: unmount (if SWFS or a virtual clone), deregister from mutable store, and delete associated directories
+    /// Delete the current instance: unmount (if a virtual instance), deregister from mutable store, and delete associated directories
     Delete,
     /// Move the current instance to a new path
     Move(RepositoryInstanceMoveArgs),
     /// Clone the current instance to a new path as an instance of its own, on the same revision,
-    /// branch and staged state. The clone shares the instance's data blocks, and is refused where
-    /// the destination's filesystem or volume cannot share them unless --allow-copy is given.
-    /// The instance must use a shared store and not be a virtual clone, and the path must not be
-    /// inside another instance. While the clone runs, commands on the instance, and commands from
-    /// other processes on every instance over the store, wait for it where they open the store. An
+    /// branch and staged state. The new instance shares the instance's data blocks, and cloning is
+    /// refused where the destination's filesystem or volume cannot share them unless --allow-copy
+    /// is given. A FUSE instance on Linux is cloned into a FUSE instance the service mounts at the
+    /// path, copying only its Lore directory and local changes, which the volume of the external
+    /// root holds. The instance must use a shared store, and the path must not be inside
+    /// another instance. While cloning runs, commands on the instance, and commands from other
+    /// processes on every instance over the store, wait for it where they open the store. An
     /// instance delete waits too, since it opens the store to deregister the instance before it
-    /// removes any file. An instance move renames the instance before it opens the store, so a move
-    /// makes the clone fail, or on Windows is refused while the clone lists one of its directories.
+    /// removes any file. An instance move renames an on-disk instance before it opens the store, so
+    /// a move makes cloning fail, or on Windows is refused while cloning lists one of its
+    /// directories.
     Clone(RepositoryInstanceCloneArgs),
 }
 
@@ -448,13 +525,13 @@ pub struct RepositoryInstanceMoveArgs {
 
 #[derive(Args)]
 pub struct RepositoryInstanceCloneArgs {
-    /// Path to create the clone at; it must not exist, and must be on the instance's volume for
-    /// the clone to share its data blocks
+    /// Path to create the new instance at; it must not exist, and must be on the instance's volume
+    /// for the new instance to share its data blocks
     #[arg(value_name = "target-path")]
     pub target_path: String,
-    /// Copy the instance's files where the clone cannot share their data blocks, rather than
-    /// refusing. A copy takes as long as writing every file, and commands wait for it as they
-    /// wait for every clone
+    /// Copy the instance's files where the new instance cannot share their data blocks, rather
+    /// than refusing. A copy takes as long as writing every file, and commands wait for it as they
+    /// wait while any instance is cloned
     #[arg(long)]
     pub allow_copy: bool,
 }
@@ -617,19 +694,17 @@ pub fn handle_repository_status(globals: LoreGlobalArgs, args: &RepositoryStatus
                     data.revision_number,
                     data.revision
                 );
-                if data.remote_available != 0 {
-                    if data.remote_authorized == 0 {
-                        println!(
-                            "Remote reachable but could not read remote revision (not authorized or unavailable)"
-                        );
-                    } else if data.remote_branch_exist != 0 {
-                        println!(
-                            "Remote revision {} -> {}",
-                            data.revision_remote_number, data.revision_remote
-                        );
-                    } else {
-                        println!("Remote branch does not exist");
-                    }
+                if data.remote_unauthenticated != 0
+                    || (data.remote_available != 0 && data.remote_authorized == 0)
+                {
+                    util::print_remote_unread(data.remote_unauthenticated != 0, "");
+                } else if data.remote_branch_exist != 0 {
+                    println!(
+                        "Remote revision {} -> {}",
+                        data.revision_remote_number, data.revision_remote
+                    );
+                } else if data.remote_available != 0 {
+                    println!("Remote branch does not exist");
                 }
                 if data.is_local_ahead > 0 {
                     if data.is_remote_ahead > 0 {
@@ -657,8 +732,12 @@ pub fn handle_repository_status(globals: LoreGlobalArgs, args: &RepositoryStatus
             }
             LoreEvent::RepositoryStatusSummary(data) => {
                 summary_holder.adds.store(data.adds, Ordering::Relaxed);
-                summary_holder.deletes.store(data.deletes, Ordering::Relaxed);
-                summary_holder.modifies.store(data.modifies, Ordering::Relaxed);
+                summary_holder
+                    .deletes
+                    .store(data.deletes, Ordering::Relaxed);
+                summary_holder
+                    .modifies
+                    .store(data.modifies, Ordering::Relaxed);
                 summary_holder.moves.store(data.moves, Ordering::Relaxed);
                 summary_holder.copies.store(data.copies, Ordering::Relaxed);
                 summary_holder.seen.store(true, Ordering::Relaxed);
@@ -901,9 +980,7 @@ pub fn handle_repository_info(globals: LoreGlobalArgs, args: &RepositoryInfoArgs
                     anstyle::Reset,
                     data.creator
                 );
-                if let Some(created) = DateTime::from_timestamp_millis(data.created as i64)
-                    .map(|time| time.to_rfc2822())
-                {
+                if let Some(created) = util::rfc2822_display(data.created) {
                     println!(
                         "{}Created:{} {created}",
                         CommonStyles::HEADERS,
@@ -1064,6 +1141,40 @@ pub fn handle_repository_delete(globals: LoreGlobalArgs, args: &RepositoryDelete
     return run_command(globals, args.into(), callback) as u8;
 }
 
+pub fn handle_repository_rename(globals: LoreGlobalArgs, args: &RepositoryRenameArgs) -> u8 {
+    let name = args.name.clone();
+    let args = LoreRepositoryRenameArgs {
+        repository_url: LoreString::from(&args.url),
+        name: LoreString::from_str(&name),
+    };
+
+    let dry_run = globals.dry_run();
+
+    let callback = output_formatter().unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::Complete(data) if data.status == 0 => {
+                println!(
+                    "{}Repository {} {name}{}",
+                    CommonStyles::SUCCESS,
+                    if dry_run {
+                        "would be renamed to"
+                    } else {
+                        "renamed to"
+                    },
+                    anstyle::Reset
+                );
+            }
+            LoreEvent::Maintenance(data) => {
+                util::handle_maintenance_event(data);
+            }
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+
+    return run_command(globals, args.into(), callback) as u8;
+}
+
 fn format_clone_retain_replace(retain: u64, replace: u64) -> String {
     if retain > 0 || replace > 0 {
         format!(" ({retain} retained, {replace} replaced)")
@@ -1072,11 +1183,110 @@ fn format_clone_retain_replace(retain: u64, replace: u64) -> String {
     }
 }
 
+/// Arguments of `lore repository prefetch`.
+#[derive(Args)]
+#[lore_macro::test_pub]
+pub struct RepositoryPrefetchArgs {
+    /// Path to a prefetch file, as `lore clone --prefetch` takes one: one repository-relative
+    /// path per line, a directory ending with `/`, `/` for the root
+    #[clap(
+        value_name = "file",
+        required_unless_present = "all",
+        conflicts_with = "all"
+    )]
+    file: Option<String>,
+
+    /// Fetch the content of every file of the revision instead of the paths a prefetch file
+    /// names
+    #[clap(long)]
+    all: bool,
+
+    /// URL of the repository to fetch, as `lore clone` takes it. Fetches into the shared store
+    /// for that URL instead of the store of the instance the command runs in
+    #[clap(long, value_name = "url")]
+    url: Option<String>,
+
+    /// Revision to fetch. Defaults to the latest revision on the remote of the instance's
+    /// current branch, or of the repository's default branch with `--url`
+    #[clap(long, value_name = "revision")]
+    revision: Option<String>,
+
+    /// Branch whose latest revision on the remote to fetch
+    #[clap(long, value_name = "branch", conflicts_with = "revision")]
+    branch: Option<String>,
+
+    /// Directory holding the shared store to fetch into, instead of the default one for the
+    /// remote
+    #[clap(long, value_name = "path", requires = "url")]
+    shared_store_path: Option<String>,
+}
+
+fn handle_repository_prefetch(globals: LoreGlobalArgs, args: &RepositoryPrefetchArgs) -> u8 {
+    let revision = match args.branch.as_ref() {
+        Some(branch) => LoreString::from(&format!("{branch}@latest")),
+        None => args.revision.as_ref().into(),
+    };
+    let prefetch_args = LoreRepositoryPrefetchArgs {
+        repository_url: args.url.as_ref().into(),
+        revision,
+        prefetch: args.file.as_ref().into(),
+        all: args.all as u8,
+        shared_store_path: args.shared_store_path.as_ref().into(),
+    };
+
+    let bar = ProgressBar::new_spinner("Prefetching...");
+    let callback = output_formatter().unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::RepositoryPrefetchBegin(data) => {
+                println!("Prefetching revision {}", data.revision);
+            }
+            LoreEvent::RepositoryPrefetchProgress(data) => {
+                bar.set_message(format!(
+                    "Prefetching... {} fetched, {} failed",
+                    format_bytes_to_string(data.count.bytes_fetched),
+                    data.count.failed
+                ));
+            }
+            LoreEvent::RepositoryPrefetchItemFailed(data) => {
+                if data.path.is_empty() {
+                    println!("Failed: {}", data.error.message);
+                } else {
+                    println!("Failed {}: {}", data.path, data.error.message);
+                }
+            }
+            LoreEvent::RepositoryPrefetchManyFailed(data) => {
+                println!(
+                    "More than {} items failed to fetch. The rest are counted, not listed.",
+                    data.reported
+                );
+            }
+            LoreEvent::RepositoryPrefetchEnd(data) => {
+                println!(
+                    "Prefetched revision {}: {} files, {} directories, {} node blocks, {} \
+                     skipped, {} failed, {} fetched",
+                    data.revision,
+                    data.count.files,
+                    data.count.directories,
+                    data.count.blocks,
+                    data.count.skipped,
+                    data.count.failed,
+                    format_bytes_to_string(data.count.bytes_fetched)
+                );
+            }
+            LoreEvent::Complete(_) => {}
+            LoreEvent::Maintenance(data) => util::handle_maintenance_event(data),
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+    run_command(globals, prefetch_args.into(), callback) as u8
+}
+
 #[allow(clippy::unnecessary_unwrap)]
 pub fn handle_repository_clone(globals: LoreGlobalArgs, args: &RepositoryCloneArgs) -> u8 {
     // Cloning fetches from a server, so the URL has to carry the host.
     if !args.url.contains('/') {
-        println!("Repository URL must include a host name");
+        eprintln!("Repository URL must include a host name");
         return 1;
     }
     let repository_url = LoreString::from(args.url.clone());
@@ -1087,7 +1297,7 @@ pub fn handle_repository_clone(globals: LoreGlobalArgs, args: &RepositoryCloneAr
     } else if let Some((_, name)) = repository_url.as_str().rsplit_once('/') {
         globals.repository_path = LoreString::from(name);
     } else {
-        println!("No path given and unable to parse repository URL");
+        eprintln!("No path given and unable to parse repository URL");
         return 1;
     };
 
@@ -1133,6 +1343,8 @@ pub fn handle_repository_clone(globals: LoreGlobalArgs, args: &RepositoryCloneAr
         ),
         dependency_recursive: args.dependency_recursive.into(),
         dependency_depth_limit: args.dependency_depth_limit,
+        max_capacity: args.max_capacity.map_or(0, NonZeroU64::get),
+        max_size: args.max_size.map_or(0, NonZeroU64::get),
     };
 
     let start = std::time::Instant::now();
@@ -1173,7 +1385,7 @@ pub fn handle_repository_clone(globals: LoreGlobalArgs, args: &RepositoryCloneAr
                     anstyle::Reset,
                     data.revision
                 );
-                println!("Clone complete in {:.2}s", start.elapsed().as_secs_f32());
+                println!("Cloned in {:.2}s", start.elapsed().as_secs_f32());
             }
             LoreEvent::RevisionResolve(data) => util::handle_revision_resolve_event(data),
             LoreEvent::Complete(_) => {}
@@ -1217,6 +1429,7 @@ pub fn handle_repository_verify_state(
     };
 
     let _spinner = ProgressBar::new_spinner("Verifying repository state...");
+    let dry_run = globals.dry_run();
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
@@ -1224,8 +1437,9 @@ pub fn handle_repository_verify_state(
             LoreEvent::RepositoryVerifyStateEnd(data) => {
                 if data.healed_staged_state.is_zero() {
                     println!(
-                        "{}Verified repository state integrity{}",
+                        "{}Verified repository state integrity{}{}",
                         CommonStyles::SUCCESS,
+                        if dry_run { " (dry-run)" } else { "" },
                         anstyle::Reset
                     );
                 } else {
@@ -1688,7 +1902,7 @@ pub fn handle_repository_metadata_set(
 
     let elements = convert_paths_and_targets(&args.pairs, &None);
     if !elements.as_slice().len().is_multiple_of(2) {
-        println!(
+        eprintln!(
             "error: metadata set requires <key> <value> pairs; each key must be followed by a value"
         );
         return 1;
@@ -1735,8 +1949,7 @@ pub fn handle_repository_metadata_clear(
     let keys: Vec<LoreString> = args
         .keys
         .as_ref()
-        .map(|k| k.iter().map(|s| LoreString::from(s.as_str())).collect())
-        .unwrap_or_default();
+        .map_or_default(|k| k.iter().map(|s| LoreString::from(s.as_str())).collect());
 
     let clear_args = LoreRepositoryMetadataClearArgs {
         keys: LoreArray::from_vec(keys),
@@ -1774,7 +1987,9 @@ pub fn handle_repository_commands(cmd: &RepositoryCommands, globals: LoreGlobalA
         RepositoryCommands::List(args) => handle_repository_list(globals, args),
         RepositoryCommands::Create(args) => handle_repository_create(globals, args),
         RepositoryCommands::Delete(args) => handle_repository_delete(globals, args),
+        RepositoryCommands::Rename(args) => handle_repository_rename(globals, args),
         RepositoryCommands::Clone(args) => handle_repository_clone(globals, args),
+        RepositoryCommands::Prefetch(args) => handle_repository_prefetch(globals, args),
         RepositoryCommands::Verify(args) => handle_repository_verify(globals, args),
         RepositoryCommands::Dump(args) => handle_repository_dump(
             globals,
@@ -1821,6 +2036,38 @@ fn instance_stale_suffix(stale: u8) -> &'static str {
     }
 }
 
+/// Suffix for the VFS `vfs` of a listed instance: the VFS of a virtual instance, and a mark on
+/// an instance whose VFS can't be read. An ordinary instance gets none, and neither does an
+/// instance whose VFS is unknown.
+pub(super) fn instance_vfs_suffix(vfs: LoreRepositoryInstanceVfs) -> &'static str {
+    match vfs {
+        LoreRepositoryInstanceVfs::Unknown | LoreRepositoryInstanceVfs::None => "",
+        LoreRepositoryInstanceVfs::Swfs => " swfs",
+        LoreRepositoryInstanceVfs::Fuse => " fuse",
+        LoreRepositoryInstanceVfs::Unreadable => " (vfs unreadable)",
+    }
+}
+
+/// Suffix for the mount state `mount_state` of a listed instance whose VFS is `vfs`. Only a
+/// virtual instance gets one: an ordinary instance has no mount, and an instance whose VFS is
+/// unknown or can't be read may be ordinary.
+pub(super) fn instance_mount_suffix(
+    vfs: LoreRepositoryInstanceVfs,
+    mount_state: LoreRepositoryInstanceMountState,
+) -> &'static str {
+    match (vfs, mount_state) {
+        (
+            LoreRepositoryInstanceVfs::None
+            | LoreRepositoryInstanceVfs::Unknown
+            | LoreRepositoryInstanceVfs::Unreadable,
+            _,
+        ) => "",
+        (_, LoreRepositoryInstanceMountState::Mounted) => " (mounted)",
+        (_, LoreRepositoryInstanceMountState::NotMounted) => " (not mounted)",
+        (_, LoreRepositoryInstanceMountState::Unknown) => " (mount unknown)",
+    }
+}
+
 fn handle_repository_instance_list(globals: LoreGlobalArgs) -> u8 {
     let args = lore::repository::LoreRepositoryInstanceListArgs {};
 
@@ -1829,11 +2076,13 @@ fn handle_repository_instance_list(globals: LoreGlobalArgs) -> u8 {
             LoreEvent::Complete(_) => {}
             LoreEvent::RepositoryInstance(data) => {
                 println!(
-                    "{} {} {} {}{}",
+                    "{} {} {} {}{}{}{}",
                     data.instance_id,
                     data.path,
                     data.branch_name,
                     data.revision,
+                    instance_vfs_suffix(data.vfs_type),
+                    instance_mount_suffix(data.vfs_type, data.mount_state),
                     instance_stale_suffix(data.stale)
                 );
             }
@@ -1850,27 +2099,53 @@ fn handle_repository_instance_list(globals: LoreGlobalArgs) -> u8 {
 
 fn handle_repository_instance_prune(globals: LoreGlobalArgs) -> u8 {
     let args = lore::repository::LoreRepositoryInstancePruneArgs {};
+    let dry_run = globals.dry_run();
+    let pruned = if dry_run { "Would prune" } else { "Pruned" };
 
     let pruned_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let pruned_count_clone = pruned_count.clone();
+    // The instances removed, which a registration whose data is lost is not.
+    let instance_count = std::sync::atomic::AtomicU32::new(0);
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::Complete(_) => {
                 let count = pruned_count_clone.load(std::sync::atomic::Ordering::Relaxed);
                 if count > 0 {
-                    println!("Pruned {count} stale instance(s)");
+                    println!("{pruned} {count} stale instance(s)");
                 } else {
                     println!("No stale instances found");
+                }
+                let instances = instance_count.load(std::sync::atomic::Ordering::Relaxed);
+                if instances > 0 && dry_run {
+                    println!(
+                        "Nothing was removed. Pruning discards the current branch, current \
+                         revision and staged state of each instance listed, including one in \
+                         use elsewhere that this machine doesn't see"
+                    );
+                } else if instances > 0 {
+                    println!(
+                        "The current branch, current revision and staged state of each \
+                         instance listed are discarded. One still in use elsewhere no longer \
+                         opens: delete it and clone it again"
+                    );
                 }
             }
             LoreEvent::RepositoryInstance(data) => {
                 pruned_count_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                println!(
-                    "  Pruned {} {}{}",
-                    data.instance_id,
-                    data.path,
-                    instance_stale_suffix(data.stale)
-                );
+                if data.stale == 4 {
+                    println!(
+                        "  {pruned} a registration whose data is missing from the local store \
+                         or malformed"
+                    );
+                } else {
+                    instance_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    println!(
+                        "  {pruned} {} {}{}",
+                        data.instance_id,
+                        data.path,
+                        instance_stale_suffix(data.stale)
+                    );
+                }
             }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -2071,10 +2346,10 @@ fn handle_repository_instance_clone(
                     }
                 }
                 LoreRepositoryInstanceClonePhase::Registering => {
-                    println!("  Registering the clone");
+                    println!("  Registering the new instance");
                 }
                 LoreRepositoryInstanceClonePhase::RemovingLeftover => {
-                    println!("  Removing {}, left by an interrupted clone", data.path);
+                    println!("  Removing {}, left by interrupted cloning", data.path);
                 }
             },
             LoreEvent::RepositoryInstanceCloneComplete(data) => {

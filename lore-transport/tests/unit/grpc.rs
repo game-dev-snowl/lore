@@ -1,17 +1,24 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use lore_base::error::AddressNotFound;
+use lore_base::types::Hash;
 use lore_transport::error::ProtocolError;
+use lore_transport::error::branch_push_error;
+use lore_transport::error::repository_rename_error;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Status;
 use tonic::service::Routes;
 use tower::ServiceBuilder;
 
+mod admin_client;
 mod environment_client;
+mod repository_client;
 mod revision_client;
 mod storage_client;
 
@@ -33,15 +40,61 @@ fn test_connection() -> GRPCConnection {
 /// Serves `routes` on a loopback listener for the rest of the test, and returns the listener's
 /// address.
 pub(crate) async fn serve_on_loopback(routes: Routes) -> SocketAddr {
+    serve_counting_connections(routes).await.0
+}
+
+/// Serves `routes` as [`serve_on_loopback`] does, and returns the listener's address and the
+/// number of connections it has accepted.
+pub(crate) async fn serve_counting_connections(routes: Routes) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind a loopback listener");
     let address = listener.local_addr().expect("the listener's address");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = accepted.clone();
+    let incoming = TcpListenerStream::new(listener).inspect(move |_| {
+        counted.fetch_add(1, Ordering::AcqRel);
+    });
     lore_base::lore_spawn!(
         tonic::transport::Server::builder()
             .add_routes(routes)
-            .serve_with_incoming(TcpListenerStream::new(listener))
+            .serve_with_incoming(incoming)
     );
+    (address, accepted)
+}
+
+/// Forwards each connection to `backend`, and cuts the first once `cut` is notified.
+pub(crate) async fn cutting_proxy(
+    backend: SocketAddr,
+    cut: Arc<tokio::sync::Notify>,
+) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback listener");
+    let address = listener.local_addr().expect("the listener's address");
+    lore_base::lore_spawn!(async move {
+        let mut cut = Some(cut);
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let mut outbound = tokio::net::TcpStream::connect(backend)
+                .await
+                .expect("reach the backend");
+            let cut = cut.take();
+            lore_base::lore_spawn!(async move {
+                let forward = tokio::io::copy_bidirectional(&mut inbound, &mut outbound);
+                match cut {
+                    Some(cut) => {
+                        tokio::select! {
+                            _ = forward => {}
+                            () = cut.notified() => {}
+                        }
+                    }
+                    None => {
+                        let _ = forward.await;
+                    }
+                }
+            });
+        }
+    });
     address
 }
 
@@ -60,6 +113,118 @@ pub(crate) async fn serve_logged(routes: Routes) -> (SocketAddr, Channel) {
             .layer(RequestLoggerLayer {})
             .service(channel),
     )
+}
+
+/// A loopback listener that accepts each connection and keeps it without answering, with its
+/// address and the connections it accepted.
+pub(crate) async fn unanswering_listener() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback listener");
+    let address = listener.local_addr().expect("the listener's address");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = accepted.clone();
+    lore_base::lore_spawn!(async move {
+        let mut kept = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            kept.push(socket);
+        }
+    });
+    (address, accepted)
+}
+
+/// A connect to a remote that accepts the connection and never answers its TLS handshake ends
+/// as `Disconnected` once [`CONNECT_ATTEMPT_TIMEOUT`] has passed.
+#[tokio::test]
+async fn a_connect_to_a_remote_that_never_answers_ends_as_disconnected() {
+    let (address, accepted) = unanswering_listener().await;
+
+    let started = std::time::Instant::now();
+    let connected = tokio::time::timeout(
+        CONNECT_ATTEMPT_TIMEOUT * 2,
+        connect(std::sync::Weak::new(), &format!("https://{address}"), false),
+    )
+    .await
+    .expect("the connect ends within its limit");
+
+    assert!(
+        matches!(connected, Err(ProtocolError::Disconnected(_))),
+        "{:?}",
+        connected.err()
+    );
+    assert!(
+        started.elapsed() >= CONNECT_ATTEMPT_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+/// A connect attempt whose caller's runtime shuts down goes on in its net-runtime task, whose
+/// timer that runtime does not hold: the remote's connection stays open past the shutdown, until
+/// the attempt ends at [`CONNECT_ATTEMPT_TIMEOUT`].
+#[test]
+fn a_connect_attempt_outlives_the_runtime_of_its_caller() {
+    let remote = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
+    let address = remote.local_addr().expect("the listener's address");
+    let caller = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("the caller's runtime");
+    caller.spawn(async move {
+        let _ = connect(std::sync::Weak::new(), &format!("https://{address}"), false).await;
+    });
+    remote
+        .set_nonblocking(true)
+        .expect("a nonblocking listener");
+    let accepting = std::sync::Mutex::new(None);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the test's runtime")
+        .block_on(crate::quic::storage_service::test_server::wait_until(
+            || {
+                let accepted = remote.accept().ok();
+                let reached = accepted.is_some();
+                *accepting.lock().expect("the accepted connection") = accepted;
+                reached
+            },
+            "the connect attempt reaches the remote",
+        ));
+    let (mut accepted, _) = accepting
+        .into_inner()
+        .expect("the accepted connection")
+        .expect("the connect attempt reaches the remote");
+    caller.shutdown_timeout(std::time::Duration::from_secs(1));
+
+    accepted
+        .set_nonblocking(false)
+        .expect("a blocking connection");
+    accepted
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .expect("a read timeout");
+    let mut received = [0u8; 4096];
+    let closed = loop {
+        match std::io::Read::read(&mut accepted, &mut received) {
+            Ok(0) => break true,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => break true,
+            Err(_) => break false,
+        }
+    };
+    assert!(
+        !closed,
+        "the connect attempt ended with its caller's runtime"
+    );
+}
+
+/// Whether `sites` holds one wait, made in this crate's gRPC client.
+pub(crate) fn one_wait_in_the_grpc_client(
+    sites: &[&'static std::panic::Location<'static>],
+) -> bool {
+    matches!(sites, [site] if site.file().replace('\\', "/").ends_with("src/grpc/mod.rs"))
 }
 
 /// An operation the remote answers is returned as-is, without reconnecting.
@@ -192,7 +357,7 @@ async fn a_request_does_not_hold_its_rebuild() {
 
     let request = with_reconnect(
         &connection,
-        || async { Ok(()) },
+        || async { Ok::<(), ProtocolError>(()) },
         |_| async {
             let state = [0u8; 4096];
             tokio::task::yield_now().await;
@@ -228,6 +393,17 @@ fn a_missing_address_round_trips_through_a_status() {
     );
 }
 
+/// A cancel of the call answers a peer with `CANCELLED`, and a peer's `CANCELLED` is not read as a
+/// cancel of the call.
+#[test]
+fn a_cancel_is_cancelled_on_the_wire_and_a_peers_cancelled_is_not_a_cancel() {
+    let status = Status::from(ProtocolError::from(lore_base::error::Cancelled));
+    assert_eq!(status.code(), tonic::Code::Cancelled);
+
+    let error = ProtocolError::from(status);
+    assert!(!error.is_cancelled(), "{error:?}");
+}
+
 /// The details are a trailer, so the round trip has to hold across the
 /// headers a peer actually reads.
 #[test]
@@ -252,6 +428,43 @@ fn unauthenticated_maps_to_not_authenticated() {
     assert!(error.is_not_authenticated(), "{error:?}");
 }
 
+/// The error hyper gives a request queued on a connection that closes before taking it.
+pub(crate) async fn unsent_request_error() -> hyper::Error {
+    let (io, _peer) = tokio::io::duplex(1 << 16);
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(io),
+    )
+    .await
+    .expect("an HTTP/2 handshake");
+    let response = sender.send_request(http::Request::new(String::new()));
+    drop(connection);
+    response
+        .await
+        .expect_err("a request on a closed connection fails")
+}
+
+/// A call hyper cancels before it is sent is `Disconnected`, and a cancellation from the remote is
+/// not. A repository rename cancelled unsent is also `Disconnected`, while a remote cancellation
+/// reports an incomplete rename.
+#[tokio::test]
+async fn a_call_cancelled_unsent_is_disconnected() {
+    let unsent = Status::from_error(Box::new(unsent_request_error().await));
+    assert_eq!(unsent.code(), tonic::Code::Cancelled);
+    let error = ProtocolError::from(unsent);
+    assert!(error.is_disconnected(), "{error:?}");
+
+    let error = ProtocolError::from(Status::cancelled("cancelled by the remote"));
+    assert!(!error.is_disconnected(), "{error:?}");
+
+    let unsent = Status::from_error(Box::new(unsent_request_error().await));
+    let rename = rename_error(unsent);
+    assert!(rename.is_disconnected(), "{rename:?}");
+
+    let rename = rename_error(Status::cancelled("cancelled by the remote"));
+    assert!(rename.is_repository_rename_incomplete(), "{rename:?}");
+}
+
 /// A refusal keeps the remote's reason for it on its trace.
 #[test]
 fn a_refusal_keeps_the_remotes_reason_on_its_trace() {
@@ -267,6 +480,19 @@ fn a_refusal_keeps_the_remotes_reason_on_its_trace() {
             "{error:?}"
         );
     }
+}
+
+/// A slow down keeps the remote's reason on its trace, as a refusal does.
+#[test]
+fn a_slow_down_keeps_the_remotes_reason_on_its_trace() {
+    let error = ProtocolError::from(Status::resource_exhausted("use branch info"));
+    assert!(error.is_slow_down(), "{error:?}");
+    assert!(
+        error.trace().locations().iter().any(|location| location
+            .context()
+            .is_some_and(|context| context.contains("use branch info"))),
+        "{error:?}"
+    );
 }
 
 /// A refusal the remote gives no reason for adds no context to the trace.
@@ -309,6 +535,98 @@ fn a_failed_precondition_without_details_is_not_an_address() {
     assert!(error.is_internal(), "{error:?}");
 }
 
+/// A branch push the remote refuses as not a fast-forward, or as a fast-forward merge that
+/// conflicts, and marks so, is `BranchAdvanced`. One it refuses for a missing fragment names the
+/// fragment, and another status maps as any call's does.
+#[test]
+fn a_refused_branch_push_is_branch_advanced() {
+    let refused = branch_push_error(branch_advanced_status(
+        Hash::from([3; 32]),
+        "Branch push is not a fast-forward",
+    ));
+    let missing = branch_push_error(Status::from(ProtocolError::from(missing_address())));
+    let unavailable = branch_push_error(Status::unavailable("restarting"));
+
+    assert!(
+        refused.is_branch_advanced()
+            && missing.is_address_not_found()
+            && unavailable.is_disconnected(),
+        "{refused:?}; {missing:?}; {unavailable:?}"
+    );
+}
+
+/// A branch push refused with `FAILED_PRECONDITION` and no mark, as a pre-push hook or an older
+/// Lore Server refuses it, is no `BranchAdvanced`.
+#[test]
+fn an_unmarked_refusal_of_a_branch_push_is_internal() {
+    let refused = branch_push_error(Status::failed_precondition("refused by a hook"));
+
+    assert!(refused.is_internal(), "{refused:?}");
+}
+
+fn rename_error(status: Status) -> lore_transport::error::RepositoryRenameError {
+    repository_rename_error(status, lore_base::types::RepositoryId::default())
+}
+
+/// A remote without the rename RPC, or whose registry has no rename, answers `UNIMPLEMENTED`,
+/// which is `NotSupported`.
+#[test]
+fn an_unimplemented_rename_is_not_supported() {
+    let error = rename_error(Status::unimplemented("no rename"));
+
+    assert!(error.is_not_supported(), "{error:?}");
+}
+
+/// A name the remote refuses is `InvalidArguments`.
+#[test]
+fn a_refused_name_is_invalid_arguments() {
+    let error = rename_error(Status::invalid_argument("the name is reserved"));
+
+    assert!(error.is_invalid_arguments(), "{error:?}");
+}
+
+/// A rename the remote can have stopped after its checks passed, `ABORTED` for a concurrent
+/// change, `INTERNAL` for a failed store write, and `CANCELLED` or `DEADLINE_EXCEEDED` for a
+/// stopped handler, is `RepositoryRenameIncomplete`, naming the repository by its ID.
+#[test]
+fn a_rename_stopped_after_its_checks_is_incomplete() {
+    let id = lore_base::types::RepositoryId::from([7; 16]);
+    for status in [
+        Status::aborted("the name changed"),
+        Status::internal("store write failed"),
+        Status::cancelled("handler timeout"),
+        Status::deadline_exceeded("deadline"),
+    ] {
+        let error = repository_rename_error(status, id);
+
+        assert!(
+            matches!(
+                &error,
+                lore_transport::error::RepositoryRenameError::RepositoryRenameIncomplete(incomplete)
+                    if incomplete.repository == id.to_string()
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+/// A rename refused before any change maps as any call's refusal does.
+#[test]
+fn a_refused_rename_maps_as_any_call() {
+    let missing = rename_error(Status::not_found("no such repository"));
+    let denied = rename_error(Status::permission_denied("not an administrator"));
+    let held = rename_error(Status::already_exists("name held by another repository"));
+    let unavailable = rename_error(Status::unavailable("restarting"));
+
+    assert!(
+        missing.is_not_found()
+            && denied.is_not_authorized()
+            && held.is_already_exists()
+            && unavailable.is_disconnected(),
+        "{missing:?}; {denied:?}; {held:?}; {unavailable:?}"
+    );
+}
+
 /// Details of any other length are not guessed at.
 #[test]
 fn details_of_another_length_are_not_read_as_an_address() {
@@ -320,4 +638,41 @@ fn details_of_another_length_are_not_read_as_an_address() {
 
     let error = ProtocolError::from(status);
     assert!(error.is_internal(), "{error:?}");
+}
+
+fn authorization_header(auth: GRPCAuth) -> Option<String> {
+    let mut interceptor = AuthnInterceptor {
+        auth: std::sync::Arc::new(parking_lot::RwLock::new(auth)),
+    };
+    let request = tonic::service::Interceptor::call(&mut interceptor, tonic::Request::new(()))
+        .expect("the interceptor accepts the request");
+    request
+        .metadata()
+        .get("authorization")
+        .map(|value| value.to_str().expect("an ASCII header").to_string())
+}
+
+/// The repository service sends the authentication token, and the authorization token when there
+/// is none: a caller that supplied only an access token presents it.
+#[test]
+fn the_authn_interceptor_falls_back_to_the_authorization_token() {
+    let both = GRPCAuth {
+        authentication_token: "identity".to_string(),
+        authorization_token: "access".to_string(),
+        ..Default::default()
+    };
+    let access_only = GRPCAuth {
+        authorization_token: "access".to_string(),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        authorization_header(both).as_deref(),
+        Some("Bearer identity")
+    );
+    assert_eq!(
+        authorization_header(access_only).as_deref(),
+        Some("Bearer access")
+    );
+    assert_eq!(authorization_header(GRPCAuth::default()), None);
 }

@@ -6,6 +6,7 @@ use lore_error_set::prelude::*;
 
 use crate::branch;
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::errors::Disconnected;
 use crate::errors::FileNotFound;
 use crate::errors::InvalidArguments;
@@ -24,12 +25,9 @@ use crate::errors::PayloadNotFound;
 use crate::errors::SlowDown;
 use crate::errors::WriteRequired;
 use crate::event;
-use crate::event::EventError;
 use crate::immutable;
-use crate::interface::LoreError;
 use crate::lore::Address;
 use crate::lore::BranchId;
-use crate::lore::Context;
 use crate::lore::Hash;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataType;
@@ -50,15 +48,18 @@ pub const READ_ONLY_KEYS: &[&str] = &[
     branch::STACK,
     branch::PARENT_DEPRECATED,
     branch::BRANCH_POINT_DEPRECATED,
+    branch::SCOPE,
 ];
 
-/// The read-only keys archives and restores write, which no metadata write may add either: they
-/// decide what a later archive or restore of the branch does.
-pub const ARCHIVE_KEYS: &[&str] = &[
+/// The read-only keys no metadata write may add either: those archives and restores write, which
+/// decide what a later archive or restore of the branch does, and the branch's scope, which only
+/// its creation and, in an instance's local metadata, its first push write.
+pub const NEVER_ADDED_KEYS: &[&str] = &[
     branch::RESTORED,
     branch::ARCHIVED,
     branch::RESTORING,
     branch::RELEASED,
+    branch::SCOPE,
 ];
 
 /// All built-in keys. These cannot be removed via clear, but `protect` can be overwritten
@@ -77,10 +78,12 @@ pub const BUILT_IN_KEYS: &[&str] = &[
     branch::STACK,
     branch::PARENT_DEPRECATED,
     branch::BRANCH_POINT_DEPRECATED,
+    branch::SCOPE,
 ];
 
 #[error_set]
 pub enum BranchMetadataError {
+    Cancelled,
     InvalidArguments,
     Disconnected,
     NodeNotFound,
@@ -99,19 +102,6 @@ pub enum BranchMetadataError {
     NotAuthorized,
     NotSupported,
     FileNotFound,
-}
-
-impl EventError for BranchMetadataError {
-    fn translated(&self) -> LoreError {
-        match self {
-            BranchMetadataError::Disconnected(_) => LoreError::Connection,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 fn is_read_only_key(key: &str) -> bool {
@@ -157,72 +147,38 @@ async fn fetch_metadata_hash(
         .forward_any::<BranchMetadataError>("loading branch metadata hash")
 }
 
-/// Collect all addresses referenced by a metadata blob: the blob itself plus any binary
-/// (Address-typed) values it contains.
-fn collect_metadata_addresses(metadata: &Metadata, metadata_hash: Hash) -> Vec<Address> {
-    let mut addresses = vec![Address {
-        hash: metadata_hash,
-        context: Context::default(),
-    }];
-
-    metadata.walk(|_key: &[u8], value: &[u8], value_type: MetadataType| {
-        if value_type == MetadataType::Address && value.len() == std::mem::size_of::<Address>() {
-            let address: Address = value.into();
-            // Empty content is stored as the zero hash, which names no blob to upload.
-            if !address.hash.is_zero() {
-                addresses.push(address);
-            }
+/// The first of `addresses` the remote lacks, from one existence query on the storage session of
+/// `repository`, and `None` where the remote holds them all. No addresses answer `None` before any
+/// remote check, so a context without a remote fails with [`NoRemote`] only given addresses.
+///
+/// The session is the one `immutable::resolve_session` gives, over
+/// `RepositoryContext::session_pool`.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+pub fn first_missing_remote<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    addresses: &'a [Address],
+) -> impl Future<Output = Result<Option<Address>, BranchMetadataError>> + 'a {
+    async move {
+        if addresses.is_empty() {
+            return Ok(None);
         }
-    });
-
-    addresses
-}
-
-/// Query the remote server for which addresses exist, then upload any missing ones from
-/// the local immutable store.
-async fn ensure_remote_blobs(
-    repo: Arc<RepositoryContext>,
-    storage: Arc<lore_transport::StorageSession>,
-    addresses: &[Address],
-) -> Result<(), BranchMetadataError> {
-    if addresses.is_empty() {
-        return Ok(());
-    }
-
-    let status = storage
-        .query(addresses)
-        .await
-        .forward::<BranchMetadataError>("querying server for metadata blob existence")?;
-
-    let mut missing = vec![];
-    for (index, value) in status.iter().enumerate() {
-        if *value != 0 && index < addresses.len() {
-            missing.push(addresses[index]);
-        }
-    }
-
-    for address in missing {
-        let (fragment, payload) =
-            immutable::load_raw_store_retry(repo.immutable_store(), repo.id, address)
-                .await
-                .forward::<BranchMetadataError>(
-                    "loading metadata blob from local store for upload",
-                )?;
-
-        immutable::store_raw_remote_retry(storage.clone(), address, fragment, Some(payload))
+        let storage = immutable::resolve_session(repository)
+            .ok_or_else(|| BranchMetadataError::from(NoRemote))?;
+        let missing = immutable::missing_remote(&storage, addresses)
             .await
-            .forward::<BranchMetadataError>("uploading metadata blob to server")?;
+            .forward::<BranchMetadataError>("querying the remote for the addresses it lacks")?;
+        Ok(missing.first().copied())
     }
-
-    Ok(())
 }
 
 /// Commit an updated metadata hash pointer to the remote via compare-and-swap.
 ///
-/// Before calling the CAS RPC, queries the server to verify all referenced blobs (the
-/// metadata blob itself plus any binary Address values) exist on the server, uploading
-/// any that are missing from the local store. Then calls `BranchMetadataSet` which
-/// validates read-only field protection and binary blob existence before performing the CAS.
+/// Before calling the CAS RPC, uploads the metadata blob and the fragments of its binary values
+/// that the remote lacks ([`crate::metadata::upload_metadata_fragments`]). Then calls
+/// `BranchMetadataSet`, which validates read-only field protection and binary blob existence before
+/// performing the CAS.
 /// On success, updates the local cache (`branch::cache_remote_metadata`).
 async fn commit_metadata_hash(
     repo: Arc<RepositoryContext>,
@@ -250,8 +206,14 @@ async fn commit_metadata_hash(
         .await
         .forward::<BranchMetadataError>("connecting to storage service")?;
 
-    let addresses = collect_metadata_addresses(metadata, new);
-    ensure_remote_blobs(repo.clone(), storage, &addresses).await?;
+    crate::metadata::upload_metadata_fragments::<BranchMetadataError>(
+        &repo,
+        storage,
+        remote.environment.max_query_batch(),
+        metadata,
+        new,
+    )
+    .await?;
 
     let revision_service = remote
         .revision(repo.id)

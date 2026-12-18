@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::branch;
 use crate::errors::*;
 use crate::event;
+use crate::find;
 use crate::lore::BranchId;
 use crate::lore::Context;
 use crate::lore::Hash;
@@ -15,12 +16,13 @@ use crate::lore::RepositoryId;
 use crate::lore_debug;
 use crate::repository::RepositoryContext;
 use crate::revision;
+use crate::runtime::CancellationCheck;
 use crate::runtime::execution_context;
 use crate::state::State;
 
 /// Header information for a revision history listing.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionHistoryEventData {
     /// Repository identifier the history belongs to.
@@ -37,7 +39,7 @@ impl LoreRevisionHistoryEventData {
 
 /// A single entry in a revision history listing.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRevisionHistoryEntryEventData {
     /// Revision hash signature.
@@ -61,6 +63,8 @@ impl LoreRevisionHistoryEntryEventData {
 
 #[error_set]
 pub enum RevisionHistoryError {
+    Cancelled,
+    LinkPinsDiverge,
     AddressNotFound,
     Disconnected,
     FileNotFound,
@@ -107,8 +111,6 @@ pub enum RevisionHistoryError {
     MissingIdentity,
 }
 
-impl crate::event::EventError for RevisionHistoryError {}
-
 #[derive(Clone, Debug)]
 pub struct HistoryOptions {
     // Show specific revision list only
@@ -126,6 +128,7 @@ pub struct HistoryOptions {
 /// Returns the start revision hash and, when identifiable, the branch context
 /// to use for `only_branch` filtering. The branch is `None` when the revision
 /// was given as a raw hash signature (no branch information available).
+/// With `--remote`, failing to reach the remote is an error for every start.
 async fn find_start_revision(
     repository: Arc<RepositoryContext>,
     options: HistoryOptions,
@@ -136,6 +139,13 @@ async fn find_start_revision(
         return Err(RevisionHistoryError::internal(
             "cannot specify both revision and branch in history options",
         ));
+    }
+
+    if execution_context().globals().remote() {
+        repository
+            .remote()
+            .await
+            .forward::<RevisionHistoryError>("connecting to the remote")?;
     }
 
     if let Some(revision) = options.revision {
@@ -159,7 +169,10 @@ async fn find_start_revision(
             .forward::<RevisionHistoryError>("loading branch name")?;
 
         if execution_context().globals().remote() {
-            return Ok((load_remote_latest(repository, branch).await, Some(branch)));
+            return Ok((
+                require_remote_latest(repository, branch).await?,
+                Some(branch),
+            ));
         }
 
         let local_latest = branch::load_latest(repository.clone(), branch)
@@ -177,7 +190,12 @@ async fn find_start_revision(
             return Ok((local_latest, Some(branch)));
         }
 
-        return Ok((load_remote_latest(repository, branch).await, Some(branch)));
+        return Ok((
+            require_remote_latest(repository, branch)
+                .await
+                .unwrap_or_default(),
+            Some(branch),
+        ));
     }
 
     let (anchor_signature, anchor_branch) = crate::instance::load_current_anchor(&repository)
@@ -193,7 +211,7 @@ async fn find_start_revision(
 
     if execution_context().globals().remote() {
         return Ok((
-            load_remote_latest(repository, anchor_branch).await,
+            require_remote_latest(repository, anchor_branch).await?,
             Some(anchor_branch),
         ));
     }
@@ -201,111 +219,157 @@ async fn find_start_revision(
     Ok((anchor_signature, Some(anchor_branch)))
 }
 
-/// Latest revision of a branch on the remote, or a zero hash when there is no
-/// remote or the branch is unknown to it.
-async fn load_remote_latest(repository: Arc<RepositoryContext>, branch: BranchId) -> Hash {
-    if let Ok(remote) = repository.remote().await {
-        branch::load_remote_latest(remote, repository.id, branch)
-            .await
-            .unwrap_or_default()
-    } else {
-        Hash::default()
-    }
+/// Latest revision of a branch on the remote, or a zero hash when the branch is unknown to it.
+/// Failing to reach or query the remote is an error.
+#[lore_macro::test_pub]
+async fn require_remote_latest(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> Result<Hash, RevisionHistoryError> {
+    let remote = repository
+        .remote()
+        .await
+        .forward::<RevisionHistoryError>("connecting to the remote")?;
+    let latest = branch::remote_latest_if_present(remote, repository.id, branch)
+        .await
+        .forward::<RevisionHistoryError>("loading the remote branch latest")?;
+    Ok(latest.unwrap_or_default())
 }
 
+/// Reports the revisions of the line from the start `options` names back through first parents,
+/// each with its metadata, up to the length `options` gives, to a revision created before its date,
+/// or, where it asks for one branch only, to the first revision of another branch.
+///
+/// Revisions the local store lacks are read from the remote a page at a time, with their metadata,
+/// by a [`find::LinePager`] whose pages cache the metadata of the revisions they list
+/// ([`find::WithMetadata`]). Its pages read no further down the line than the revision the length
+/// stops the listing at where the line skips no revision number, as [`find::walk_floor`] answers.
+/// A date or a branch boundary stops the listing, and doesn't bound its pages.
 pub(crate) async fn history(
     repository: Arc<RepositoryContext>,
     options: HistoryOptions,
 ) -> Result<(), RevisionHistoryError> {
-    let mut count = 0;
-    let mut limit = if options.length > 0 {
-        options.length
-    } else {
-        100
-    };
-    let (mut signature, resolved_branch) =
+    let (signature, resolved_branch) =
         find_start_revision(repository.clone(), options.clone()).await?;
-    let mut start_branch: Option<Context> = if options.only_branch {
+    let start_branch: Option<Context> = if options.only_branch {
         resolved_branch
     } else {
         None
     };
 
-    while limit > 0 && !signature.is_zero() {
-        let state = State::deserialize(repository.clone(), signature)
-            .await
-            .forward::<RevisionHistoryError>("deserializing state")?;
+    let mut pager =
+        find::LinePager::<find::WithMetadata>::new(repository.clone(), find::lines_ahead());
+    let listed = list_line(&repository, &mut pager, &options, signature, start_branch).await;
+    pager.finish().await;
+    listed
+}
 
-        let metadata = revision::reported_metadata(repository.clone(), state.metadata_hash()).await;
-
-        // Check if we've crossed a date boundary
-        if options.date != 0
-            && let Some(metadata) = &metadata
-            && let Ok(ts) = metadata.get_timestamp()
-            && ts < options.date
-        {
-            break;
-        }
-
-        // Check if we've crossed a branch boundary
-        let crossed_branch = if options.only_branch
-            && let Some(metadata) = &metadata
-            && let Ok(branch) = metadata.get_branch()
-        {
-            if let Some(ref start) = start_branch {
-                branch != *start
-            } else {
-                start_branch = Some(branch);
-                false
-            }
+/// The listing of [`history`] from `signature` back through first parents, each revision read with
+/// `pager`. `start_branch` is the branch an `only_branch` listing stays on, or none to take it from
+/// the first revision.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn list_line(
+    repository: &Arc<RepositoryContext>,
+    pager: &mut find::LinePager<find::WithMetadata>,
+    options: &HistoryOptions,
+    mut signature: Hash,
+    mut start_branch: Option<Context>,
+) -> impl Future<Output = Result<(), RevisionHistoryError>> {
+    async move {
+        let mut count = 0;
+        let mut limit = if options.length > 0 {
+            options.length
         } else {
-            false
+            100
         };
-
-        if count == 0 {
-            let branch = if options.branch.is_some() {
-                // Take branch from given arguments
-                branch::load_name_to_id(
-                    repository.clone(),
-                    options.branch.as_deref().unwrap_or_default(),
-                )
+        let mut below = u64::MAX;
+        let cancellation = CancellationCheck::current();
+        while limit > 0 && !signature.is_zero() {
+            cancellation.check()?;
+            let bound = find::walk_floor(below, Some(limit.into()), 0);
+            pager.advance(below, bound).await;
+            let state = pager
+                .read_state(signature, bound)
                 .await
-                .forward::<RevisionHistoryError>("loading branch name")?
-            } else if let Some(metadata) = &metadata {
-                // Take branch from top revision.
-                metadata
-                    .get_branch()
-                    .forward::<RevisionHistoryError>("getting branch from metadata")?
+                .forward::<RevisionHistoryError>("deserializing state")?;
+
+            let metadata_hash = state.metadata_hash();
+            let read = pager.read_metadata(
+                state.revision(),
+                state.revision_number(),
+                metadata_hash,
+                bound,
+            );
+            let metadata = revision::reported_metadata(metadata_hash, read).await;
+
+            if options.date != 0
+                && let Some(metadata) = &metadata
+                && let Ok(ts) = metadata.get_timestamp()
+                && ts < options.date
+            {
+                break;
+            }
+
+            let crossed_branch = if options.only_branch
+                && let Some(metadata) = &metadata
+                && let Ok(branch) = metadata.get_branch()
+            {
+                if let Some(ref start) = start_branch {
+                    branch != *start
+                } else {
+                    start_branch = Some(branch);
+                    false
+                }
             } else {
-                BranchId::default()
+                false
             };
 
-            event::LoreEvent::RevisionHistory(LoreRevisionHistoryEventData::new(
-                repository.id,
-                branch,
+            if count == 0 {
+                let branch = if options.branch.is_some() {
+                    branch::load_name_to_id(
+                        repository.clone(),
+                        options.branch.as_deref().unwrap_or_default(),
+                    )
+                    .await
+                    .forward::<RevisionHistoryError>("loading branch name")?
+                } else if let Some(metadata) = &metadata {
+                    metadata
+                        .get_branch()
+                        .forward::<RevisionHistoryError>("getting branch from metadata")?
+                } else {
+                    BranchId::default()
+                };
+
+                event::LoreEvent::RevisionHistory(LoreRevisionHistoryEventData::new(
+                    repository.id,
+                    branch,
+                ))
+                .send();
+            }
+
+            event::LoreEvent::RevisionHistoryEntry(LoreRevisionHistoryEntryEventData::new(
+                state.clone(),
             ))
             .send();
+
+            if let Some(metadata) = &metadata {
+                event::metadata::send(metadata);
+            }
+
+            if crossed_branch {
+                break;
+            }
+
+            count += 1;
+            limit -= 1;
+            below = state.revision_number();
+            signature = state.parent_self();
         }
 
-        event::LoreEvent::RevisionHistoryEntry(LoreRevisionHistoryEntryEventData::new(
-            state.clone(),
-        ))
-        .send();
-
-        if let Some(metadata) = &metadata {
-            event::metadata::send(metadata);
-        }
-
-        if crossed_branch {
-            break;
-        }
-
-        count += 1;
-        limit -= 1;
-        signature = state.parent_self();
+        Ok(())
     }
-
-    Ok(())
 }
 
 /// Boxed version of [`history`] for cross-crate use.

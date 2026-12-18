@@ -9,12 +9,14 @@ use dashmap::DashSet;
 use dashmap::mapref::entry::Entry;
 use lore_revision::lore::RepositoryId;
 use lore_storage::CorrelationHold;
+use tonic::Status;
 
 use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::Grants;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_authorizer::VerifiedTokenOwned;
 use crate::authnz::repository_authorizer::permits_with;
+use crate::protocol::storage::usage::OpenUsageWindow;
 
 #[lore_macro::test_pub]
 #[lore_macro::test_pub]
@@ -40,6 +42,11 @@ pub struct SessionEntry {
     pub authorized_sources: Arc<DashSet<RepositoryId>>,
     /// What the stores keep for the session's correlation id, given up as the session ends.
     pub held: Vec<CorrelationHold>,
+    /// The session's usage window, `None` when no `StorageUsage` hook is registered. Its periodic
+    /// reports stop with the session. A command holds its own reference to the window while it
+    /// runs, so the window reports for the last time once the session has stopped and its last
+    /// command has finished.
+    pub usage: Option<OpenUsageWindow>,
 }
 
 impl SessionEntry {
@@ -48,7 +55,12 @@ impl SessionEntry {
     /// command. Same contract as `RepositoryAuthorizer::permits`: answered
     /// from the grants enumerated at session start, asked of the authorizer
     /// when they were not enumerable, with or without a verified token.
-    pub async fn permits(&self, authorizer: &dyn RepositoryAuthorizer, action: Action) -> bool {
+    /// `Err` when the check failed rather than denied.
+    pub async fn permits(
+        &self,
+        authorizer: &dyn RepositoryAuthorizer,
+        action: Action,
+    ) -> Result<bool, Status> {
         let token = self.token.as_deref().map(VerifiedTokenOwned::as_token);
         permits_with(
             authorizer,
@@ -112,8 +124,10 @@ impl SessionMap {
         }
     }
 
-    /// Start a new session, which keeps `held` until it stops or the map drops. Always allocates
-    /// a fresh session ID — deduplication is the client's responsibility (`StorageConnector`).
+    /// Start a new session, which keeps `held` and `usage` until it stops or the map drops. Always
+    /// allocates a fresh session ID — deduplication is the client's responsibility
+    /// (`StorageConnector`).
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &self,
         repository: RepositoryId,
@@ -122,6 +136,7 @@ impl SessionMap {
         grants: Option<Grants>,
         token: Option<Arc<VerifiedTokenOwned>>,
         held: Vec<CorrelationHold>,
+        usage: Option<OpenUsageWindow>,
     ) -> Result<(u32, String), SessionError> {
         if self.entries.len() >= MAX_CONCURRENT_SESSIONS as usize {
             return Err(SessionError::LimitReached);
@@ -137,6 +152,7 @@ impl SessionMap {
             token,
             authorized_sources: Arc::new(DashSet::new()),
             held,
+            usage,
         })?;
 
         Ok((session_id, correlation_id))

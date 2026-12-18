@@ -8,6 +8,9 @@ from pathlib import Path
 import pytest
 from lore import Lore
 from error_types import (
+    INVALID_ARGUMENTS,
+    NO_REMOTE,
+    LoreException,
     RepositoryAlreadyExistsError,
     ImproperArgumentsError,
     UninitializedRepositoryError,
@@ -59,7 +62,7 @@ class TestCreate:
             "Lore repo does not exist after second initialization attempt"
         )
 
-    @pytest.mark.own_vfs("re-creates the repository in place with a plain command, which makes an ordinary instance over the virtual clone's mount")
+    @pytest.mark.own_vfs("re-creates the repository in place with --force, which a virtual clone refuses")
     def test_initialize_twice_forced(self, new_lore_repo):
         """
         Attempting to initialize a repo repository a second time with a new name using the force flag should succeed.
@@ -109,6 +112,40 @@ class TestCreate:
         """
         new_repo = new_lore_repo()
         new_repo.repository_delete()
+
+    def test_offline_delete_is_refused_and_leaves_the_repository(self, new_lore_repo):
+        """With `--offline` a delete is refused as having no remote, by URL and
+        by name, and the repository stays on the remote."""
+        repo: Lore = new_lore_repo()
+        listed = f"{repo.name} ({repo.get_id()})"
+
+        for url in [repo.remote_path, repo.name]:
+            with pytest.raises(LoreException) as refused:
+                repo.repository_delete(url, offline=True)
+            assert refused.value.returncode == NO_REMOTE, (url, refused.value)
+
+        assert listed in repo.repository_list().splitlines(), (
+            "an offline delete must leave the repository"
+        )
+
+    def test_url_with_a_question_mark_is_refused(self, new_lore_repo):
+        """`repository create`, `info` and `delete` refuse a URL with `?` rather than address
+        the repository named by the part before it."""
+        repo: Lore = new_lore_repo(create_repo=False)
+        url = repo.remote_path + "?draft"
+        with pytest.raises(LoreException) as refused:
+            repo.repository_create(remote_path=url)
+        assert refused.value.returncode == INVALID_ARGUMENTS
+        assert not os.path.isdir(repo.dot_path())
+
+        # Succeeds only because the refused create did not make the repository on the server.
+        repo.repository_create()
+        listed = f"{repo.name} ({repo.get_id()})"
+        for command in [repo.repository_info, repo.repository_delete]:
+            with pytest.raises(LoreException) as refused:
+                command(url)
+            assert refused.value.returncode == INVALID_ARGUMENTS, command.__name__
+        assert listed in repo.repository_list().splitlines()
 
     def test_recreate_by_name(self, new_lore_repo):
         """
@@ -274,8 +311,8 @@ class TestCreate:
                 in output
             )
 
-        branch_list = new_repo.branch_list()
-        assert len(branch_list.remote_branches) == 1
+        branch_list = new_repo.branch_list(remote=True)
+        assert branch_list.remote_branches == ["main"]
 
     def test_instance_id_created_on_clone(self, new_lore_repo):
         """
