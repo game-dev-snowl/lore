@@ -253,7 +253,7 @@ The nightly backup (`/etc/cron.d/lore-backup`) and the timer share the lock: a d
 
 To upgrade the image with a pull request as well, keep the version in the repository instead of `.env`:
 
-1. Delete the `LORE_VERSION=` line from `/opt/lore/deploy/.env`. Compose then takes the default in `docker-compose.yml`, `${LORE_VERSION:-0.13.0}`.
+1. Delete the `LORE_VERSION=` line from `/opt/lore/deploy/.env`. Compose then takes the default in `docker-compose.yml`, `${LORE_VERSION:-0.16.0}`.
 2. To upgrade, change that default in `docker-compose.yml` in a pull request, after reading the release notes, and merge it.
 
 The timer sees the image change, pulls it, takes the backup, and starts it, rolling back if it isn't healthy. The trade-off: a merge upgrades production without anyone at the server. If the new version changes the store format and fails, the automatic rollback restarts the old image, which may not read the stores. That case needs the backup restored by hand ([Rolling back](#rolling-back)). Don't pass `--version` once you've done this: it writes `LORE_VERSION` back into `.env`, which then overrides the file.

@@ -13,7 +13,7 @@ This repo is configured for:
 | Native app Client ID | `d47zg7pidwjME1Vr6btZaAj7u58NLaJj` |
 
 > [!IMPORTANT]
-> **Lore 0.12 or newer, on both server and CLI** (this repo pins **0.13.0**). Before 0.11 `lore login` can't log in with an OIDC provider and fails with `No authentication configured on server`. Refresh tokens are used from 0.12. Upgrade steps: [Upgrading Lore](#upgrading-lore).
+> **Lore 0.12 or newer, on both server and CLI** (this repo pins **0.16.0**). Before 0.11 `lore login` can't log in with an OIDC provider and fails with `No authentication configured on server`. Refresh tokens are used from 0.12. Upgrade steps: [Upgrading Lore](#upgrading-lore).
 
 Expect about 15 minutes in the Auth0 dashboard and 5 on the server. Commands below use the server's LAN address `lores://192.168.1.29:41337`. The API Identifier `https://lore.uzunov.me` is only a label inside the token. It doesn't need DNS and is **not** the server address.
 
@@ -195,7 +195,7 @@ Server (on the server; take a backup first, since store formats can change betwe
 ```bash
 cd /opt/lore
 sudo ./scripts/backup.sh
-sed -i 's/^LORE_VERSION=.*/LORE_VERSION=0.13.0/' .env
+sed -i 's/^LORE_VERSION=.*/LORE_VERSION=0.16.0/' .env
 docker compose pull && docker compose up -d
 docker compose ps        # healthy
 ```
