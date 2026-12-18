@@ -118,9 +118,16 @@ Host-local values (domain, bind addresses, data directory, image version) live i
    ./scripts/deploy.sh --version <version>      # e.g. 0.14.0, no leading v
    ```
 
-   It pulls the image while the old server keeps running, takes a cold backup (about a minute of downtime), then starts the new image. With `sudo` it may ask for your password, for the backup.
-4. Check from a client: `lore repository list`, and clone or sync a repository.
-5. Update your client CLIs to the same version: [install-lore-cli.md](../../docs/how-to/install-lore-cli.md).
+   It pulls the image while the old server keeps running, takes a cold backup, then starts the new image. The server is down while the backup runs: about as long as a nightly backup takes (about 3 minutes for a 2.4 GB archive), plus up to a minute to stop the old container. With `sudo` it may ask for your password, for the backup.
+4. Check the server's log for warnings and errors. The server logs JSON and puts the level in `log.level`, so grep for that key:
+
+   ```bash
+   docker compose logs --since 10m loreserver | grep -E '"log\.level":"(ERROR|WARN)"'
+   ```
+
+   Since 0.16, every start logs about 14 `opentelemetry_sdk` errors, `Callbacks for this ObservableGauge will not be invoked` (or `ObservableCounter`), within a few milliseconds of each other. They come from the metrics setup and don't stop the server serving. A warning about fetching signing keys or OIDC discovery means the container can't reach the identity provider: see [AUTH0.md](AUTH0.md).
+5. Check from a client: `lore repository list`, and clone or sync a repository.
+6. Update your client CLIs to the same version: [install-lore-cli.md](../../docs/how-to/install-lore-cli.md).
 
 `.env.example` keeps the version as documentation only. The version that runs is `LORE_VERSION` in `.env`. To keep it in git instead, see [Option B](#option-b-the-image-version-in-git).
 

@@ -12,7 +12,7 @@
  */
 const LORE_API = 'https://lore.uzunov.me';
 // Hosts the CLI may send this token to; see lore-permissions-login.js.
-const LORE_HOSTS = ['192.168.1.29', 'lore.uzunov.me'];
+const LORE_HOSTS = ['192.168.1.29', 'websrv.uzunov.me', 'lore.uzunov.me'];
 const VALID = new Set([
   'read', 'write', 'owner', 'admin', 'migrate', 'push-protected', 'obliterate', 'presign',
 ]);

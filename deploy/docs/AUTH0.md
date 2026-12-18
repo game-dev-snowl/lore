@@ -34,7 +34,7 @@ loreserver: check signature (Auth0 JWKS), iss, aud ─► read "lore_permissions
 
 Other valid values: `owner`, `migrate`, `push-protected`, `presign`. Anything else is dropped by the Action.
 
-The Action also sets `root_domains` to the hosts clients connect to (`192.168.1.29`, `lore.uzunov.me`). The CLI only sends a token to a server whose host is in `root_domains`, or, without that claim, the host of the token's `https` audience. Since you connect by IP, the audience alone (`lore.uzunov.me`) isn't enough. If you add a hostname or change the IP, update `LORE_HOSTS` in the Action.
+The Action also sets `root_domains` to the hosts clients connect to: the LAN IP `192.168.1.29`, the server's name `websrv.uzunov.me` (`LORE_DOMAIN` in `.env`), and `lore.uzunov.me`. The CLI only sends a token to a server whose host is in `root_domains`, or, without that claim, the host of the token's `https` audience. The audience alone (`lore.uzunov.me`) isn't enough, because clients connect to the IP or to `websrv.uzunov.me`. Don't list the parent `uzunov.me`: a domain also matches its subdomains, so the CLI would send the token to every host under it. If you add a hostname or change the IP, update `LORE_HOSTS` in the Action.
 
 Lore always gives a valid token `read`. `implicit_actions = []` in `config/local.toml` stops it from also giving everyone `write` (the default).
 
